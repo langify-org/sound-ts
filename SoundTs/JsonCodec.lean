@@ -4,6 +4,7 @@
 -/
 import Lean.Data.Json
 import SoundTs.MetaTheory
+import SoundTs.Diagnostics
 
 namespace SoundTs.JsonCodec
 
@@ -396,14 +397,73 @@ partial def exprFromJson (j : Json) : Except String Expr := do
 instance : ToJson Expr := ⟨exprToJson⟩
 instance : FromJson Expr := ⟨exprFromJson⟩
 
-/-! ## Module Declarations & Program -/
+/-! ## SourceSpan, Module Declarations & Program -/
+
+instance : ToJson SourceSpan where
+  toJson sp := Json.mkObj [
+    ("file", toJson sp.file),
+    ("line", toJson sp.line),
+    ("col", toJson sp.col)
+  ]
+
+instance : FromJson SourceSpan where
+  fromJson? j := do
+    let file ← j.getObjValAs? String "file"
+    let line ← j.getObjValAs? Nat "line"
+    let col ← j.getObjValAs? Nat "col"
+    return { file, line, col }
+
+private def diagCodeToString : DiagCode → String
+  | .DuplicateSchema => "DuplicateSchema"
+  | .InvalidSchemaBaseTy => "InvalidSchemaBaseTy"
+  | .InvalidSchemaPred => "InvalidSchemaPred"
+  | .DuplicateFfi => "DuplicateFfi"
+  | .InvalidFfiParamNames => "InvalidFfiParamNames"
+  | .InvalidFfiBoundaryTy => "InvalidFfiBoundaryTy"
+  | .DuplicateFunc => "DuplicateFunc"
+  | .InvalidFuncParamNames => "InvalidFuncParamNames"
+  | .InvalidFuncTy => "InvalidFuncTy"
+  | .ForbiddenThrow => "ForbiddenThrow"
+  | .ForbiddenWhile => "ForbiddenWhile"
+  | .ForbiddenMutation => "ForbiddenMutation"
+  | .ForbiddenReadHeap => "ForbiddenReadHeap"
+  | .ForbiddenImpureGlobal => "ForbiddenImpureGlobal"
+  | .ForbiddenUnsafeCast => "ForbiddenUnsafeCast"
+  | .ForbiddenForgeBrand => "ForbiddenForgeBrand"
+  | .ForbiddenSwitchDefault => "ForbiddenSwitchDefault"
+  | .UncheckedSafeIntArith => "UncheckedSafeIntArith"
+  | .SafeIntOutOfRange => "SafeIntOutOfRange"
+  | .CoreUsesEffect => "CoreUsesEffect"
+  | .CoreCallsFfi => "CoreCallsFfi"
+  | .CoreCallsShell => "CoreCallsShell"
+  | .CycleOrForwardCall => "CycleOrForwardCall"
+  | .UnknownFunc => "UnknownFunc"
+  | .UnknownFfi => "UnknownFfi"
+  | .UnknownSchema => "UnknownSchema"
+  | .UnknownVar => "UnknownVar"
+  | .NonExhaustiveSwitch => "NonExhaustiveSwitch"
+  | .DuplicateKey => "DuplicateKey"
+  | .TypeMismatch => "TypeMismatch"
+
+instance : ToJson DiagCode where
+  toJson c := Json.str (diagCodeToString c)
+
+instance : ToJson Diagnostic where
+  toJson d := Json.mkObj [
+    ("code", toJson d.code),
+    ("declKind", toJson d.declKind),
+    ("declName", toJson d.declName),
+    ("span", toJson d.span),
+    ("message", toJson d.message)
+  ]
 
 instance : ToJson SchemaDecl where
   toJson s := Json.mkObj [
     ("name", toJson s.name),
     ("baseTy", tyToJson s.baseTy),
     ("param", toJson s.param),
-    ("pred", exprToJson s.pred)
+    ("pred", exprToJson s.pred),
+    ("span", toJson s.span)
   ]
 
 instance : FromJson SchemaDecl where
@@ -412,14 +472,16 @@ instance : FromJson SchemaDecl where
     let baseTy ← tyFromJson (← j.getObjVal? "baseTy")
     let param ← j.getObjValAs? String "param"
     let pred ← exprFromJson (← j.getObjVal? "pred")
-    return { name, baseTy, param, pred }
+    let span ← getOptField (α := SourceSpan) j "span"
+    return { name, baseTy, param, pred, span }
 
 instance : ToJson FfiDecl where
   toJson d := Json.mkObj [
     ("name", toJson d.name),
     ("params", Json.arr (d.params.map (kvPairToJson tyToJson)).toArray),
     ("okTy", tyToJson d.okTy),
-    ("errTy", tyToJson d.errTy)
+    ("errTy", tyToJson d.errTy),
+    ("span", toJson d.span)
   ]
 
 instance : FromJson FfiDecl where
@@ -428,7 +490,8 @@ instance : FromJson FfiDecl where
     let params ← parseArrayMap (← j.getObjVal? "params") (fun p => parseKvPair p tyFromJson)
     let okTy ← tyFromJson (← j.getObjVal? "okTy")
     let errTy ← tyFromJson (← j.getObjVal? "errTy")
-    return { name, params, okTy, errTy }
+    let span ← getOptField (α := SourceSpan) j "span"
+    return { name, params, okTy, errTy, span }
 
 instance : ToJson FuncDecl where
   toJson f := Json.mkObj [
@@ -437,7 +500,8 @@ instance : ToJson FuncDecl where
     ("retTy", tyToJson f.retTy),
     ("body", exprToJson f.body),
     ("exported", toJson f.exported),
-    ("layer", toJson f.layer)
+    ("layer", toJson f.layer),
+    ("span", toJson f.span)
   ]
 
 instance : FromJson FuncDecl where
@@ -448,7 +512,8 @@ instance : FromJson FuncDecl where
     let body ← exprFromJson (← j.getObjVal? "body")
     let exported := (← getOptField j "exported").getD true
     let layer := (← getOptField j "layer").getD .core
-    return { name, params, retTy, body, exported, layer }
+    let span ← getOptField (α := SourceSpan) j "span"
+    return { name, params, retTy, body, exported, layer, span }
 
 instance : ToJson Program where
   toJson p := Json.mkObj [
@@ -548,6 +613,13 @@ def runBatchReq (req : BatchReq) : Except String Json :=
       .ok (Json.mkObj [
         ("id", toJson req.id),
         ("checked", toJson checked)
+      ])
+  | "lint" =>
+      let diags := diagnoseProgram req.program
+      .ok (Json.mkObj [
+        ("id", toJson req.id),
+        ("checked", toJson diags.isEmpty),
+        ("diagnostics", Json.arr (diags.map toJson).toArray)
       ])
   | "eval" =>
       match req.fn with

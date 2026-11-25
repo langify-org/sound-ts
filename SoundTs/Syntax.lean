@@ -161,11 +161,19 @@ theorem Expr.casesSize_mem {cs : List (String × String × Expr)}
 
 /-! ## Module declarations (DAG stack: head = newer, tail = earlier) -/
 
+/-- Optional source location tracked from TypeScript AST extraction. -/
+structure SourceSpan where
+  file : String
+  line : Nat
+  col  : Nat
+  deriving Repr, BEq, DecidableEq
+
 structure SchemaDecl where
   name   : String
   baseTy : Ty
   param  : String
   pred   : Expr
+  span   : Option SourceSpan := none
   deriving Repr
 
 structure FfiDecl where
@@ -173,6 +181,7 @@ structure FfiDecl where
   params : List (String × Ty)
   okTy   : Ty
   errTy  : Ty
+  span   : Option SourceSpan := none
   deriving Repr
 
 structure FuncDecl where
@@ -182,6 +191,7 @@ structure FuncDecl where
   body     : Expr
   exported : Bool := true
   layer    : Layer := .core
+  span     : Option SourceSpan := none
   deriving Repr
 
 structure Program where

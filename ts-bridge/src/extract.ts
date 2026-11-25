@@ -4,11 +4,18 @@ import * as path from "node:path";
 import ts from "typescript";
 import type { SoundTy } from "./runtime.ts";
 
+export interface SoundSourceSpan {
+  file: string;
+  line: number;
+  col: number;
+}
+
 export interface SoundSchemaDecl {
   name: string;
   baseTy: SoundTy;
   param: string;
   pred: Record<string, unknown>;
+  span?: SoundSourceSpan;
 }
 
 export interface SoundFfiDecl {
@@ -16,6 +23,7 @@ export interface SoundFfiDecl {
   params: [string, SoundTy][];
   okTy: SoundTy;
   errTy: SoundTy;
+  span?: SoundSourceSpan;
 }
 
 export interface SoundFuncDecl {
@@ -25,6 +33,7 @@ export interface SoundFuncDecl {
   body: Record<string, unknown>;
   exported: boolean;
   layer: "core" | "shell";
+  span?: SoundSourceSpan;
 }
 
 export interface SoundProgram {
@@ -687,6 +696,11 @@ function getLayerFromJsDoc(node: ts.Node): "core" | "shell" {
   return "core";
 }
 
+function getSourceSpan(sf: ts.SourceFile, node: ts.Node): SoundSourceSpan {
+  const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+  return { file: sf.fileName, line: pos.line + 1, col: pos.character + 1 };
+}
+
 function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundProgram {
   const ctx: ExtractCtx = {
     checker,
@@ -719,7 +733,13 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
           const pred = bodyExpr
             ? extractExpr(ctx, bodyExpr)
             : extractStatements(ctx, bodyBlock!.statements);
-          schemas.push({ name: schemaName, baseTy, param: params[0] ?? "x", pred });
+          schemas.push({
+            name: schemaName,
+            baseTy,
+            param: params[0] ?? "x",
+            pred,
+            span: getSourceSpan(sf, decl),
+          });
         } else if (calleeName === "defineFfi" && init.arguments.length === 2) {
           const ffiNameArg = unwrapParens(init.arguments[0]!);
           if (!ts.isStringLiteral(ffiNameArg)) continue;
@@ -738,7 +758,13 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
           if (soundRet.tag !== "effect") {
             throw new Error(`defineFfi '${ffiName}' callback must return Effect<ok, err>`);
           }
-          ffis.push({ name: ffiName, params: ffiParams, okTy: soundRet.ok, errTy: soundRet.err });
+          ffis.push({
+            name: ffiName,
+            params: ffiParams,
+            okTy: soundRet.ok,
+            errTy: soundRet.err,
+            span: getSourceSpan(sf, decl),
+          });
         }
       }
       continue;
@@ -764,6 +790,7 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
         body,
         exported: hasExportModifier(stmt),
         layer: getLayerFromJsDoc(stmt),
+        span: getSourceSpan(sf, stmt),
       });
     }
   }

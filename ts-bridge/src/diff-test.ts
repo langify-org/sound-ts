@@ -16,16 +16,25 @@ const TSCONFIG_PATH = path.resolve(BRIDGE_DIR, "tsconfig.json");
 
 interface BatchReq {
   id: string;
-  kind: "check" | "eval";
+  kind: "check" | "lint" | "eval";
   program: SoundProgram;
   fn?: string;
   args?: SoundVal[];
   fuel?: number;
 }
 
+interface BatchDiagnostic {
+  code: string;
+  declKind: string;
+  declName: string;
+  span?: { file: string; line: number; col: number } | null;
+  message: string;
+}
+
 interface BatchResp {
   id: string;
   checked: boolean;
+  diagnostics?: BatchDiagnostic[];
   outcome?: {
     tag: "ok" | "thrown" | "stuck" | "outOfFuel";
     val?: SoundVal;
@@ -552,7 +561,7 @@ const batchReqs: BatchReq[] = [];
 for (const rel of [...VALID_FILES, ...DIRTY_FILES]) {
   const abs = path.resolve(BRIDGE_DIR, rel);
   const prog = extractedMap.get(abs)!;
-  batchReqs.push({ id: `ex:${rel}`, kind: "check", program: prog });
+  batchReqs.push({ id: `ex:${rel}`, kind: "lint", program: prog });
 }
 
 console.log("=== Preparing Part 2: Concrete Node.js V8 vs Lean 4 evalFuel ===");
@@ -619,13 +628,17 @@ const respMap = runLeanBatch(batchReqs);
 // Verify Part 1
 for (const rel of VALID_FILES) {
   const r = respMap.get(`ex:${rel}`)!;
-  assert.equal(r.checked, true, `Expected valid file '${rel}' to pass checkProgram`);
-  console.log(`[PASS] E2E check accepted: ${rel}`);
+  assert.equal(r.checked, true, `Expected valid file '${rel}' to pass lint`);
+  assert.equal(r.diagnostics?.length ?? 0, 0, `Expected empty diagnostics for '${rel}'`);
+  console.log(`[PASS] E2E lint accepted: ${rel}`);
 }
 for (const rel of DIRTY_FILES) {
   const r = respMap.get(`ex:${rel}`)!;
-  assert.equal(r.checked, false, `Expected dirty file '${rel}' to be rejected by checkProgram`);
-  console.log(`[PASS] E2E check rejected: ${rel}`);
+  assert.equal(r.checked, false, `Expected dirty file '${rel}' to fail lint`);
+  assert.ok((r.diagnostics?.length ?? 0) >= 1, `Expected diagnostics for '${rel}'`);
+  const d0 = r.diagnostics![0]!;
+  assert.ok(d0.span && d0.span.file.endsWith(rel) && d0.span.line >= 1, `Expected valid SourceSpan for '${rel}'`);
+  console.log(`[PASS] E2E lint rejected (${d0.code} @ line ${d0.span.line}): ${rel}`);
 }
 
 // Verify Part 2

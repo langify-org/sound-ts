@@ -5,4 +5,5 @@ import SoundTs.Checker
 import SoundTs.Soundness
 import SoundTs.MetaTheory
 import SoundTs.Examples
+import SoundTs.Diagnostics
 import SoundTs.JsonCodec

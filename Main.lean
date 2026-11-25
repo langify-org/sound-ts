@@ -41,7 +41,26 @@ def runSelfTest : IO UInt32 := do
     checkAssertion "NG Core using Effect rejected" (!checkProgram ngCoreUsesEffect),
     checkAssertion "NG Core calling Shell rejected" (!checkProgram ngCoreCallsShell),
     checkAssertion "NG Shell throwing exception rejected" (!checkProgram ngShellThrows),
-    checkAssertion "NG Shell forging Brand rejected" (!checkProgram ngShellForgesBrand)
+    checkAssertion "NG Shell forging Brand rejected" (!checkProgram ngShellForgesBrand),
+    checkAssertion "Diagnostics okProgram == []" ((diagnoseProgram okProgram).isEmpty),
+    checkAssertion "Diagnostics okLayeredProgram == []" ((diagnoseProgram okLayeredProgram).isEmpty),
+    checkAssertion "Diagnostics multi-violation collects both throwExpr and impureGlobal"
+      (let multiProg : Program :=
+        { schemas := []
+          funcs := [{
+            name := "multiBad", params := [], retTy := .int, layer := .core,
+            span := some { file := "multi.ts", line := 10, col := 3 },
+            body := .letConst "a" .int (.throwExpr "boom") (.impureGlobal "Date.now")
+          }] }
+       let codes := (diagnoseProgram multiProg).map (·.code)
+       codes.contains .ForbiddenThrow && codes.contains .ForbiddenImpureGlobal &&
+         (diagnoseProgram multiProg).all (fun d => d.span == some { file := "multi.ts", line := 10, col := 3 })),
+    checkAssertion "Diagnostics ngRecursionProg reports CycleOrForwardCall"
+      ((diagnoseProgram ngRecursionProg).any (fun d => d.code == .CycleOrForwardCall)),
+    checkAssertion "Diagnostics ngCoreCallsFfi reports CoreCallsFfi"
+      ((diagnoseProgram ngCoreCallsFfi).any (fun d => d.code == .CoreCallsFfi)),
+    checkAssertion "Diagnostics ngMissingCaseProg reports NonExhaustiveSwitch"
+      ((diagnoseProgram ngMissingCaseProg).any (fun d => d.code == .NonExhaustiveSwitch))
   ].mapM id
 
   if results.all id then
@@ -56,6 +75,21 @@ private def parseJsonFile {α : Type} [FromJson α] (path : String) : IO (Except
   match Json.parse contents with
   | .error e => return .error s!"JSON parse error in {path}: {e}"
   | .ok j => return fromJson? j
+
+private def runEvalCmd (progPath fnName argsPath : String) (fuel : Nat) : IO UInt32 := do
+  match ← parseJsonFile (α := Program) progPath, ← parseJsonFile (α := List Val) argsPath with
+  | .error e, _ | _, .error e =>
+      IO.eprintln e
+      return 2
+  | .ok prog, .ok argVals =>
+      let checked := checkProgram prog
+      let outcome := evalFuncCall fuel prog emptyFfi emptyWorld [] fnName argVals
+      let out := Json.mkObj [
+        ("checked", toJson checked),
+        ("outcome", toJson outcome)
+      ]
+      IO.println out.compress
+      return 0
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -75,40 +109,28 @@ def main (args : List String) : IO UInt32 := do
           ]
           IO.println out.compress
           return if ok then 0 else 1
-  | ["eval", progPath, fnName, argsPath] =>
-      let fuel := 200
-      match ← parseJsonFile (α := Program) progPath, ← parseJsonFile (α := List Val) argsPath with
-      | .error e, _ | _, .error e =>
+  | ["lint", progPath] =>
+      match ← parseJsonFile (α := Program) progPath with
+      | .error e =>
           IO.eprintln e
           return 2
-      | .ok prog, .ok argVals =>
-          let checked := checkProgram prog
-          let outcome := evalFuncCall fuel prog emptyFfi emptyWorld [] fnName argVals
+      | .ok prog =>
+          let diags := diagnoseProgram prog
           let out := Json.mkObj [
-            ("checked", toJson checked),
-            ("outcome", toJson outcome)
+            ("ok", toJson diags.isEmpty),
+            ("diagnostics", Json.arr (diags.map toJson).toArray)
           ]
           IO.println out.compress
-          return 0
+          return if diags.isEmpty then 0 else 1
+  | ["eval", progPath, fnName, argsPath] =>
+      runEvalCmd progPath fnName argsPath 200
   | ["eval", progPath, fnName, argsPath, fuelStr] =>
       match fuelStr.toNat? with
       | none =>
           IO.eprintln s!"invalid fuel: {fuelStr}"
           return 2
       | some fuel =>
-          match ← parseJsonFile (α := Program) progPath, ← parseJsonFile (α := List Val) argsPath with
-          | .error e, _ | _, .error e =>
-              IO.eprintln e
-              return 2
-          | .ok prog, .ok argVals =>
-              let checked := checkProgram prog
-              let outcome := evalFuncCall fuel prog emptyFfi emptyWorld [] fnName argVals
-              let out := Json.mkObj [
-                ("checked", toJson checked),
-                ("outcome", toJson outcome)
-              ]
-              IO.println out.compress
-              return 0
+          runEvalCmd progPath fnName argsPath fuel
   | ["batch", batchPath] =>
       match ← parseJsonFile (α := Array BatchReq) batchPath with
       | .error e =>
@@ -123,5 +145,5 @@ def main (args : List String) : IO UInt32 := do
               IO.println (Json.arr resps).compress
               return 0
   | _ =>
-      IO.eprintln "Usage: Main.lean [self-test | check <prog.json> | eval <prog.json> <fn> <args.json> [fuel] | batch <batch.json>]"
+      IO.eprintln "Usage: Main.lean [self-test | check <prog.json> | lint <prog.json> | eval <prog.json> <fn> <args.json> [fuel] | batch <batch.json>]"
       return 2
