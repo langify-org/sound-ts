@@ -154,12 +154,32 @@ function typeNodeToSoundTy(ctx: ExtractCtx, tn: ts.TypeNode | undefined): SoundT
     }
     return { tag: "record", fields };
   }
+  if (ts.isIntersectionTypeNode(tn)) {
+    for (const member of tn.types) {
+      if (ts.isTypeReferenceNode(member)) {
+        const refName = ts.isIdentifier(member.typeName) ? member.typeName.text : member.typeName.getText();
+        const args = member.typeArguments ?? [];
+        if (refName === "Brand" && args.length >= 1) {
+          const arg0 = args[0]!;
+          if (ts.isLiteralTypeNode(arg0) && ts.isStringLiteral(arg0.literal)) {
+            return { tag: "brand", name: arg0.literal.text };
+          }
+        }
+      }
+    }
+  }
   if (ts.isUnionTypeNode(tn)) {
-    const hasUndef = tn.types.some((m) => m.kind === ts.SyntaxKind.UndefinedKeyword);
-    if (hasUndef) {
-      const rest = tn.types.filter((m) => m.kind !== ts.SyntaxKind.UndefinedKeyword);
+    const isNilNode = (m: ts.TypeNode): boolean =>
+      m.kind === ts.SyntaxKind.UndefinedKeyword ||
+      (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword);
+    const hasNil = tn.types.some(isNilNode);
+    if (hasNil) {
+      const rest = tn.types.filter((m) => !isNilNode(m));
       if (rest.length === 1 && rest[0]) {
         const elem = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(rest[0]), rest[0]);
+        if (elem.tag === "option") {
+          throw new Error(`Nested Option/nullable collapse is unsound in SoundTs: ${tn.getText()}`);
+        }
         return { tag: "option", elem };
       }
     }
@@ -242,9 +262,16 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
     return { tag: "unit" };
   }
 
-  // Intersection (e.g., expanded Brand<Name, Base>)
+  // Intersection (e.g., expanded Brand<Name, Base> or Effect `string & Brand<"K">`)
   if (t.isIntersection()) {
     for (const part of t.types) {
+      const partName = part.aliasSymbol?.name ?? part.symbol?.name;
+      if (partName === "Brand") {
+        const tArgs = part.aliasTypeArguments ?? ctx.checker.getTypeArguments(part as ts.TypeReference);
+        if (tArgs.length >= 1 && tArgs[0]!.isStringLiteral()) {
+          return { tag: "brand", name: tArgs[0]!.value };
+        }
+      }
       for (const prop of part.getProperties()) {
         const pt = ctx.checker.getTypeOfSymbolAtLocation(
           prop,
@@ -253,6 +280,18 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
         const nonUndef = ctx.checker.getNonNullableType(pt);
         if (nonUndef.isStringLiteral()) {
           return { tag: "brand", name: nonUndef.value };
+        }
+        if (nonUndef.flags & ts.TypeFlags.Object) {
+          for (const nestedProp of nonUndef.getProperties()) {
+            const npt = ctx.checker.getTypeOfSymbolAtLocation(
+              nestedProp,
+              nestedProp.valueDeclaration ?? nestedProp.declarations![0]!,
+            );
+            const nestedNonUndef = ctx.checker.getNonNullableType(npt);
+            if (nestedNonUndef.isStringLiteral()) {
+              return { tag: "brand", name: nestedNonUndef.value };
+            }
+          }
         }
       }
     }
@@ -265,19 +304,28 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
     return { tag: "list", elem };
   }
 
-  // Union: Option (`T | undefined`), Result<T, E>, or tagged ADT
+  // Union: Option (`T | undefined` or `T | null`, 1-level only), Result<T, E>, or tagged ADT
   if (t.isUnion()) {
-    const hasUndef = t.types.some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0);
-    if (hasUndef) {
-      const nonUndef = t.types.filter((m) => (m.flags & ts.TypeFlags.Undefined) === 0);
-      if (nonUndef.length > 0 && nonUndef.every((m) => (m.flags & ts.TypeFlags.BooleanLiteral) !== 0)) {
+    const isNilFlag = (m: ts.Type): boolean => (m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0;
+    const hasNil = t.types.some(isNilFlag);
+    if (hasNil) {
+      const nonNil = t.types.filter((m) => !isNilFlag(m));
+      if (nonNil.length > 0 && nonNil.every((m) => (m.flags & ts.TypeFlags.BooleanLiteral) !== 0)) {
         return { tag: "option", elem: { tag: "bool" } };
       }
-      if (nonUndef.length === 1 && nonUndef[0]) {
-        return { tag: "option", elem: tsTypeToSoundTy(ctx, nonUndef[0]) };
+      if (nonNil.length === 1 && nonNil[0]) {
+        const elem = tsTypeToSoundTy(ctx, nonNil[0]);
+        if (elem.tag === "option") {
+          throw new Error(`Nested Option/nullable collapse is unsound in SoundTs: ${ctx.checker.typeToString(t)}`);
+        }
+        return { tag: "option", elem };
       }
-      if (nonUndef.length > 1) {
-        return { tag: "option", elem: tsTypeToSoundTy(ctx, ctx.checker.getNonNullableType(t)) };
+      if (nonNil.length > 1) {
+        const elem = tsTypeToSoundTy(ctx, ctx.checker.getNonNullableType(t));
+        if (elem.tag === "option") {
+          throw new Error(`Nested Option/nullable collapse is unsound in SoundTs: ${ctx.checker.typeToString(t)}`);
+        }
+        return { tag: "option", elem };
       }
     }
 
@@ -376,12 +424,12 @@ function extractBodyOfCallback(ctx: ExtractCtx, fn: ts.Expression): {
   return { params, expr: extractStatements(ctx, bodyBlock!.statements) };
 }
 
-function isUndefinedExpr(e: ts.Expression): boolean {
+function isNullOrUndefinedExpr(e: ts.Expression): boolean {
   const u = unwrapParens(e);
-  return ts.isIdentifier(u) && u.text === "undefined";
+  return (ts.isIdentifier(u) && u.text === "undefined") || u.kind === ts.SyntaxKind.NullKeyword;
 }
 
-function detectUndefinedCheck(
+function detectNilCheck(
   ctx: ExtractCtx,
   condExpr: ts.Expression,
 ): { varName: string; trueMeansSome: boolean } | undefined {
@@ -393,9 +441,9 @@ function detectUndefinedCheck(
   if (!isEq && !isNeq) return undefined;
 
   let identNode: ts.Identifier | undefined;
-  if (ts.isIdentifier(unwrapParens(u.left)) && isUndefinedExpr(u.right)) {
+  if (ts.isIdentifier(unwrapParens(u.left)) && isNullOrUndefinedExpr(u.right)) {
     identNode = unwrapParens(u.left) as ts.Identifier;
-  } else if (ts.isIdentifier(unwrapParens(u.right)) && isUndefinedExpr(u.left)) {
+  } else if (ts.isIdentifier(unwrapParens(u.right)) && isNullOrUndefinedExpr(u.left)) {
     identNode = unwrapParens(u.right) as ts.Identifier;
   }
   if (!identNode) return undefined;
@@ -411,10 +459,13 @@ function maybeWrapOption(
   actualTsTy: ts.Type,
 ): Record<string, unknown> {
   if (!expectedTy || expectedTy.tag !== "option") return actualExpr;
-  if ((actualTsTy.flags & ts.TypeFlags.Undefined) !== 0) {
+  if ((actualTsTy.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) {
     return { tag: "optNone", elemTy: expectedTy.elem };
   }
-  if (actualTsTy.isUnion() && actualTsTy.types.some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0)) {
+  if (
+    actualTsTy.isUnion() &&
+    actualTsTy.types.some((m) => (m.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0)
+  ) {
     return actualExpr;
   }
   if (actualExpr.tag === "optNone" || actualExpr.tag === "optSome" || actualExpr.tag === "matchOpt") {
@@ -490,6 +541,16 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   }
   if (node.kind === ts.SyntaxKind.FalseKeyword) {
     return { tag: "boolLit", val: false };
+  }
+  if (node.kind === ts.SyntaxKind.NullKeyword) {
+    const ctxTsTy = ctx.checker.getContextualType(node);
+    if (ctxTsTy) {
+      const st = tsTypeToSoundTy(ctx, ctxTsTy);
+      if (st.tag === "option") {
+        return { tag: "optNone", elemTy: st.elem };
+      }
+    }
+    return { tag: "unitLit" };
   }
   if (ts.isIdentifier(node)) {
     if (node.text === "undefined") {
@@ -610,6 +671,24 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       }
       case ts.SyntaxKind.EqualsEqualsEqualsToken:
       case ts.SyntaxKind.EqualsEqualsToken: {
+        if (lTy.tag === "option" && isNullOrUndefinedExpr(node.right)) {
+          return {
+            tag: "matchOpt",
+            scrut: lhsRaw,
+            someVar: "_nilCheckVal",
+            someBr: { tag: "boolLit", val: false },
+            noneBr: { tag: "boolLit", val: true },
+          };
+        }
+        if (rTy.tag === "option" && isNullOrUndefinedExpr(node.left)) {
+          return {
+            tag: "matchOpt",
+            scrut: rhsRaw,
+            someVar: "_nilCheckVal",
+            someBr: { tag: "boolLit", val: false },
+            noneBr: { tag: "boolLit", val: true },
+          };
+        }
         if (lTy.tag === "str" || rTy.tag === "str") {
           return { tag: "binOp", op: "eqStr", lhs: lhsRaw, rhs: rhsRaw };
         }
@@ -628,6 +707,24 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       }
       case ts.SyntaxKind.ExclamationEqualsEqualsToken:
       case ts.SyntaxKind.ExclamationEqualsToken: {
+        if (lTy.tag === "option" && isNullOrUndefinedExpr(node.right)) {
+          return {
+            tag: "matchOpt",
+            scrut: lhsRaw,
+            someVar: "_nilCheckVal",
+            someBr: { tag: "boolLit", val: true },
+            noneBr: { tag: "boolLit", val: false },
+          };
+        }
+        if (rTy.tag === "option" && isNullOrUndefinedExpr(node.left)) {
+          return {
+            tag: "matchOpt",
+            scrut: rhsRaw,
+            someVar: "_nilCheckVal",
+            someBr: { tag: "boolLit", val: true },
+            noneBr: { tag: "boolLit", val: false },
+          };
+        }
         if (lTy.tag === "str" || rTy.tag === "str") {
           return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: "eqStr", lhs: lhsRaw, rhs: rhsRaw } };
         }
@@ -656,14 +753,14 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   }
 
   if (ts.isConditionalExpression(node)) {
-    const undefCheck = detectUndefinedCheck(ctx, node.condition);
-    if (undefCheck) {
-      const someNode = undefCheck.trueMeansSome ? node.whenTrue : node.whenFalse;
-      const noneNode = undefCheck.trueMeansSome ? node.whenFalse : node.whenTrue;
+    const nilCheck = detectNilCheck(ctx, node.condition);
+    if (nilCheck) {
+      const someNode = nilCheck.trueMeansSome ? node.whenTrue : node.whenFalse;
+      const noneNode = nilCheck.trueMeansSome ? node.whenFalse : node.whenTrue;
       return {
         tag: "matchOpt",
-        scrut: { tag: "var", name: undefCheck.varName },
-        someVar: undefCheck.varName,
+        scrut: { tag: "var", name: nilCheck.varName },
+        someVar: nilCheck.varName,
         someBr: extractExpr(ctx, someNode),
         noneBr: extractExpr(ctx, noneNode),
       };
@@ -1071,14 +1168,14 @@ function extractStatements(ctx: ExtractCtx, stmts: readonly ts.Statement[]): Rec
     const elseExpr = head.elseStatement
       ? extractStatements(ctx, [head.elseStatement])
       : extractStatements(ctx, rest);
-    const undefCheck = detectUndefinedCheck(ctx, head.expression);
-    if (undefCheck) {
+    const nilCheck = detectNilCheck(ctx, head.expression);
+    if (nilCheck) {
       return {
         tag: "matchOpt",
-        scrut: { tag: "var", name: undefCheck.varName },
-        someVar: undefCheck.varName,
-        someBr: undefCheck.trueMeansSome ? thenExpr : elseExpr,
-        noneBr: undefCheck.trueMeansSome ? elseExpr : thenExpr,
+        scrut: { tag: "var", name: nilCheck.varName },
+        someVar: nilCheck.varName,
+        someBr: nilCheck.trueMeansSome ? thenExpr : elseExpr,
+        noneBr: nilCheck.trueMeansSome ? elseExpr : thenExpr,
       };
     }
     return { tag: "ifElse", cond: extractExpr(ctx, head.expression), thenBr: thenExpr, elseBr: elseExpr };

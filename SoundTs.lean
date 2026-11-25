@@ -7,3 +7,4 @@ import SoundTs.MetaTheory
 import SoundTs.Examples
 import SoundTs.Diagnostics
 import SoundTs.JsonCodec
+import SoundTs.VerificationGate

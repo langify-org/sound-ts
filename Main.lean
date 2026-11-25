@@ -81,7 +81,44 @@ def runSelfTest : IO UInt32 := do
         (diagnoseProgram ngUncheckedArithProg).any (fun d => d.code == .UncheckedSafeIntArith)),
     checkAssertion "v0.5 Core calling shell closure rejected with ClosureLayerViolation"
       (!checkProgram ngCoreCallsShellClosureProg &&
-        (diagnoseProgram ngCoreCallsShellClosureProg).any (fun d => d.code == .ClosureLayerViolation))
+        (diagnoseProgram ngCoreCallsShellClosureProg).any (fun d => d.code == .ClosureLayerViolation)),
+    checkAssertion "v0.7 checkGate accepts valid okProgram + okPbtSuite + locked spec"
+      (let validSpec : SpecCommitment := {
+        specId := "safeRatio.spec"
+        specDigest := "sha256:abc"
+        lockedDigest := "sha256:abc"
+        targetFunc := "safeRatio"
+        hasWitness := true
+        usesMock := false
+        numRuns := 200
+      }
+      checkGate { prog := okProgram, suite := okPbtSuite, specs := [validSpec] }),
+    checkAssertion "v0.7 checkSpecLock rejects tampered spec digest"
+      (let tamperedSpec : SpecCommitment := {
+        specId := "safeRatio.spec"
+        specDigest := "sha256:tampered"
+        lockedDigest := "sha256:abc"
+        targetFunc := "safeRatio"
+        hasWitness := true
+        usesMock := false
+        numRuns := 200
+      }
+      !checkSpecLock [tamperedSpec]),
+    checkAssertion "v0.7 checkGate rejects spec missing witness or using mock"
+      (let noWit : SpecCommitment := {
+        specId := "safeRatio.spec"
+        specDigest := "sha256:abc"
+        lockedDigest := "sha256:abc"
+        targetFunc := "safeRatio"
+        hasWitness := false
+        usesMock := false
+        numRuns := 200
+      }
+      let mockSpec : SpecCommitment := { noWit with hasWitness := true, usesMock := true }
+      !checkGate { prog := okProgram, suite := okPbtSuite, specs := [noWit] } &&
+      !checkGate { prog := okProgram, suite := okPbtSuite, specs := [mockSpec] }),
+    checkAssertion "v0.7 allMutantsKilled kills mutant suite for safeRatio"
+      (allMutantsKilled 20 okProgram [mutatedSafeRatioProg] "safeRatio" emptyFfi emptyW [] safeRatioInputs)
   ].mapM id
 
   if results.all id then
