@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node src/diff-test.ts",
-    "scan": "node src/scan.ts"
+    "scan": "node src/scan.ts",
+    "verify": "node src/verify.ts"
   },
   "devDependencies": {
     "typescript": "^5.9.3",
