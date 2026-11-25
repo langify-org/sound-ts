@@ -681,14 +681,14 @@ function printHumanCertificate(cert: VerifyCertificate, showAssumptions = false)
       `  * ${tier.proven ? "PROVEN " : "BLOCKED"} | ${tier.title} | assumes=[${tier.requiresAssumptions.join(",")}]`,
     );
   }
-  console.log("--- Explicit Trust Assumptions (A1-A7) ---");
+  console.log("--- Explicit Trust Assumptions (A1-A8) ---");
   for (const a of cert.trustAssumptions) {
     console.log(`  [${a.id}] ${a.status.padEnd(20)} | ${a.name} — ${a.evidence}`);
   }
   console.log("---------------------------------------------------------------");
   console.log(
     cert.passed
-      ? "VERDICT: PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A7]"
+      ? "VERDICT: PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A8]"
       : `VERDICT: FAIL — BLOCKED (${cert.failures.length} failures)`,
   );
 
@@ -752,7 +752,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         {
           passed: cert.passed,
           summary: cert.passed
-            ? "PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A7]"
+            ? "PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A8]"
             : "FAIL — BLOCKED",
           guaranteeTiers: cert.guaranteeTiers,
           trustAssumptions: cert.trustAssumptions,

@@ -9,3 +9,4 @@ import SoundTs.Diagnostics
 import SoundTs.JsonCodec
 import SoundTs.VerificationGate
 import SoundTs.TrustModel
+import SoundTs.TrustModelAudit

@@ -1,53 +1,49 @@
-# SoundTs Trust Model — Conditional 100% Proof under Explicit Assumptions (`A1`–`A7`)
+# SoundTs Trust Model — Conditional 100% Proof under Audited Assumptions (`A1`–`A8`)
 
-SoundTs does **not** claim an informal heuristic such as "99.9% proven." Instead, like formal verification systems such as CompCert and seL4, SoundTs states **100% formally verified Lean 4 theorems parameterized by explicit trust assumptions (`A1`–`A7`)**.
-
-- Every theorem in [`SoundTs/TrustModel.lean`](../SoundTs/TrustModel.lean) guarantees **100% of its claim whenever its listed assumptions hold**.
-- Nothing is hidden: both the CLI trust certificate and Lean theorems enumerate *what* is trusted, *how* it is verified or empirically backed, *what breaks* if an assumption fails, and *how future versions can shrink or remove each assumption*.
+SoundTs does **not** claim an informal heuristic such as "99.9% proven." Instead, like formal verification systems such as CompCert and seL4, SoundTs states **100% formally verified Lean 4 theorems parameterized by explicit trust assumptions (`A1`–`A8`)**, and **formally audits the trust model itself inside Lean 4** ([`SoundTs/TrustModelAudit.lean`](../SoundTs/TrustModelAudit.lean)).
 
 ---
 
-## 1. Guarantee Tiers & Required Assumptions
-
-Different parts of a verified TypeScript codebase require **strictly different** sets of assumptions:
+## 1. Guarantee Tiers & Required Assumptions (`SoundTs/TrustModel.lean`)
 
 | Guarantee Tier | Lean 4 Theorem | What Is 100% Guaranteed | Required Assumptions |
 | --- | --- | --- | --- |
-| **Core Safety, Termination & Purity** | `SoundTs.conditional_100_core_safety` (Theorem 20) | No `.stuck`, no uncaught `throw`, finite termination, heap non-mutation, 53-bit `SafeInt` bounds, valid Brand invariants | `A1`, `A2`, `A3` |
-| **Shell Effect & FFI Safety** | `SoundTs.conditional_100_shell_safety` (Theorem 23) | Shell `Effect<Ok, Err>` terminates safely across FFI boundaries and preserves error/value types | `A1`, `A2`, `A3`, `A4` |
-| **Finite-Domain Functional Spec** | `SoundTs.conditional_100_finite_spec` (Theorem 21) | Partitioned/enumerated finite domains (ADTs, small integer intervals, enums) satisfy specs on **100% of inputs — no `A7` needed** | `A1`, `A2`, `A3`, `A5`, `A6` |
-| **Infinite-Domain Functional Spec** | `SoundTs.conditional_100_infinite_spec` (Theorem 22) | Infinite domains (`SafeInt`, `bigint`, `string`, `Array`) generalize universally from boundary PBT + mutation killing | `A1`, `A2`, `A3`, `A5`, `A6`, `A7` |
-
-Notice the crucial separation:
-- **Core structural safety (`A1`–`A3`) does NOT depend on human specs (`A6`) or PBT/mutation heuristics (`A7`)**.
-- **Exhaustive finite specs (`A1`–`A3`, `A5`, `A6`) prove 100% functional correctness WITHOUT needing `A7`**.
-- **Only infinite-domain functional generalization relies on `A7`**, and Gate 3 (boundary-biased PBT + differential oracles) plus Gate 4 (AST Mutation Testing) aggressively stress `A7`.
+| **Core Safety, Termination & Purity** | `SoundTs.conditional_100_core_safety` (Theorem 20) | No `.stuck`, no uncaught `throw`, finite termination, heap non-mutation, 53-bit `SafeInt` bounds, valid Brand invariants | `A1`, `A2`, `A3`, `A8` |
+| **Shell Effect & FFI Safety** | `SoundTs.conditional_100_shell_safety` (Theorem 23) | Shell `Effect<Ok, Err>` terminates safely across FFI boundaries on `ExternalTsWorld` and preserves error/value types | `A1`, `A2`, `A3`, `A4`, `A8` |
+| **Finite-Domain Functional Spec** | `SoundTs.conditional_100_finite_spec` (Theorem 21 + 24) | Partitioned/enumerated finite domains satisfy locked specs on **100% of inputs — no `A7` needed** | `A1`, `A2`, `A3`, `A5`, `A6`, `A8` |
+| **Infinite-Domain Functional Spec** | `SoundTs.conditional_100_infinite_spec` (Theorem 22 + 24) | Infinite domains (`SafeInt`, `bigint`, `string`, `Array`) generalize universally from lifted V8 PBT + mutation killing | `A1`, `A2`, `A3`, `A5`, `A6`, `A7`, `A8` |
 
 ---
 
-## 2. Complete Specification of Trust Assumptions (`A1`–`A7`)
+## 2. Four Real Gaps Caught & Fixed by Lean Self-Auditing (v1.1 → v1.2)
 
-| ID | Name | Lean Representation | Verification / Mitigation | What Fails If Violated | Roadmap to Shrink / Eliminate |
-| --- | --- | --- | --- | --- | --- |
-| **A1** | Lean 4 Kernel & Standard Axioms | Lean 4.29.1 kernel + `[propext, Classical.choice, Quot.sound]` | Zero `sorry`, zero `admit`, zero custom `axiom`; verified via `lake build`, 44 self-tests, `#print axioms` | Mathematical proof soundness would break (kernel bug) | Irreducible formal proof checker base |
-| **A2** | Extractor & Static-Audit Faithfulness | `SoundTs.A2_ExtractorFaithful` | `diff-test.ts` (13 E2E + 28 concrete + 60 fuzz), Gate 1 zero-loophole AST audit (`@ts-ignore`/`any`/`!`/`as`/`eval` blocked), Gate 5 parity | An unmodeled TS corner case could mislower TS -> Lean IR | Replace `tsc` extractor with Lean-native parser + verified JS emitter |
-| **A3** | Lean ↔ Node.js V8 Runtime Equivalence | `SoundTs.A3_RuntimeEquiv` | Gate 5 cross-checks every first-order Core witness in both V8 and Lean `evalFuel`; `diff-test.ts` tests `2n**100n`, `-0`, `MAX_SAFE_INT+1`, Euclidean `div` | Valid Lean theorems might diverge at V8 runtime | Verified `ts_mini` -> JS compiler theorem in Lean 4 |
-| **A4** | External FFI & Trusted Import Contract | `SoundTs.A4_FfiContract` (`FfiWellTyped`) | Gate 1 blocks unapproved imports; Gate 2 confines FFI calls to `@layer shell`; `trustedImports` SHA-256 locked | Unverified external library or FFI handler could throw or mutate shared state | Keep `trustedImports` empty/minimal; freeze decoded values at border |
-| **A5** | SHA-256 Spec Lock & Host Integrity | `SoundTs.A5_SpecLockAssumptions` (`gate_tamper_resistance`) | Gate 1 recomputes SHA-256 over all `*.spec.ts`, `trustedImports`, `equivalentMutants`, and `thresholds`; rejects mocks/skips/`() => true` | AI agent could weaken specs silently without failing Gate 3/4 | Enforce human approval on `sound-ts.lock.json` via CI `CODEOWNERS` |
-| **A6** | Human Spec Business Adequacy | `SoundTs.A6_SpecAdequacy` | Human reviews ONLY `*.spec.ts` + `sound-ts.config.json`; Gate 3 enforces 100% export coverage + >= 1 concrete witness per function | An unstated business edge case could go unchecked | Irreducible specification step; minimized by small Human Review Surface |
-| **A7** | Fault-Coupling Hypothesis (Infinite Domains) | `SoundTs.A7_FaultCouplingHypothesis` | Gate 3 boundary sweeps + seeded PBT + differential oracles; Gate 4 single-order AST Mutation Testing (`scorePercent >= minMutationScore`) | A multi-site coupled bug escaping both PBT and single-order mutants could survive | Discharge per-function proofs directly in Lean 4 (`omega`/`decide`/SMT) to eliminate `A7` completely |
+Auditing our initial v1.1 Trust Model directly inside Lean 4 uncovered **4 real gaps**, all now fixed in `SoundTs/TrustModel.lean` and proven necessary in `SoundTs/TrustModelAudit.lean`:
+
+1. **Missing `A8` (Caller Input Well-Typedness)**: Core soundness assumed `ArgsHaveType`, meaning unverified external callers passing ill-typed values (`as any`, `NaN`, forged `Brand`) crash Core at runtime (proven in **Theorem 33**: `evalFuncCall ... = .stuck`). `A8` is now explicitly tracked in all 4 Guarantee Tiers and CLI reports.
+2. **Shell Theorem Disconnected from `ExternalTsWorld`**: v1.1 Theorem 23 only reasoned over Lean's internal `evalFuel`. `ExternalTsWorld` now models Shell (`A2_ShellExtractorFaithful`, `A3_ShellRuntimeEquiv`) so Theorem 23 certifies real TS/V8 Shell execution as well.
+3. **V8-Test → Lean Deductive Lifting Requires `EncodeInjectiveOn`**: Gate 3/4 execute tests on Node.js V8 rather than Lean. Proving `v8_test_lifts_to_lean` (**Theorem 24**) revealed that lifting V8 outputs back to Lean requires **output encoding injectivity (`EncodeInjectiveOn`)** — formally explaining why lossy JS nested `Option` collapse (`(T | undefined) | undefined`) breaks soundness (**Theorem 28**).
+4. **Binding Locked Spec IDs + Proving Consistency & Strict Necessity**: Theorems 21/22 now bind `s ∈ r.specs` directly via `specPred s.specId` and rewrite using `gate_tamper_resistance`; and Theorems 25–33 prove the model is inhabited (non-vacuous) and that every single assumption is strictly necessary.
 
 ---
 
-## 3. Practical Human Review Checklist
+## 3. Complete Specification of Assumptions (`A1`–`A8`) & Formal Audit Proofs
 
-Because implementation files (`core` & `shell`) are gated by `verify`, human reviewers only need to audit two things before approving `--update-lock`:
+| ID | Name | Lean Formalism | Verification / Mitigation (`Gate 1–5`) | Audited Counterexample (Strict Necessity) |
+| --- | --- | --- | --- | --- |
+| **A1** | Lean 4 Kernel & Standard Axioms | Lean 4.29.1 kernel + `[propext, Classical.choice, Quot.sound]` | Zero `sorry`/`admit`/custom `axiom`; 48 self-tests; `#print axioms` | Consistency Theorem 25 (`trust_model_consistent`) |
+| **A2** | Extractor & Static-Audit Faithfulness | `A2_ExtractorFaithful` / `A2_ShellExtractorFaithful` | Gate 1 static audit + Gate 2 `tsc` extraction + 101 diff checks | Theorem 26 (`necessity_of_A2_extractor`) |
+| **A3** | Lean ↔ V8 Equivalence & `EncodeInjectiveOn` | `A3_RuntimeEquiv` / `A3_ShellRuntimeEquiv` | Gate 5 per-witness V8↔Lean parity + 1-level Option enforcement | Theorems 27 & 28 (`necessity_of_A3_runtime_equiv`, `necessity_of_A3_encode_injective`) |
+| **A4** | External FFI & `trustedImports` Contract | `A4_FfiContract` (`FfiWellTyped`) | Gate 1 import allowlist + Gate 2 Shell confinement + human approval | Theorem 29 (`necessity_of_A4_ffi_contract`) |
+| **A5** | SHA-256 Spec Lock & Spec Hygiene | `A5_SpecLockAssumptions` | Gate 1 canonical SHA-256 verification + mock/skip/`() => true` ban | Theorem 30 (`necessity_of_A5_spec_lock`) |
+| **A6** | Human Spec Business Adequacy | `A6_SpecAdequacy` | Human reviews ONLY `*.spec.ts` + config; Gate 3 enforces 100% export coverage | Theorem 31 (`necessity_of_A6_spec_adequacy`) |
+| **A7** | Fault-Coupling Hypothesis (Infinite Domains) | `A7_FaultCouplingHypothesis` | Gate 3 boundary sweeps + seeded PBT; Gate 4 single-order AST mutation | Theorem 32 (`necessity_of_A7_fault_coupling`: `if x==777777` backdoor) |
+| **A8** | Caller Input Well-Typedness | `A8_CallerInputWellTyped` (`ArgsHaveType`) | Gate 2 Core↔Core typing + strict TS/`schemaDecode`/`inSafeIntRange` borders | Theorem 33 (`necessity_of_A8_caller_well_typed`) |
 
-1. **Specifications (`*.spec.ts`)**:
-   - Do concrete `witnesses` pin exact critical edge inputs (`0`, `1`, threshold boundaries)?
-   - Are finite enum / ADT functions covered by `exhaustive` cases?
-   - Do infinite functions state real algebraic/conservation/oracle invariants (`A6`)?
-2. **Boundary Configuration (`sound-ts.config.json`)**:
-   - Is `trustedImports.core` empty (or minimally justified `A4`)?
-   - Is every entry in `equivalentMutants` mathematically equivalent and genuinely unkillable?
-   - Are `thresholds.minMutationScore` and `requireSpecLock` strict?
+---
+
+## 4. Practical Human Review Checklist
+
+Before approving `--update-lock`, human reviewers audit only `*.spec.ts` + `sound-ts.config.json`:
+1. **`*.spec.ts` (`A6`)**: Concrete witnesses cover critical edge values; finite types have `exhaustive` cases; infinite functions state genuine invariants/oracles.
+2. **`sound-ts.config.json` (`A4` & `A5`)**: `trustedImports` is empty or minimally justified; every `equivalentMutants` entry is mathematically equivalent; strict thresholds enabled.
+3. **Caller Boundaries (`A8`)**: External TS callers decode untrusted data with `schemaDecode` / `inSafeIntRange` rather than unchecked casts.

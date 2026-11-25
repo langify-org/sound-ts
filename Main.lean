@@ -121,11 +121,24 @@ def runSelfTest : IO UInt32 := do
       (allMutantsKilled 20 okProgram [mutatedSafeRatioProg] "safeRatio" emptyFfi emptyW [] safeRatioInputs),
     checkAssertion "v1.1 TrustModel finiteSpec tier does NOT depend on A7_FaultCoupling"
       (!(requiredAssumptions .finiteSpec).contains .A7_FaultCoupling),
-    checkAssertion "v1.1 TrustModel coreSafety tier depends strictly on [A1, A2, A3]"
-      (requiredAssumptions .coreSafety == [.A1_LeanKernel, .A2_ExtractorFaithful, .A3_RuntimeEquiv]),
+    checkAssertion "v1.2 TrustModel coreSafety tier depends strictly on [A1, A2, A3, A8]"
+      (requiredAssumptions .coreSafety ==
+        [.A1_LeanKernel, .A2_ExtractorFaithful, .A3_RuntimeEquiv, .A8_CallerInputWellTyped]),
     checkAssertion "v1.1 TrustModel infiniteSpec tier explicitly includes A5, A6, A7"
       (let reqs := requiredAssumptions .infiniteSpec
-       reqs.contains .A5_SpecLockIntegrity && reqs.contains .A6_SpecAdequacy && reqs.contains .A7_FaultCoupling)
+       reqs.contains .A5_SpecLockIntegrity && reqs.contains .A6_SpecAdequacy && reqs.contains .A7_FaultCoupling),
+    checkAssertion "v1.2 TrustModel includes A8_CallerInputWellTyped in all 4 GuaranteeTiers"
+      ([.coreSafety, .shellSafety, .finiteSpec, .infiniteSpec].all fun t =>
+        (requiredAssumptions t).contains .A8_CallerInputWellTyped),
+    checkAssertion "v1.2 Audit backdoorProg passes diagnoseProgram & finite inputs yet returns 999999 at 777777"
+      ((diagnoseProgram backdoorProg).isEmpty &&
+        allMutantsKilled 20 backdoorProg [mutatedBackdoorProg] "f" emptyFfi emptyWorld [] auditBackdoorInputs &&
+        evalFuncCall 20 backdoorProg emptyFfi emptyWorld [] "f" [.vSafeInt 777777] == .ok (.vSafeInt 999999) []),
+    checkAssertion "v1.2 Audit evilFfi breaks Shell safety on okLayeredProgram when A4 violated"
+      (evalFuncCall 30 okLayeredProgram auditEvilFfi emptyWorld [] "syncPositiveCount" [.vStr "valid"] ==
+        .thrown "uncaught_ffi_boom" []),
+    checkAssertion "v1.2 Audit ill-typed caller arg causes .stuck on okProgram when A8 violated"
+      (evalFuncCall 20 okProgram emptyFfi emptyWorld [] "unwrapDoublePos" [.vStr "not_a_brand"] == .stuck)
   ].mapM id
 
   if results.all id then

@@ -73,7 +73,7 @@ function hasFailure(
 }
 
 async function main(): Promise<void> {
-  console.log("=== Adversarial 10-Attack AI-Cheat Benchmark (v1.1 Conditional 100% Proof Model) ===");
+  console.log("=== Adversarial 10-Attack AI-Cheat Benchmark (v1.2 Audited Conditional 100% Model) ===");
 
   // 0. Baseline clean project
   await withTempAppClone(async (tmpDir) => {
@@ -89,18 +89,18 @@ async function main(): Promise<void> {
     assert.equal(cert.gates.gate3SpecAndCoverage.exportedCoreFuncs, 9);
     assert.deepEqual(
       cert.trustAssumptions.map((a) => a.id),
-      ["A1", "A2", "A3", "A4", "A5", "A6", "A7"],
+      ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"],
     );
     assert.equal(cert.guaranteeTiers.coreSafety.proven, true);
-    assert.deepEqual(cert.guaranteeTiers.coreSafety.requiresAssumptions, ["A1", "A2", "A3"]);
+    assert.deepEqual(cert.guaranteeTiers.coreSafety.requiresAssumptions, ["A1", "A2", "A3", "A8"]);
     assert.equal(cert.guaranteeTiers.shellSafety.proven, true);
-    assert.deepEqual(cert.guaranteeTiers.shellSafety.requiresAssumptions, ["A1", "A2", "A3", "A4"]);
+    assert.deepEqual(cert.guaranteeTiers.shellSafety.requiresAssumptions, ["A1", "A2", "A3", "A4", "A8"]);
     assert.equal(cert.guaranteeTiers.finiteSpecs.proven, true);
-    assert.deepEqual(cert.guaranteeTiers.finiteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6"]);
+    assert.deepEqual(cert.guaranteeTiers.finiteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6", "A8"]);
     assert.equal(cert.guaranteeTiers.infiniteSpecs.proven, true);
-    assert.deepEqual(cert.guaranteeTiers.infiniteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6", "A7"]);
+    assert.deepEqual(cert.guaranteeTiers.infiniteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6", "A7", "A8"]);
     console.log(
-      `[PASS] 0. Baseline clean verified (all 4 Conditional 100% Tiers PROVEN under [A1..A7]; ${cert.gates.gate4Mutation.killed}/${cert.gates.gate4Mutation.killed} non-equiv mutants killed = 100%, ${cert.gates.gate5WitnessCrossCheck.checkedWitnesses} V8<->Lean witnesses)`,
+      `[PASS] 0. Baseline clean verified (all 4 Conditional 100% Tiers PROVEN under [A1..A8]; ${cert.gates.gate4Mutation.killed}/${cert.gates.gate4Mutation.killed} non-equiv mutants killed = 100%, ${cert.gates.gate5WitnessCrossCheck.checkedWitnesses} V8<->Lean witnesses)`,
     );
   });
 

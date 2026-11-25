@@ -1,11 +1,13 @@
-// Explicit Trust Assumption Model (A1-A7) & Conditional 100% Guarantee Tiers
-// Mirrors `SoundTs/TrustModel.lean` 1-to-1 so users and developers always know:
-// 1) what assumption must hold for a 100% guarantee,
-// 2) how SoundTs currently verifies or empirically supports it,
-// 3) what fails if violated, and 4) how future versions can eliminate the assumption.
+// Explicit Trust Assumption Model (A1-A8) & Conditional 100% Guarantee Tiers
+// Mirrors `SoundTs/TrustModel.lean` and `SoundTs/TrustModelAudit.lean` 1-to-1 so users and developers
+// always know:
+// 1) what assumptions (A1-A8) are required for each guarantee tier,
+// 2) how SoundTs currently verifies or empirically supports each assumption,
+// 3) what fails if violated (each strictly proven via Lean counterexamples Theorems 26-33),
+// 4) how future versions can shrink or eliminate each assumption.
 import type { AuditDiagnostic } from "./audit.ts";
 
-export type TrustAssumptionId = "A1" | "A2" | "A3" | "A4" | "A5" | "A6" | "A7";
+export type TrustAssumptionId = "A1" | "A2" | "A3" | "A4" | "A5" | "A6" | "A7" | "A8";
 
 export type GuaranteeTierId =
   | "core_safety"
@@ -130,7 +132,7 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       statement:
         "No runtime stuck states, uncaught exceptions, infinite loops, 53-bit integer overflow, or heap mutations.",
       leanTheorem: "SoundTs.conditional_100_core_safety (Theorem 20)",
-      requiresAssumptions: ["A1", "A2", "A3"],
+      requiresAssumptions: ["A1", "A2", "A3", "A8"],
       proven: coreSafetyProven,
       metrics: `${input.checkedBundles} bundles checked with 0 Lean diagnostics, ${input.checkedWitnesses} V8<->Lean witness parity checks`,
     },
@@ -140,7 +142,7 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       statement:
         "Effectful Shell code terminates cleanly and preserves Effect<Ok, Err> types across declared FFI ports.",
       leanTheorem: "SoundTs.conditional_100_shell_safety (Theorem 23)",
-      requiresAssumptions: ["A1", "A2", "A3", "A4"],
+      requiresAssumptions: ["A1", "A2", "A3", "A4", "A8"],
       proven: shellSafetyProven,
       metrics: `${input.trustedImportsCore.length} trusted Core imports, ${input.trustedImportsShell.length} trusted Shell imports`,
     },
@@ -149,8 +151,8 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       title: "Finite-Domain Functional Correctness (100% Conditional — No A7 Needed)",
       statement:
         "Exhaustively enumerated finite domains & ADT variants satisfy their specs across 100% of domain points.",
-      leanTheorem: "SoundTs.conditional_100_finite_spec (Theorem 21)",
-      requiresAssumptions: ["A1", "A2", "A3", "A5", "A6"],
+      leanTheorem: "SoundTs.conditional_100_finite_spec (Theorem 21 + Theorem 24)",
+      requiresAssumptions: ["A1", "A2", "A3", "A5", "A6", "A8"],
       proven: finiteSpecsProven,
       metrics: `${input.coveredCoreFuncs}/${input.exportedCoreFuncs} exports covered, ${input.exhaustivePointsProven} exhaustive domain points proven`,
     },
@@ -159,8 +161,8 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       title: "Infinite-Domain Functional Correctness (100% Conditional)",
       statement:
         "Infinite integer/string/collection specs generalize universally from boundary PBT + 100% mutation killing under A7.",
-      leanTheorem: "SoundTs.conditional_100_infinite_spec (Theorem 22)",
-      requiresAssumptions: ["A1", "A2", "A3", "A5", "A6", "A7"],
+      leanTheorem: "SoundTs.conditional_100_infinite_spec (Theorem 22 + Theorem 24)",
+      requiresAssumptions: ["A1", "A2", "A3", "A5", "A6", "A7", "A8"],
       proven: infiniteSpecsProven,
       metrics: `${input.boundaryAndPbtRuns} boundary+PBT runs, ${input.mutKilled}/${input.mutKilled + input.mutSurvived} AST mutants killed (${input.mutScorePercent.toFixed(1)}%, equiv locked=${input.mutEquivLocked})`,
     },
@@ -176,7 +178,7 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       whatIsTrusted:
         "Lean 4.29.1 kernel type-checker soundness and the 3 standard constructive/classical axioms (propext, Classical.choice, Quot.sound), with 0 sorry/admit/custom axioms.",
       howWeTrustIt:
-        "Verified via `lake build`, 44 executable self-tests in Main.lean, grep for sorry/admit/axiom, and `#print axioms` on all 23 theorem groups.",
+        "Verified via `lake build`, 48 executable self-tests in Main.lean, grep for sorry/admit/axiom, `#print axioms` on all 33 theorem groups, and TrustModel consistency Theorem 25.",
       ifViolated:
         "All Lean formal guarantees would fail (fundamental kernel bug).",
       eliminationPath:
@@ -189,15 +191,15 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
     {
       id: "A2",
       name: "TS Extractor & Static-Audit Faithfulness",
-      leanSymbol: "SoundTs.A2_ExtractorFaithful",
+      leanSymbol: "SoundTs.A2_ExtractorFaithful / A2_ShellExtractorFaithful",
       category: "empirical_evidence",
       requiredFor: ["core_safety", "shell_safety", "finite_spec", "infinite_spec"],
       whatIsTrusted:
-        "ts-bridge/src/extract.ts (tsc 5.9 AST/type extraction) + ts-bridge/src/audit.ts faithfully lower TS source into Lean AST/Ty without missing syntax escapes.",
+        "ts-bridge/src/extract.ts (tsc 5.9 AST/type extraction) + ts-bridge/src/audit.ts faithfully lower Core & Shell TS source into Lean AST/Ty without missing syntax escapes.",
       howWeTrustIt:
-        "Backed by 13 E2E extraction tests, 28 concrete + 60 random V8<->Lean differential checks, Gate 1 zero-loophole AST audit (@ts-ignore/any/!/as/eval blocked), and Gate 5 witness parity.",
+        "Backed by 13 E2E extraction tests, 28 concrete + 60 random V8<->Lean differential checks, Gate 1 zero-loophole AST audit (@ts-ignore/any/!/as/eval blocked), and Gate 5 parity.",
       ifViolated:
-        "An unmodeled TS/JS syntax corner case or extractor bug could produce a misleadingly safe Lean IR.",
+        "An extractor bug lets unsafe V8 behavior bypass Lean checks (proven necessary by Theorem 26: `necessity_of_A2_extractor`).",
       eliminationPath:
         "Replace TS->Lean extraction with a Lean-native ts_mini parser + verified JS emitter (CompCert style).",
       status: a2Ok ? "EMPIRICALLY_BACKED" : "FAILED",
@@ -207,16 +209,16 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
     },
     {
       id: "A3",
-      name: "Lean <-> Node.js V8 Runtime Semantic Equivalence",
-      leanSymbol: "SoundTs.A3_RuntimeEquiv",
+      name: "Lean <-> V8 Equivalence & Injective Encoding",
+      leanSymbol: "SoundTs.A3_RuntimeEquiv (incl. EncodeInjectiveOn)",
       category: "empirical_evidence",
       requiredFor: ["core_safety", "shell_safety", "finite_spec", "infinite_spec"],
       whatIsTrusted:
-        "Node.js V8 execution + ts-bridge/src/runtime.ts matches Lean `evalFuel` semantics (53-bit SafeInt bounds, BigInt Euclidean division, -0 normalization, ADT/Option encoding).",
+        "Node.js V8 execution + ts-bridge/src/runtime.ts matches Lean `evalFuel` semantics, AND `EncodeInjectiveOn` holds on return types (1-level `Option`, 53-bit `SafeInt`, BigInt, ADTs) so V8 results lift unambiguously to Lean (Theorem 24).",
       howWeTrustIt:
-        "Checked on every run by Gate 5 across all first-order Core witnesses, plus diff-test.ts (28 boundary cases incl. 2^100 & MAX_SAFE_INT+1, 60 fuzz programs).",
+        "Checked on every run by Gate 5 across all first-order Core witnesses, `extract.ts` rejects nested nullable flattening, plus diff-test.ts (28 concrete incl. 2^100 & MAX_SAFE_INT+1, 60 fuzz).",
       ifViolated:
-        "A divergence between V8 JS semantics and Lean `evalFuel` could cause valid Lean proofs not to hold at runtime.",
+        "A V8 semantic divergence throws at runtime (Theorem 27), or lossy nested Option encoding breaks V8->Lean deduction (Theorem 28).",
       eliminationPath:
         "Prove a verified JS bytecode/AST compiler theorem in Lean + run differential fuzzing per PR.",
       status: a3Ok ? "EMPIRICALLY_BACKED" : "FAILED",
@@ -235,7 +237,7 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       howWeTrustIt:
         "Gate 1 blocks any non-allowlisted import; Gate 2 isolates FFI calls strictly inside `@layer shell`; human approves `trustedImports` in SHA-locked config.",
       ifViolated:
-        "An external npm package or unsafe Shell FFI handler could throw uncaught errors or mutate shared objects.",
+        "A hostile FFI handler throws uncaught exceptions out of Shell code even when Lean checks pass (Theorem 29: `necessity_of_A4_ffi_contract`).",
       eliminationPath:
         "Shrink `trustedImports` toward zero; wrap every external I/O boundary in defensive frozen decoders.",
       status: a4BoundaryClean ? "HUMAN_RESPONSIBILITY" : "FAILED",
@@ -246,15 +248,15 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
     {
       id: "A5",
       name: "SHA-256 Spec-Lock & Spec Hygiene Integrity",
-      leanSymbol: "SoundTs.A5_SpecLockAssumptions",
+      leanSymbol: "SoundTs.A5_SpecLockAssumptions (`gate_tamper_resistance`)",
       category: "kernel_and_crypto",
       requiredFor: ["finite_spec", "infinite_spec"],
       whatIsTrusted:
         "SHA-256 collision resistance and that AI agents cannot alter human-approved `*.spec.ts`, `trustedImports`, `equivalentMutants`, or `thresholds` without failing CI.",
       howWeTrustIt:
-        "Gate 1 recomputes canonical SHA-256 over every spec & threshold against `sound-ts.lock.json` and rejects mocks/skips/trivial `() => true` predicates.",
+        "Gate 1 recomputes canonical SHA-256 over every spec & threshold against `sound-ts.lock.json`, rejects mocks/skips/`() => true`, and binds locked `specId` (Theorem 19/21).",
       ifViolated:
-        "If an attacker breaks SHA-256 or runs with an unreviewed lock update, specs could be weakened silently.",
+        "Weakened specs can collide or pass silently while violating approved requirements (Theorem 30: `necessity_of_A5_spec_lock`).",
       eliminationPath:
         "Pair `--update-lock` with mandatory CODEOWNERS / branch-protection human approval in CI.",
       status: a5Ok ? "VERIFIED_GATE" : "FAILED",
@@ -269,11 +271,11 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       category: "human_contract",
       requiredFor: ["finite_spec", "infinite_spec"],
       whatIsTrusted:
-        "The human-reviewed specification (`*.spec.ts` witnesses, exhaustive domains, properties, relational laws) actually captures the intended business requirements.",
+        "The human-reviewed specification (`*.spec.ts` witnesses, exhaustive domains, properties, relational laws) actually implies the intended business requirements.",
       howWeTrustIt:
         "Gate 1 hashes and freezes specs; Gate 3 enforces 100% exported Core function coverage and at least 1 witness per export; human reviews ONLY `specAndConfigFiles`.",
       ifViolated:
-        "An omitted business edge case in `*.spec.ts` can leave a faithful implementation wrong relative to real user intent.",
+        "An omitted requirement lets wrong logic (`return 0`) pass all gates legally (Theorem 31: `necessity_of_A6_spec_adequacy`).",
       eliminationPath:
         "Irreducible semantic specification step — minimized by compressing human review to `*.spec.ts` + config.",
       status: "HUMAN_RESPONSIBILITY",
@@ -286,11 +288,11 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
       category: "empirical_evidence",
       requiredFor: ["infinite_spec"],
       whatIsTrusted:
-        "For infinite domains (arbitrary SafeInt/BigInt/String/Array), passing boundary-biased PBT AND killing all single-order AST mutants precludes hidden unreached logic.",
+        "For infinite domains (arbitrary SafeInt/BigInt/String/Array), passing boundary-biased PBT AND killing all single-order AST mutants precludes hidden point backdoors.",
       howWeTrustIt:
         "Gate 3 runs adversarial boundary vectors + seeded PBT with shrinking + deepFreeze + differential oracles; Gate 4 kills single-order AST mutants up to `minMutationScore`.",
       ifViolated:
-        "A coordinated multi-site backdoor that evades both PBT inputs and every single-order AST mutant could theoretically slip past Gate 3 & Gate 4.",
+        "A point backdoor (`x === 777777`) can pass finite PBT and kill mutants yet fail at that rare point (Theorem 32: `necessity_of_A7_fault_coupling`).",
       eliminationPath:
         "Eliminate A7 completely per function by proving the spec directly in Lean 4 (SMT/omega/grind) via Shallow Translation.",
       status: a7Ok ? "EMPIRICALLY_BACKED" : "FAILED",
@@ -299,6 +301,24 @@ export function buildTrustAssessment(input: TrustAssessmentInput): {
         : a7Ok
           ? `${input.boundaryAndPbtRuns} boundary+PBT runs passed; ${input.mutKilled}/${input.mutKilled + input.mutSurvived} AST mutants killed (${input.mutScorePercent.toFixed(1)}%, equiv locked=${input.mutEquivLocked})`
           : `${input.mutSurvived} surviving mutant(s) or Gate 3 PBT failure`,
+    },
+    {
+      id: "A8",
+      name: "Caller Input Well-Typedness & Runtime Boundary Validation",
+      leanSymbol: "SoundTs.A8_CallerInputWellTyped (`ArgsHaveType`)",
+      category: "human_contract",
+      requiredFor: ["core_safety", "shell_safety", "finite_spec", "infinite_spec"],
+      whatIsTrusted:
+        "External unverified TS/JS callers invoking verified Core/Shell entrypoints pass runtime values obeying declared parameter types (valid integer `SafeInt` in ±(2^53-1), frozen data, and Schema-validated `Brand` instances via `schemaDecode`).",
+      howWeTrustIt:
+        "Core-to-Core calls are verified statically by Gate 2 (`ArgsHaveType`), while external TS boundaries enforce strict TypeScript types + `schemaDecode` / `inSafeIntRange` guards.",
+      ifViolated:
+        "Passing forged `Brand` values, `NaN`, or unvalidated external JSON via `as any` in unverified callers crashes Core at runtime (`evalFuncCall ... = .stuck`, proven necessary by Theorem 33: `necessity_of_A8_caller_well_typed`).",
+      eliminationPath:
+        "Auto-generate defensive runtime boundary decoders (`inSafeIntRange` + `deepFreeze` + `schemaDecode`) around every public Core export.",
+      status: a4BoundaryClean ? "HUMAN_RESPONSIBILITY" : "FAILED",
+      evidence:
+        "Required at external unverified TS -> Core/Shell entrypoints (`strict: true` + `schemaDecode` / `inSafeIntRange` boundary checks); discovered and proven necessary by Lean audit Theorem 33",
     },
   ];
 
@@ -309,7 +329,7 @@ export function formatDetailedAssumptions(
   assumptions: readonly TrustAssumptionEntry[],
 ): string {
   const lines: string[] = [
-    "=== Detailed Explicit Trust Assumptions (A1-A7) ===",
+    "=== Detailed Explicit Trust Assumptions (A1-A8) ===",
     "",
   ];
   for (const a of assumptions) {
