@@ -4,10 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
-import { extractPrograms, type SoundProgram } from "./extract.ts";
+import { extractBundledProgram, extractPrograms, type SoundProgram } from "./extract.ts";
 import { type SoundTy, type SoundVal, jsToSoundVal } from "./runtime.ts";
 import * as validCore from "../examples/valid-core.ts";
 import * as validSub from "../examples/valid-subtyping-closures.ts";
+import * as pipelineMod from "../realistic-app/pipeline.ts";
+import * as syncShellMod from "../realistic-app/sync-shell.ts";
 import * as rt from "./runtime.ts";
 
 const THIS_DIR = path.dirname(url.fileURLToPath(import.meta.url));
@@ -710,6 +712,77 @@ for (let i = 0; i < FUZZ_COUNT; i++) {
   });
 }
 
+// === Part 4: Realistic multi-file app & buggy PR candidate (v0.6) ===
+const realisticCleanPath = path.resolve(BRIDGE_DIR, "realistic-app/sync-shell.ts");
+const realisticBuggyPath = path.resolve(BRIDGE_DIR, "realistic-app/buggy-pr-candidate.ts");
+const realisticCleanBundle = extractBundledProgram(realisticCleanPath, TSCONFIG_PATH);
+const realisticBuggyBundle = extractBundledProgram(realisticBuggyPath, TSCONFIG_PATH);
+
+assert.equal(
+  realisticCleanBundle.bundledFiles.length,
+  3,
+  `Expected 3 bundled files for sync-shell.ts, got ${realisticCleanBundle.bundledFiles.length}`,
+);
+assert.equal(typeof syncShellMod.processCheckout, "function");
+
+batchReqs.push({
+  id: "realistic:clean-lint",
+  kind: "lint",
+  program: realisticCleanBundle.program,
+});
+batchReqs.push({
+  id: "realistic:buggy-lint",
+  kind: "lint",
+  program: realisticBuggyBundle.program,
+});
+
+const realisticCartJs = [
+  { sku: "A", unitCents: 500, qty: 3, couponOffCents: 200 },
+  { sku: "B", unitCents: 400, qty: 2 },
+];
+const realisticCartLean: SoundVal[] = [
+  {
+    tag: "vRecord",
+    fields: [
+      ["sku", { tag: "vStr", val: "A" }],
+      ["unitCents", { tag: "vSafeInt", val: 500 }],
+      ["qty", { tag: "vSafeInt", val: 3 }],
+      ["couponOffCents", { tag: "vSome", val: { tag: "vSafeInt", val: 200 } }],
+    ],
+  },
+  {
+    tag: "vRecord",
+    fields: [
+      ["sku", { tag: "vStr", val: "B" }],
+      ["unitCents", { tag: "vSafeInt", val: 400 }],
+      ["qty", { tag: "vSafeInt", val: 2 }],
+      ["couponOffCents", { tag: "vNone" }],
+    ],
+  },
+];
+batchReqs.push({
+  id: "realistic:computeNetTotal",
+  kind: "eval",
+  program: realisticCleanBundle.program,
+  fn: "computeNetTotal",
+  args: [
+    { tag: "vList", elems: realisticCartLean },
+    { tag: "vSome", val: { tag: "vSafeInt", val: 100 } },
+  ],
+  fuel: 300,
+});
+batchReqs.push({
+  id: "realistic:scaleNanoLedger",
+  kind: "eval",
+  program: realisticCleanBundle.program,
+  fn: "scaleNanoLedger",
+  args: [
+    { tag: "vSafeInt", val: 1500 },
+    { tag: "vInt", val: "3" },
+  ],
+  fuel: 300,
+});
+
 const respMap = runLeanBatch(batchReqs);
 
 // Verify Part 1
@@ -755,3 +828,57 @@ for (const fc of fuzzCases) {
   assert.deepEqual(r.outcome?.val, v8Val, `${fc.id} V8 vs Lean divergence`);
 }
 console.log(`[PASS] Differential fuzzing (${FUZZ_COUNT}/${FUZZ_COUNT} random ts_mini programs match identically between Node.js V8 and Lean 4)`);
+
+// Verify Part 4
+const cleanLintResp = respMap.get("realistic:clean-lint")!;
+assert.equal(
+  cleanLintResp.checked,
+  true,
+  `Expected realistic-app clean bundle to pass lint, got: ${JSON.stringify(cleanLintResp.diagnostics)}`,
+);
+assert.equal(cleanLintResp.diagnostics?.length ?? 0, 0);
+console.log(
+  `[PASS] Realistic multi-file bundle accepted (${realisticCleanBundle.bundledFiles.length} files merged cleanly)`,
+);
+
+const buggyLintResp = respMap.get("realistic:buggy-lint")!;
+assert.equal(buggyLintResp.checked, false, "Expected buggy-pr-candidate.ts to fail lint");
+const buggyCodes = new Set((buggyLintResp.diagnostics ?? []).map((d) => d.code));
+for (const expectedCode of [
+  "UncheckedSafeIntArith",
+  "ForbiddenImpureGlobal",
+  "ForbiddenMutation",
+  "ForbiddenSwitchDefault",
+  "ForbiddenThrow",
+  "CoreCallsFfi",
+  "ForbiddenUnsafeCast",
+]) {
+  assert.ok(
+    buggyCodes.has(expectedCode),
+    `Expected diagnostic code ${expectedCode}, got [${[...buggyCodes].join(", ")}]`,
+  );
+}
+console.log(
+  `[PASS] Realistic PR candidate multi-error diagnostics caught (${buggyLintResp.diagnostics?.length ?? 0} diagnostics, codes: ${[...buggyCodes].join(", ")})`,
+);
+
+const netTotalResp = respMap.get("realistic:computeNetTotal")!;
+assert.equal(netTotalResp.checked, true, "realistic:computeNetTotal must be checked");
+assert.equal(netTotalResp.outcome?.tag, "ok", `realistic:computeNetTotal outcome: ${netTotalResp.outcome?.tag}`);
+assert.deepEqual(netTotalResp.outcome?.heap, [], "pure core must not mutate heap");
+assert.deepEqual(
+  netTotalResp.outcome?.val,
+  jsToSoundVal({ tag: "safeInt" }, pipelineMod.computeNetTotal(realisticCartJs, 100)),
+  "computeNetTotal V8 vs Lean mismatch",
+);
+
+const scaleResp = respMap.get("realistic:scaleNanoLedger")!;
+assert.equal(scaleResp.checked, true, "realistic:scaleNanoLedger must be checked");
+assert.equal(scaleResp.outcome?.tag, "ok", `realistic:scaleNanoLedger outcome: ${scaleResp.outcome?.tag}`);
+assert.deepEqual(scaleResp.outcome?.heap, [], "pure core must not mutate heap");
+assert.deepEqual(
+  scaleResp.outcome?.val,
+  jsToSoundVal({ tag: "result", ok: { tag: "int" }, err: { tag: "str" } }, pipelineMod.scaleNanoLedger(1500, 3n)),
+  "scaleNanoLedger V8 vs Lean mismatch",
+);
+console.log("[PASS] Realistic multi-file Core V8 vs Lean 4 differential eval matched cleanly (2/2)");

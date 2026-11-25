@@ -1,4 +1,5 @@
-// TypeScript Compiler API AST & Type Extractor -> SoundTs JSON Program (v0.5)
+// TypeScript Compiler API AST & Type Extractor -> SoundTs JSON Program (v0.6)
+// Supports single files, multi-file relative import DAG bundling, and resilient per-declaration scanning.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import ts from "typescript";
@@ -40,6 +41,21 @@ export interface SoundProgram {
   schemas: SoundSchemaDecl[];
   ffis: SoundFfiDecl[];
   funcs: SoundFuncDecl[];
+}
+
+export interface UnsupportedDecl {
+  declKind: "schema" | "ffi" | "func" | "class" | "stmt";
+  name: string;
+  span: SoundSourceSpan;
+  reason: string;
+}
+
+export interface ScanFileResult {
+  file: string;
+  program: SoundProgram;
+  unsupported: UnsupportedDecl[];
+  skippedTypeDecls: number;
+  skippedConstDecls: number;
 }
 
 interface ExtractCtx {
@@ -249,7 +265,7 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
     return { tag: "list", elem };
   }
 
-  // Union: Result<T, E>, tagged ADT, or Option (`T | undefined`)
+  // Union: Option (`T | undefined`), Result<T, E>, or tagged ADT
   if (t.isUnion()) {
     const hasUndef = t.types.some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0);
     if (hasUndef) {
@@ -452,6 +468,23 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     return { tag: "strLit", val: node.text };
   }
+  if (ts.isTemplateExpression(node)) {
+    let acc: Record<string, unknown> = { tag: "strLit", val: node.head.text };
+    for (const span of node.templateSpans) {
+      const exprTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(span.expression));
+      if (exprTy.tag !== "str" && exprTy.tag !== "brand") {
+        throw new Error(`Unsupported non-string template interpolation (${exprTy.tag}): ${span.expression.getText()}`);
+      }
+      const part = exprTy.tag === "brand"
+        ? { tag: "brandUnwrap", target: extractExpr(ctx, span.expression) }
+        : extractExpr(ctx, span.expression);
+      acc = { tag: "binOp", op: "strConcat", lhs: acc, rhs: part };
+      if (span.literal.text.length > 0) {
+        acc = { tag: "binOp", op: "strConcat", lhs: acc, rhs: { tag: "strLit", val: span.literal.text } };
+      }
+    }
+    return acc;
+  }
   if (node.kind === ts.SyntaxKind.TrueKeyword) {
     return { tag: "boolLit", val: true };
   }
@@ -492,6 +525,9 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   }
 
   if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+    if (node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) {
+      throw new Error("Unsupported async arrow function (external Promise/async boundary)");
+    }
     const sig = ctx.checker.getSignatureFromDeclaration(node);
     const params: [string, SoundTy][] = node.parameters.map((p, idx) => {
       const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
@@ -672,6 +708,23 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   if (ts.isObjectLiteralExpression(node)) {
     const objTy = ctx.checker.getContextualType(node) ?? ctx.checker.getTypeAtLocation(node);
     const soundTy = tsTypeToSoundTy(ctx, objTy);
+    if (soundTy.tag === "result") {
+      let ctorTag = "";
+      let valExpr: Record<string, unknown> = { tag: "unitLit" };
+      for (const prop of node.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+          const k = getPropertyNameText(prop.name);
+          if (k === "tag" && ts.isStringLiteral(prop.initializer)) ctorTag = prop.initializer.text;
+          else if (k === "value" || k === "error") valExpr = extractExpr(ctx, prop.initializer);
+        } else if (ts.isShorthandPropertyAssignment(prop)) {
+          if (prop.name.text === "value" || prop.name.text === "error") {
+            valExpr = { tag: "var", name: prop.name.text };
+          }
+        }
+      }
+      if (ctorTag === "ok") return { tag: "ok", val: valExpr, errTy: soundTy.err };
+      if (ctorTag === "err") return { tag: "err", val: valExpr, okTy: soundTy.ok };
+    }
     if (soundTy.tag === "adt") {
       let ctorTag = "";
       let payloadExpr: Record<string, unknown> = { tag: "unitLit" };
@@ -699,6 +752,8 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       } else if (ts.isShorthandPropertyAssignment(prop)) {
         const valExpr: Record<string, unknown> = { tag: "var", name: prop.name.text };
         fields.push([prop.name.text, maybeWrapOption(expectedFieldMap?.get(prop.name.text), valExpr, ctx.checker.getTypeAtLocation(prop.name))]);
+      } else {
+        throw new Error(`Unsupported object property syntax: ${prop.getText()}`);
       }
     }
     return { tag: "recordLit", fields };
@@ -714,26 +769,30 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
 
     if (ts.isPropertyAccessExpression(callee)) {
       const method = callee.name.text;
-      const xsExpr = extractExpr(ctx, callee.expression);
-      if (method === "map" && node.arguments.length === 1) {
-        const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
-        return { tag: "listMap", xs: xsExpr, elemVar: cb.params[0] ?? "_", body: cb.expr };
+      const targetTsTy = ctx.checker.getTypeAtLocation(callee.expression);
+      if (ctx.checker.isArrayType(targetTsTy)) {
+        const xsExpr = extractExpr(ctx, callee.expression);
+        if (method === "map" && node.arguments.length === 1) {
+          const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
+          return { tag: "listMap", xs: xsExpr, elemVar: cb.params[0] ?? "_", body: cb.expr };
+        }
+        if (method === "filter" && node.arguments.length === 1) {
+          const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
+          return { tag: "listFilter", xs: xsExpr, elemVar: cb.params[0] ?? "_", pred: cb.expr };
+        }
+        if (method === "reduce" && node.arguments.length === 2) {
+          const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
+          return {
+            tag: "listReduce",
+            xs: xsExpr,
+            init: extractExpr(ctx, node.arguments[1]!),
+            accVar: cb.params[0] ?? "acc",
+            elemVar: cb.params[1] ?? "el",
+            body: cb.expr,
+          };
+        }
       }
-      if (method === "filter" && node.arguments.length === 1) {
-        const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
-        return { tag: "listFilter", xs: xsExpr, elemVar: cb.params[0] ?? "_", pred: cb.expr };
-      }
-      if (method === "reduce" && node.arguments.length === 2) {
-        const cb = extractBodyOfCallback(ctx, node.arguments[0]!);
-        return {
-          tag: "listReduce",
-          xs: xsExpr,
-          init: extractExpr(ctx, node.arguments[1]!),
-          accVar: cb.params[0] ?? "acc",
-          elemVar: cb.params[1] ?? "el",
-          body: cb.expr,
-        };
-      }
+      throw new Error(`Unsupported method call '${calleeText}(...)' (external/DOM/stdlib method)`);
     }
 
     if (ts.isIdentifier(callee)) {
@@ -870,6 +929,13 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
         };
       }
 
+      // Check ambient lib/npm global calls (like encodeURIComponent, btoa, parseInt)
+      const sym = ctx.checker.getSymbolAtLocation(callee);
+      const declFile = sym?.declarations?.[0]?.getSourceFile().fileName ?? "";
+      if (declFile.includes("node_modules") || declFile.includes("typescript/lib/lib.")) {
+        throw new Error(`Unsupported external/stdlib global call '${fn}' (${path.basename(declFile)})`);
+      }
+
       const resolvedSig = ctx.checker.getResolvedSignature(node);
       const expectedParams: SoundTy[] = resolvedSig
         ? resolvedSig.parameters.map((p) => {
@@ -899,7 +965,6 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       };
     }
 
-    // Immediate/expression closure invocation
     return {
       tag: "callClosure",
       callee: extractExpr(ctx, callee),
@@ -907,7 +972,7 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
     };
   }
 
-  throw new Error(`Unsupported TS expression (${ts.SyntaxKind[node.kind]}): ${node.getText()}`);
+  throw new Error(`Unsupported TS expression (${ts.SyntaxKind[node.kind]}): ${node.getText().slice(0, 80)}`);
 }
 
 function extractSwitchStmt(ctx: ExtractCtx, stmt: ts.SwitchStatement): Record<string, unknown> {
@@ -1025,7 +1090,7 @@ function extractStatements(ctx: ExtractCtx, stmts: readonly ts.Statement[]): Rec
     const isLet = (head.declarationList.flags & ts.NodeFlags.Let) !== 0;
     const decl = head.declarationList.declarations[0];
     if (!decl || !ts.isIdentifier(decl.name) || !decl.initializer) {
-      throw new Error(`Unsupported variable declaration: ${head.getText()}`);
+      throw new Error(`Unsupported variable declaration: ${head.getText().slice(0, 60)}`);
     }
     const name = decl.name.text;
     const rawRhs = extractExpr(ctx, decl.initializer);
@@ -1038,11 +1103,10 @@ function extractStatements(ctx: ExtractCtx, stmts: readonly ts.Statement[]): Rec
     return { tag: "letConst", name, ty, rhs, body };
   }
   if (ts.isExpressionStatement(head)) {
-    if (rest.length === 0) return extractExpr(ctx, head.expression);
     return extractExpr(ctx, head.expression);
   }
 
-  throw new Error(`Unsupported statement (${ts.SyntaxKind[head.kind]}): ${head.getText()}`);
+  throw new Error(`Unsupported statement (${ts.SyntaxKind[head.kind]}): ${head.getText().slice(0, 60)}`);
 }
 
 function hasExportModifier(node: ts.HasModifiers): boolean {
@@ -1055,13 +1119,175 @@ function getSourceSpan(sf: ts.SourceFile, node: ts.Node): SoundSourceSpan {
   return { file: sf.fileName, line: pos.line + 1, col: pos.character + 1 };
 }
 
-function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundProgram {
-  const topLevelFuncs = new Set<string>();
+function isTopLevelArrowFnDecl(stmt: ts.VariableStatement): ts.VariableDeclaration | undefined {
+  if (stmt.declarationList.declarations.length !== 1) return undefined;
+  const decl = stmt.declarationList.declarations[0]!;
+  if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined;
+  const init = unwrapParens(decl.initializer);
+  if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+    return decl;
+  }
+  return undefined;
+}
+
+function collectFileTopLevelFuncNames(sf: ts.SourceFile, out: Set<string>): void {
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-      topLevelFuncs.add(stmt.name.text);
+      out.add(stmt.name.text);
+    } else if (ts.isVariableStatement(stmt)) {
+      const decl = isTopLevelArrowFnDecl(stmt);
+      if (decl && ts.isIdentifier(decl.name)) {
+        out.add(decl.name.text);
+      }
     }
   }
+}
+
+function extractDeclInto(
+  ctx: ExtractCtx,
+  sf: ts.SourceFile,
+  stmt: ts.Statement,
+  schemasOut: SoundSchemaDecl[],
+  ffisOut: SoundFfiDecl[],
+  funcsOut: SoundFuncDecl[],
+): { kind: "extracted" | "type_or_import" | "const_val" } {
+  if (
+    ts.isImportDeclaration(stmt) ||
+    ts.isTypeAliasDeclaration(stmt) ||
+    ts.isInterfaceDeclaration(stmt) ||
+    ts.isEmptyStatement(stmt) ||
+    ts.isExportDeclaration(stmt)
+  ) {
+    return { kind: "type_or_import" };
+  }
+
+  if (ts.isClassDeclaration(stmt)) {
+    throw new Error("Unsupported `class` declaration (OOP stateful class outside functional Core/Shell)");
+  }
+
+  if (ts.isVariableStatement(stmt)) {
+    const arrowDecl = isTopLevelArrowFnDecl(stmt);
+    if (arrowDecl && ts.isIdentifier(arrowDecl.name)) {
+      const fnName = arrowDecl.name.text;
+      const fnNode = unwrapParens(arrowDecl.initializer!) as ts.ArrowFunction | ts.FunctionExpression;
+      if (fnNode.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) {
+        throw new Error(`Unsupported async function '${fnName}'`);
+      }
+      const params: [string, SoundTy][] = fnNode.parameters.map((p) => {
+        const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
+        const pTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(p), p.type);
+        return [pName, pTy];
+      });
+      const sig = ctx.checker.getSignatureFromDeclaration(fnNode);
+      const retTsTy = sig ? ctx.checker.getReturnTypeOfSignature(sig) : undefined;
+      const retTy = fnNode.type
+        ? tsTypeToSoundTy(ctx, retTsTy ?? ctx.checker.getTypeFromTypeNode(fnNode.type), fnNode.type)
+        : tsTypeToSoundTy(ctx, retTsTy!);
+      const body = ts.isBlock(fnNode.body)
+        ? extractStatements(ctx, fnNode.body.statements)
+        : extractExpr(ctx, fnNode.body);
+      funcsOut.push({
+        name: fnName,
+        params,
+        retTy,
+        body,
+        exported: hasExportModifier(stmt),
+        layer: getLayerFromJsDoc(stmt) === "shell" ? "shell" : getLayerFromJsDoc(fnNode),
+        span: getSourceSpan(sf, stmt),
+      });
+      return { kind: "extracted" };
+    }
+
+    let handled = false;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      const init = unwrapParens(decl.initializer);
+      if (!ts.isCallExpression(init) || !ts.isIdentifier(init.expression)) continue;
+      const calleeName = init.expression.text;
+
+      if (calleeName === "defineSchema" && init.arguments.length === 2) {
+        const schemaNameArg = unwrapParens(init.arguments[0]!);
+        if (!ts.isStringLiteral(schemaNameArg)) continue;
+        const schemaName = schemaNameArg.text;
+        ctx.schemaVarToName.set(decl.name.text, schemaName);
+        const { params, bodyExpr, bodyBlock, fnNode } = getLambdaParamAndBody(init.arguments[1]!);
+        const pDecl = fnNode.parameters[0]!;
+        const baseTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(pDecl), pDecl.type);
+        const pred = bodyExpr
+          ? extractExpr(ctx, bodyExpr)
+          : extractStatements(ctx, bodyBlock!.statements);
+        schemasOut.push({
+          name: schemaName,
+          baseTy,
+          param: params[0] ?? "x",
+          pred,
+          span: getSourceSpan(sf, decl),
+        });
+        handled = true;
+      } else if (calleeName === "defineFfi" && init.arguments.length === 2) {
+        const ffiNameArg = unwrapParens(init.arguments[0]!);
+        if (!ts.isStringLiteral(ffiNameArg)) continue;
+        const ffiName = ffiNameArg.text;
+        ctx.ffiVarToName.set(decl.name.text, ffiName);
+        const { fnNode } = getLambdaParamAndBody(init.arguments[1]!);
+        const ffiParams: [string, SoundTy][] = fnNode.parameters.map((p) => {
+          const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
+          const pTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(p), p.type);
+          return [pName, pTy];
+        });
+        const sig = ctx.checker.getSignatureFromDeclaration(fnNode);
+        const retType = sig ? ctx.checker.getReturnTypeOfSignature(sig) : ctx.checker.getTypeAtLocation(fnNode);
+        const soundRet = tsTypeToSoundTy(ctx, retType, fnNode.type);
+        if (soundRet.tag !== "effect") {
+          throw new Error(`defineFfi '${ffiName}' callback must return Effect<ok, err>`);
+        }
+        ffisOut.push({
+          name: ffiName,
+          params: ffiParams,
+          okTy: soundRet.ok,
+          errTy: soundRet.err,
+          span: getSourceSpan(sf, decl),
+        });
+        handled = true;
+      }
+    }
+    return { kind: handled ? "extracted" : "const_val" };
+  }
+
+  if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+    const fnName = stmt.name.text;
+    if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) {
+      throw new Error(`Unsupported async function '${fnName}'`);
+    }
+    const params: [string, SoundTy][] = stmt.parameters.map((p) => {
+      const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
+      const pTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(p), p.type);
+      return [pName, pTy];
+    });
+    const sig = ctx.checker.getSignatureFromDeclaration(stmt);
+    const retTsTy = sig ? ctx.checker.getReturnTypeOfSignature(sig) : undefined;
+    const retTy = stmt.type
+      ? tsTypeToSoundTy(ctx, retTsTy ?? ctx.checker.getTypeFromTypeNode(stmt.type), stmt.type)
+      : tsTypeToSoundTy(ctx, retTsTy!);
+    const body = extractStatements(ctx, stmt.body.statements);
+    funcsOut.push({
+      name: fnName,
+      params,
+      retTy,
+      body,
+      exported: hasExportModifier(stmt),
+      layer: getLayerFromJsDoc(stmt),
+      span: getSourceSpan(sf, stmt),
+    });
+    return { kind: "extracted" };
+  }
+
+  throw new Error(`Unsupported top-level declaration (${ts.SyntaxKind[stmt.kind]})`);
+}
+
+function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundProgram {
+  const topLevelFuncs = new Set<string>();
+  collectFileTopLevelFuncNames(sf, topLevelFuncs);
 
   const ctx: ExtractCtx = {
     checker,
@@ -1076,85 +1302,7 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
   const funcs: SoundFuncDecl[] = [];
 
   for (const stmt of sf.statements) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-        const init = unwrapParens(decl.initializer);
-        if (!ts.isCallExpression(init) || !ts.isIdentifier(init.expression)) continue;
-        const calleeName = init.expression.text;
-
-        if (calleeName === "defineSchema" && init.arguments.length === 2) {
-          const schemaNameArg = unwrapParens(init.arguments[0]!);
-          if (!ts.isStringLiteral(schemaNameArg)) continue;
-          const schemaName = schemaNameArg.text;
-          ctx.schemaVarToName.set(decl.name.text, schemaName);
-
-          const { params, bodyExpr, bodyBlock, fnNode } = getLambdaParamAndBody(init.arguments[1]!);
-          const pDecl = fnNode.parameters[0]!;
-          const baseTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(pDecl), pDecl.type);
-          const pred = bodyExpr
-            ? extractExpr(ctx, bodyExpr)
-            : extractStatements(ctx, bodyBlock!.statements);
-          schemas.push({
-            name: schemaName,
-            baseTy,
-            param: params[0] ?? "x",
-            pred,
-            span: getSourceSpan(sf, decl),
-          });
-        } else if (calleeName === "defineFfi" && init.arguments.length === 2) {
-          const ffiNameArg = unwrapParens(init.arguments[0]!);
-          if (!ts.isStringLiteral(ffiNameArg)) continue;
-          const ffiName = ffiNameArg.text;
-          ctx.ffiVarToName.set(decl.name.text, ffiName);
-
-          const { fnNode } = getLambdaParamAndBody(init.arguments[1]!);
-          const ffiParams: [string, SoundTy][] = fnNode.parameters.map((p) => {
-            const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
-            const pTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(p), p.type);
-            return [pName, pTy];
-          });
-          const sig = checker.getSignatureFromDeclaration(fnNode);
-          const retType = sig ? checker.getReturnTypeOfSignature(sig) : checker.getTypeAtLocation(fnNode);
-          const soundRet = tsTypeToSoundTy(ctx, retType, fnNode.type);
-          if (soundRet.tag !== "effect") {
-            throw new Error(`defineFfi '${ffiName}' callback must return Effect<ok, err>`);
-          }
-          ffis.push({
-            name: ffiName,
-            params: ffiParams,
-            okTy: soundRet.ok,
-            errTy: soundRet.err,
-            span: getSourceSpan(sf, decl),
-          });
-        }
-      }
-      continue;
-    }
-
-    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-      const fnName = stmt.name.text;
-      const params: [string, SoundTy][] = stmt.parameters.map((p) => {
-        const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
-        const pTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(p), p.type);
-        return [pName, pTy];
-      });
-      const sig = checker.getSignatureFromDeclaration(stmt);
-      const retTsTy = sig ? checker.getReturnTypeOfSignature(sig) : undefined;
-      const retTy = stmt.type
-        ? tsTypeToSoundTy(ctx, retTsTy ?? checker.getTypeFromTypeNode(stmt.type), stmt.type)
-        : tsTypeToSoundTy(ctx, retTsTy!);
-      const body = extractStatements(ctx, stmt.body.statements);
-      funcs.push({
-        name: fnName,
-        params,
-        retTy,
-        body,
-        exported: hasExportModifier(stmt),
-        layer: getLayerFromJsDoc(stmt),
-        span: getSourceSpan(sf, stmt),
-      });
-    }
+    extractDeclInto(ctx, sf, stmt, schemas, ffis, funcs);
   }
 
   return {
@@ -1164,8 +1312,7 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
   };
 }
 
-export function extractPrograms(filePaths: string[], tsconfigPath?: string): Map<string, SoundProgram> {
-  const absPaths = filePaths.map((p) => path.resolve(p));
+function loadCompilerOptions(tsconfigPath?: string): ts.CompilerOptions {
   let compilerOptions: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2023,
     module: ts.ModuleKind.NodeNext,
@@ -1183,7 +1330,291 @@ export function extractPrograms(filePaths: string[], tsconfigPath?: string): Map
       compilerOptions = parsed.options;
     }
   }
-  const program = ts.createProgram(absPaths, compilerOptions);
+  return compilerOptions;
+}
+
+function resolveLocalTsImport(fromFile: string, specifier: string): string | undefined {
+  if (!specifier.startsWith(".")) return undefined;
+  const baseDir = path.dirname(fromFile);
+  const candidates = [
+    path.resolve(baseDir, specifier),
+    path.resolve(baseDir, `${specifier}.ts`),
+    path.resolve(baseDir, `${specifier}.tsx`),
+    path.resolve(baseDir, specifier, "index.ts"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile() && !c.endsWith(".d.ts")) {
+      return c;
+    }
+  }
+  return undefined;
+}
+
+function collectTopologicalLocalImports(entryFilePath: string): string[] {
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const order: string[] = [];
+
+  function dfs(filePath: string): void {
+    const abs = path.resolve(filePath);
+    if (visited.has(abs)) return;
+    if (visiting.has(abs)) {
+      throw new Error(`Cyclic relative TS import detected involving: ${abs}`);
+    }
+    visiting.add(abs);
+    const src = fs.readFileSync(abs, "utf8");
+    const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.ES2023, true);
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        const resolved = resolveLocalTsImport(abs, spec);
+        if (resolved && path.basename(resolved) !== "runtime.ts") {
+          dfs(resolved);
+        }
+      }
+    }
+    visiting.delete(abs);
+    visited.add(abs);
+    order.push(abs);
+  }
+
+  dfs(entryFilePath);
+  return order;
+}
+
+export function extractBundledProgram(
+  entryFilePath: string,
+  tsconfigPath?: string,
+): { program: SoundProgram; bundledFiles: string[] } {
+  const bundledFiles = collectTopologicalLocalImports(entryFilePath);
+  const program = ts.createProgram(bundledFiles, loadCompilerOptions(tsconfigPath));
+  const checker = program.getTypeChecker();
+
+  const topLevelFuncs = new Set<string>();
+  for (const abs of bundledFiles) {
+    const sf = program.getSourceFile(abs);
+    if (!sf) throw new Error(`TypeScript failed to load source file: ${abs}`);
+    const preEmit = ts.getPreEmitDiagnostics(program, sf);
+    if (preEmit.length > 0) {
+      const formatted = ts.formatDiagnosticsWithColorAndContext(preEmit, {
+        getCurrentDirectory: () => process.cwd(),
+        getCanonicalFileName: (f) => f,
+        getNewLine: () => "\n",
+      });
+      throw new Error(`TypeScript diagnostics in ${abs}:\n${formatted}`);
+    }
+    collectFileTopLevelFuncNames(sf, topLevelFuncs);
+  }
+
+  const ctx: ExtractCtx = {
+    checker,
+    schemaVarToName: new Map(),
+    ffiVarToName: new Map(),
+    payloadAliases: new Map(),
+    topLevelFuncs,
+  };
+
+  const schemas: SoundSchemaDecl[] = [];
+  const ffis: SoundFfiDecl[] = [];
+  const funcs: SoundFuncDecl[] = [];
+
+  for (const abs of bundledFiles) {
+    const sf = program.getSourceFile(abs)!;
+    for (const stmt of sf.statements) {
+      extractDeclInto(ctx, sf, stmt, schemas, ffis, funcs);
+    }
+  }
+
+  return {
+    program: {
+      schemas: schemas.reverse(),
+      ffis,
+      funcs: funcs.reverse(),
+    },
+    bundledFiles,
+  };
+}
+
+export function findNearestTsconfig(startDir: string): string | undefined {
+  let cur = path.resolve(startDir);
+  while (true) {
+    const candidate = path.join(cur, "tsconfig.json");
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+export function createScanTsProgram(filePaths: string[], startDir: string): {
+  program: ts.Program;
+  checker: ts.TypeChecker;
+} {
+  const absPaths = filePaths.map((p) => path.resolve(p));
+  const nearestTsconfig = findNearestTsconfig(startDir);
+  const opts = loadCompilerOptions(nearestTsconfig);
+  opts.noEmit = true;
+  opts.skipLibCheck = true;
+  const program = ts.createProgram(absPaths, opts);
+  return { program, checker: program.getTypeChecker() };
+}
+
+function collectTopologicalLocalImportsSafe(entryFilePath: string): {
+  files: string[];
+  cycleError?: string;
+} {
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const order: string[] = [];
+
+  function dfs(filePath: string): void {
+    const abs = path.resolve(filePath);
+    if (visited.has(abs)) return;
+    if (visiting.has(abs)) {
+      throw new Error(`Cyclic relative TS import detected involving: ${path.basename(abs)}`);
+    }
+    visiting.add(abs);
+    if (fs.existsSync(abs)) {
+      const src = fs.readFileSync(abs, "utf8");
+      const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.ES2023, true);
+      for (const stmt of sf.statements) {
+        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const resolved = resolveLocalTsImport(abs, stmt.moduleSpecifier.text);
+          if (resolved && path.basename(resolved) !== "runtime.ts") {
+            dfs(resolved);
+          }
+        }
+      }
+    }
+    visiting.delete(abs);
+    visited.add(abs);
+    order.push(abs);
+  }
+
+  try {
+    dfs(entryFilePath);
+    return { files: order };
+  } catch (err) {
+    return {
+      files: [path.resolve(entryFilePath)],
+      cycleError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Resilient per-declaration extractor for arbitrary external TypeScript projects (strictly read-only).
+ * Safely bundles extractable local dependency modules so cross-file references verify accurately,
+ * while attributing unsupported constructs strictly to the inspected target file.
+ */
+export function extractFileForScan(
+  filePath: string,
+  program: ts.Program,
+  checker: ts.TypeChecker,
+): ScanFileResult {
+  const abs = path.resolve(filePath);
+  const { files: topoFiles, cycleError } = collectTopologicalLocalImportsSafe(abs);
+  const sfTarget = program.getSourceFile(abs);
+  if (!sfTarget) {
+    return {
+      file: abs,
+      program: { schemas: [], ffis: [], funcs: [] },
+      unsupported: [{
+        declKind: "stmt",
+        name: path.basename(abs),
+        span: { file: abs, line: 1, col: 1 },
+        reason: "TypeScript compiler could not load source file",
+      }],
+      skippedTypeDecls: 0,
+      skippedConstDecls: 0,
+    };
+  }
+
+  const topLevelFuncs = new Set<string>();
+  for (const dep of topoFiles) {
+    const sf = program.getSourceFile(dep);
+    if (sf) collectFileTopLevelFuncNames(sf, topLevelFuncs);
+  }
+
+  const ctx: ExtractCtx = {
+    checker,
+    schemaVarToName: new Map(),
+    ffiVarToName: new Map(),
+    payloadAliases: new Map(),
+    topLevelFuncs,
+  };
+
+  const schemas: SoundSchemaDecl[] = [];
+  const ffis: SoundFfiDecl[] = [];
+  const funcs: SoundFuncDecl[] = [];
+  const unsupported: UnsupportedDecl[] = [];
+  let skippedTypeDecls = 0;
+  let skippedConstDecls = 0;
+
+  if (cycleError) {
+    unsupported.push({
+      declKind: "stmt",
+      name: path.basename(abs),
+      span: { file: abs, line: 1, col: 1 },
+      reason: cycleError,
+    });
+  }
+
+  for (const dep of topoFiles) {
+    const isTarget = dep === abs;
+    const sf = program.getSourceFile(dep);
+    if (!sf) continue;
+    for (const stmt of sf.statements) {
+      try {
+        const res = extractDeclInto(ctx, sf, stmt, schemas, ffis, funcs);
+        if (isTarget) {
+          if (res.kind === "type_or_import") skippedTypeDecls++;
+          else if (res.kind === "const_val") skippedConstDecls++;
+        }
+      } catch (err) {
+        if (isTarget) {
+          let declKind: UnsupportedDecl["declKind"] = "stmt";
+          let name = path.basename(abs);
+          if (ts.isClassDeclaration(stmt)) {
+            declKind = "class";
+            name = stmt.name?.text ?? "<anonymous class>";
+          } else if (ts.isFunctionDeclaration(stmt)) {
+            declKind = "func";
+            name = stmt.name?.text ?? "<anonymous function>";
+          } else if (ts.isVariableStatement(stmt)) {
+            const d = stmt.declarationList.declarations[0];
+            declKind = "func";
+            name = d && ts.isIdentifier(d.name) ? d.name.text : "<variable>";
+          }
+          unsupported.push({
+            declKind,
+            name,
+            span: getSourceSpan(sf, stmt),
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    file: abs,
+    program: {
+      schemas: schemas.reverse(),
+      ffis,
+      funcs: funcs.reverse(),
+    },
+    unsupported,
+    skippedTypeDecls,
+    skippedConstDecls,
+  };
+}
+
+export function extractPrograms(filePaths: string[], tsconfigPath?: string): Map<string, SoundProgram> {
+  const absPaths = filePaths.map((p) => path.resolve(p));
+  const program = ts.createProgram(absPaths, loadCompilerOptions(tsconfigPath));
   const checker = program.getTypeChecker();
   const out = new Map<string, SoundProgram>();
   for (const abs of absPaths) {
@@ -1206,11 +1637,17 @@ export function extractPrograms(filePaths: string[], tsconfigPath?: string): Map
 if (import.meta.url === `file://${process.argv[1]}`) {
   const targets = process.argv.slice(2);
   if (targets.length === 0) {
-    console.error("Usage: node src/extract.ts <file.ts>");
+    console.error("Usage: node src/extract.ts <file.ts> [--bundle]");
     process.exit(1);
   }
   const tsconfig = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../tsconfig.json");
-  const map = extractPrograms(targets, tsconfig);
-  const first = map.get(path.resolve(targets[0]!));
-  console.log(JSON.stringify(first, null, 2));
+  if (targets.includes("--bundle")) {
+    const entry = targets.find((t) => !t.startsWith("--"))!;
+    const bundled = extractBundledProgram(entry, tsconfig);
+    console.log(JSON.stringify(bundled, null, 2));
+  } else {
+    const map = extractPrograms(targets, tsconfig);
+    const first = map.get(path.resolve(targets[0]!));
+    console.log(JSON.stringify(first, null, 2));
+  }
 }
