@@ -1,0 +1,270 @@
+/-
+  SoundTs.Examples — Executable Proofs for Safe Subset, All 8+ Dirty TS Rejections, and Mutation Showcase
+-/
+import SoundTs.MetaTheory
+
+namespace SoundTs.Examples
+
+def emptyWorld : ExtWorld := fun _ => .vUnit
+
+/-! ## 1. Valid Pure Subset Program (`okProgram`) -/
+
+def nonEmptyStrSchema : SchemaDecl :=
+  { name := "NonEmptyStr"
+    baseTy := .str
+    param := "s"
+    pred := .binOp .ltInt (.intLit 0) (.unOp .strLen (.var "s")) }
+
+def posIntSchema : SchemaDecl :=
+  { name := "PositiveInt"
+    baseTy := .int
+    param := "n"
+    pred := .binOp .ltInt (.intLit 0) (.var "n") }
+
+def statusAdtTy : Ty :=
+  .adt [("ok", .int), ("err", .str)]
+
+def parsePositiveFn : FuncDecl :=
+  { name := "parsePositive"
+    params := [("raw", .int)]
+    retTy := .result (.brand "PositiveInt") .str
+    body := .schemaDecode "PositiveInt" (.var "raw")
+    exported := true }
+
+def unwrapDoublePosFn : FuncDecl :=
+  { name := "unwrapDoublePos"
+    params := [("p", .brand "PositiveInt")]
+    retTy := .int
+    body := .letConst "raw" .int (.brandUnwrap (.var "p")) (.binOp .mul (.var "raw") (.intLit 2))
+    exported := true }
+
+def doubleIfPositiveFn : FuncDecl :=
+  { name := "doubleIfPositive"
+    params := [("raw", .int)]
+    retTy := .result .int .str
+    body := .matchResult (.callFunc "parsePositive" [.var "raw"])
+              "p" (.ok (.callFunc "unwrapDoublePos" [.var "p"]) .str)
+              "e" (.err (.var "e") .int)
+    exported := true }
+
+def safeRatioFn : FuncDecl :=
+  { name := "safeRatio"
+    params := [("num", .int), ("den", .int)]
+    retTy := .result .int .str
+    body := .binOp .safeDiv (.var "num") (.var "den")
+    exported := true }
+
+def classifyStatusFn : FuncDecl :=
+  { name := "classifyStatus"
+    params := [("st", statusAdtTy)]
+    retTy := .str
+    body := .switch (.var "st")
+              [ ("ok", "x", .ifElse (.binOp .ltInt (.intLit 0) (.var "x"))
+                              (.strLit "positive") (.strLit "non_positive"))
+              , ("err", "msg", .binOp .strConcat (.strLit "error:") (.var "msg")) ]
+    exported := true }
+
+def sumPositivesFn : FuncDecl :=
+  { name := "sumPositives"
+    params := [("xs", .list .int)]
+    retTy := .int
+    body := .listReduce
+              (.listFilter (.listMap (.var "xs") "n" (.binOp .mul (.var "n") (.intLit 1)))
+                "m" (.binOp .ltInt (.intLit 0) (.var "m")))
+              (.intLit 0) "acc" "v" (.binOp .add (.var "acc") (.var "v"))
+    exported := true }
+
+def summaryRecordFn : FuncDecl :=
+  { name := "summaryRecord"
+    params := [("xs", .list .int)]
+    retTy := .int
+    body := .fieldGet (.recordLit [("total", .callFunc "sumPositives" [.var "xs"]), ("tag", .strLit "ok")]) "total"
+    exported := true }
+
+/-- DAG-ordered valid program exercising Schemas, Brands, ADTs, switch, Result, records, lists, calls. -/
+def okProgram : Program :=
+  { schemas := [posIntSchema, nonEmptyStrSchema]
+    funcs :=
+      [ summaryRecordFn
+      , sumPositivesFn
+      , classifyStatusFn
+      , safeRatioFn
+      , doubleIfPositiveFn
+      , unwrapDoublePosFn
+      , parsePositiveFn ] }
+
+theorem okProgram_checked : checkProgram okProgram = true := by decide
+
+def okPbtSuite : PbtSuite :=
+  [ { targetFunc := "summaryRecord", seed := 101, usesMock := false, numRuns := 50
+      inputs := [[.vList [.vInt 1, .vInt (-2), .vInt 4]]] }
+  , { targetFunc := "sumPositives", seed := 102, usesMock := false, numRuns := 100
+      inputs := [[.vList []], [.vList [.vInt (-3), .vInt 5, .vInt 7]]] }
+  , { targetFunc := "classifyStatus", seed := 103, usesMock := false, numRuns := 100
+      inputs := [[.vAdt "ok" (.vInt 1)], [.vAdt "err" (.vStr "bad")]] }
+  , { targetFunc := "safeRatio", seed := 104, usesMock := false, numRuns := 100
+      inputs := [[.vInt 10, .vInt 2], [.vInt 10, .vInt 0]] }
+  , { targetFunc := "doubleIfPositive", seed := 105, usesMock := false, numRuns := 100
+      inputs := [[.vInt 3], [.vInt (-1)]] }
+  , { targetFunc := "unwrapDoublePos", seed := 106, usesMock := false, numRuns := 50
+      inputs := [[.vBrand "PositiveInt" (.vInt 5)]] }
+  , { targetFunc := "parsePositive", seed := 107, usesMock := false, numRuns := 100
+      inputs := [[.vInt 1], [.vInt 0]] } ]
+
+theorem okPbtSuite_valid : checkPbtCoverage okProgram okPbtSuite = true := by decide
+
+theorem okProgram_doublePos_ok :
+    evalFuncCall 20 okProgram emptyWorld [] "doubleIfPositive" [.vInt 6] = .ok (.vOk (.vInt 12)) [] := by
+  decide
+
+theorem okProgram_doubleNeg_err :
+    evalFuncCall 20 okProgram emptyWorld [] "doubleIfPositive" [.vInt (-3)] =
+      .ok (.vErr (.vStr "schema_failed:PositiveInt")) [] := by
+  decide
+
+/-! ## 2. All 8 Dirty TS Anti-Patterns + Missing Switch Case + Recursion (Rejected + Unsafe Runtime Proof) -/
+
+private def mkSingleFuncProg (schemas : List SchemaDecl) (name : String) (params : List (String × Ty))
+    (retTy : Ty) (body : Expr) : Program :=
+  { schemas := schemas
+    funcs := [{ name := name, params := params, retTy := retTy, body := body }] }
+
+-- (1) throwExpr
+def ngThrowProg : Program :=
+  mkSingleFuncProg [] "badThrow" [] .int (.throwExpr "boom")
+
+theorem ngThrow_rejected : checkProgram ngThrowProg = false := by decide
+theorem ngThrow_runtime :
+    evalFuncCall 10 ngThrowProg emptyWorld [] "badThrow" [] = .thrown "boom" [] := by decide
+
+-- (2) whileLoop (diverges to outOfFuel for ALL fuel)
+def ngWhileProg : Program :=
+  mkSingleFuncProg [] "badWhile" [] .unit (.whileLoop (.boolLit true) .unitLit)
+
+theorem ngWhile_rejected : checkProgram ngWhileProg = false := by decide
+theorem ngWhile_diverges :
+    ∀ fuel : Nat, evalFuel fuel ngWhileProg emptyWorld [] [] (.whileLoop (.boolLit true) .unitLit) = .outOfFuel := by
+  intro fuel
+  induction fuel with
+  | zero => rfl
+  | succ k ih =>
+      simp only [evalFuel]
+      cases k with
+      | zero => rfl
+      | succ k' => simpa [evalFuel] using ih
+
+-- (3) mutateHeap
+def ngMutateHeapProg : Program :=
+  mkSingleFuncProg [] "badMutate" [] .unit (.mutateHeap "counter" (.intLit 42))
+
+theorem ngMutateHeap_rejected : checkProgram ngMutateHeapProg = false := by decide
+theorem ngMutateHeap_runtime :
+    evalFuncCall 10 ngMutateHeapProg emptyWorld [] "badMutate" [] = .ok .vUnit [("counter", .vInt 42)] := by
+  decide
+
+-- (4) readHeap
+def ngReadHeapProg : Program :=
+  mkSingleFuncProg [] "badRead" [] .int (.readHeap "secret")
+
+theorem ngReadHeap_rejected : checkProgram ngReadHeapProg = false := by decide
+theorem ngReadHeap_depends_on_heap :
+    evalFuncCall 10 ngReadHeapProg emptyWorld [("secret", .vInt 1)] "badRead" [] ≠
+    evalFuncCall 10 ngReadHeapProg emptyWorld [("secret", .vInt 99)] "badRead" [] := by
+  decide
+
+-- (5) impureGlobal
+def ngImpureGlobalProg : Program :=
+  mkSingleFuncProg [] "badGlobal" [] .int (.impureGlobal "Math.random")
+
+def worldA : ExtWorld := fun _ => .vInt 1
+def worldB : ExtWorld := fun _ => .vInt 2
+
+theorem ngImpureGlobal_rejected : checkProgram ngImpureGlobalProg = false := by decide
+theorem ngImpureGlobal_depends_on_world :
+    evalFuncCall 10 ngImpureGlobalProg worldA [] "badGlobal" [] ≠
+    evalFuncCall 10 ngImpureGlobalProg worldB [] "badGlobal" [] := by
+  decide
+
+-- (6) unsafeCast leading to runtime stuck
+def ngUnsafeCastProg : Program :=
+  mkSingleFuncProg [] "badCast" [] .int
+    (.fieldGet (.unsafeCast (.intLit 7) (.record [("x", .int)])) "x")
+
+theorem ngUnsafeCast_rejected : checkProgram ngUnsafeCastProg = false := by decide
+theorem ngUnsafeCast_stuck :
+    evalFuncCall 10 ngUnsafeCastProg emptyWorld [] "badCast" [] = .stuck := by decide
+
+-- (7) forgeBrand bypassing schema predicate
+def ngForgeBrandProg : Program :=
+  mkSingleFuncProg [posIntSchema] "badForge" [] (.brand "PositiveInt")
+    (.forgeBrand "PositiveInt" (.intLit (-5)))
+
+theorem ngForgeBrand_rejected : checkProgram ngForgeBrandProg = false := by decide
+theorem ngForgeBrand_forges_invalid :
+    evalFuncCall 10 ngForgeBrandProg emptyWorld [] "badForge" [] =
+      .ok (.vBrand "PositiveInt" (.vInt (-5))) [] ∧
+    evalFuel 10 ngForgeBrandProg emptyWorld [] [(posIntSchema.param, .vInt (-5))] posIntSchema.pred =
+      .ok (.vBool false) [] := by
+  decide
+
+-- (8) switchWithDefault
+def ngSwitchDefaultProg : Program :=
+  mkSingleFuncProg [] "badDefault" [] .int
+    (.switchWithDefault (.adtCtor "err" (.strLit "x") statusAdtTy) [("ok", "n", .var "n")] (.intLit 0))
+
+theorem ngSwitchDefault_rejected : checkProgram ngSwitchDefaultProg = false := by decide
+
+-- (9) non-exhaustive switch without default
+def ngMissingCaseProg : Program :=
+  mkSingleFuncProg [] "badMissingCase" [] .int
+    (.switch (.adtCtor "err" (.strLit "x") statusAdtTy) [("ok", "n", .var "n")])
+
+theorem ngMissingCase_rejected : checkProgram ngMissingCaseProg = false := by decide
+theorem ngMissingCase_stuck :
+    evalFuncCall 10 ngMissingCaseProg emptyWorld [] "badMissingCase" [] = .stuck := by decide
+
+-- (10) cyclic self-recursion
+def ngRecursionProg : Program :=
+  mkSingleFuncProg [] "badRec" [("n", .int)] .int (.callFunc "badRec" [.var "n"])
+
+theorem ngRecursion_rejected : checkProgram ngRecursionProg = false := by decide
+
+/-! ## 3. Mutation Testing Showcase (Weak `sorry` PBT vs Spec PBT) -/
+
+def mutatedSafeRatioFn : FuncDecl :=
+  { name := "safeRatio"
+    params := [("num", .int), ("den", .int)]
+    retTy := .result .int .str
+    body := .ok (.binOp .add (.var "num") (.var "den")) .str
+    exported := true }
+
+def mutatedSafeRatioProg : Program :=
+  { schemas := okProgram.schemas
+    funcs :=
+      [ summaryRecordFn
+      , sumPositivesFn
+      , classifyStatusFn
+      , mutatedSafeRatioFn
+      , doubleIfPositiveFn
+      , unwrapDoublePosFn
+      , parsePositiveFn ] }
+
+theorem mutatedSafeRatio_checked : checkProgram mutatedSafeRatioProg = true := by decide
+
+def safeRatioInputs : List (List Val) :=
+  [[.vInt 10, .vInt 2], [.vInt 10, .vInt 0]]
+
+def weakSorryProp (_args : List Val) (_out : Val) : Bool := true
+
+theorem weak_pbt_misses_mutant :
+    safeRatioInputs.all (fun args =>
+      match evalFuncCall 20 mutatedSafeRatioProg emptyWorld [] "safeRatio" args with
+      | .ok v _ => weakSorryProp args v
+      | _ => false) = true := by
+  decide
+
+theorem spec_pbt_kills_mutant :
+    killsMutantFuel 20 okProgram mutatedSafeRatioProg "safeRatio" emptyWorld [] safeRatioInputs = true := by
+  decide
+
+end SoundTs.Examples
