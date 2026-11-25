@@ -16,6 +16,8 @@ inductive Val where
   | vAdt (tag : String) (payload : Val)
   | vOk (v : Val)
   | vErr (v : Val)
+  | vEffOk (v : Val)
+  | vEffFail (e : Val)
   | vBrand (name : String) (raw : Val)
   deriving Repr
 
@@ -27,6 +29,8 @@ mutual
     | .vAdt _ p => 1 + p.size
     | .vOk v => 1 + v.size
     | .vErr v => 1 + v.size
+    | .vEffOk v => 1 + v.size
+    | .vEffFail e => 1 + e.size
     | .vBrand _ raw => 1 + raw.size
 
   def Val.listSize : List Val → Nat
@@ -49,6 +53,8 @@ mutual
     | .vAdt t1 p1, .vAdt t2 p2 => t1 == t2 && Val.beq p1 p2
     | .vOk a, .vOk b => Val.beq a b
     | .vErr a, .vErr b => Val.beq a b
+    | .vEffOk a, .vEffOk b => Val.beq a b
+    | .vEffFail a, .vEffFail b => Val.beq a b
     | .vBrand n1 r1, .vBrand n2 r2 => n1 == n2 && Val.beq r1 r2
     | _, _ => false
 
@@ -82,6 +88,10 @@ mutual
         simp [Val.beq, Val.beq_refl v]
     | vErr v =>
         simp [Val.beq, Val.beq_refl v]
+    | vEffOk v =>
+        simp [Val.beq, Val.beq_refl v]
+    | vEffFail e =>
+        simp [Val.beq, Val.beq_refl e]
     | vBrand _ r =>
         simp [Val.beq, Val.beq_refl r]
   termination_by a.size
@@ -140,6 +150,16 @@ mutual
         have := Val.eq_of_beq x y h
         subst this
         rfl
+    | .vEffOk x, .vEffOk y, h => by
+        simp [Val.beq] at h
+        have := Val.eq_of_beq x y h
+        subst this
+        rfl
+    | .vEffFail x, .vEffFail y, h => by
+        simp [Val.beq] at h
+        have := Val.eq_of_beq x y h
+        subst this
+        rfl
     | .vBrand n1 r1, .vBrand n2 r2, h => by
         simp [Val.beq] at h
         rcases h with ⟨hn, hr⟩
@@ -147,25 +167,29 @@ mutual
         subst hn hr'
         rfl
     | .vInt _, .vStr _, h | .vInt _, .vBool _, h | .vInt _, .vUnit, h | .vInt _, .vList _, h
-    | .vInt _, .vRecord _, h | .vInt _, .vAdt _ _, h | .vInt _, .vOk _, h | .vInt _, .vErr _, h | .vInt _, .vBrand _ _, h
+    | .vInt _, .vRecord _, h | .vInt _, .vAdt _ _, h | .vInt _, .vOk _, h | .vInt _, .vErr _, h | .vInt _, .vEffOk _, h | .vInt _, .vEffFail _, h | .vInt _, .vBrand _ _, h
     | .vStr _, .vInt _, h | .vStr _, .vBool _, h | .vStr _, .vUnit, h | .vStr _, .vList _, h
-    | .vStr _, .vRecord _, h | .vStr _, .vAdt _ _, h | .vStr _, .vOk _, h | .vStr _, .vErr _, h | .vStr _, .vBrand _ _, h
+    | .vStr _, .vRecord _, h | .vStr _, .vAdt _ _, h | .vStr _, .vOk _, h | .vStr _, .vErr _, h | .vStr _, .vEffOk _, h | .vStr _, .vEffFail _, h | .vStr _, .vBrand _ _, h
     | .vBool _, .vInt _, h | .vBool _, .vStr _, h | .vBool _, .vUnit, h | .vBool _, .vList _, h
-    | .vBool _, .vRecord _, h | .vBool _, .vAdt _ _, h | .vBool _, .vOk _, h | .vBool _, .vErr _, h | .vBool _, .vBrand _ _, h
+    | .vBool _, .vRecord _, h | .vBool _, .vAdt _ _, h | .vBool _, .vOk _, h | .vBool _, .vErr _, h | .vBool _, .vEffOk _, h | .vBool _, .vEffFail _, h | .vBool _, .vBrand _ _, h
     | .vUnit, .vInt _, h | .vUnit, .vStr _, h | .vUnit, .vBool _, h | .vUnit, .vList _, h
-    | .vUnit, .vRecord _, h | .vUnit, .vAdt _ _, h | .vUnit, .vOk _, h | .vUnit, .vErr _, h | .vUnit, .vBrand _ _, h
+    | .vUnit, .vRecord _, h | .vUnit, .vAdt _ _, h | .vUnit, .vOk _, h | .vUnit, .vErr _, h | .vUnit, .vEffOk _, h | .vUnit, .vEffFail _, h | .vUnit, .vBrand _ _, h
     | .vList _, .vInt _, h | .vList _, .vStr _, h | .vList _, .vBool _, h | .vList _, .vUnit, h
-    | .vList _, .vRecord _, h | .vList _, .vAdt _ _, h | .vList _, .vOk _, h | .vList _, .vErr _, h | .vList _, .vBrand _ _, h
+    | .vList _, .vRecord _, h | .vList _, .vAdt _ _, h | .vList _, .vOk _, h | .vList _, .vErr _, h | .vList _, .vEffOk _, h | .vList _, .vEffFail _, h | .vList _, .vBrand _ _, h
     | .vRecord _, .vInt _, h | .vRecord _, .vStr _, h | .vRecord _, .vBool _, h | .vRecord _, .vUnit, h
-    | .vRecord _, .vList _, h | .vRecord _, .vAdt _ _, h | .vRecord _, .vOk _, h | .vRecord _, .vErr _, h | .vRecord _, .vBrand _ _, h
+    | .vRecord _, .vList _, h | .vRecord _, .vAdt _ _, h | .vRecord _, .vOk _, h | .vRecord _, .vErr _, h | .vRecord _, .vEffOk _, h | .vRecord _, .vEffFail _, h | .vRecord _, .vBrand _ _, h
     | .vAdt _ _, .vInt _, h | .vAdt _ _, .vStr _, h | .vAdt _ _, .vBool _, h | .vAdt _ _, .vUnit, h
-    | .vAdt _ _, .vList _, h | .vAdt _ _, .vRecord _, h | .vAdt _ _, .vOk _, h | .vAdt _ _, .vErr _, h | .vAdt _ _, .vBrand _ _, h
+    | .vAdt _ _, .vList _, h | .vAdt _ _, .vRecord _, h | .vAdt _ _, .vOk _, h | .vAdt _ _, .vErr _, h | .vAdt _ _, .vEffOk _, h | .vAdt _ _, .vEffFail _, h | .vAdt _ _, .vBrand _ _, h
     | .vOk _, .vInt _, h | .vOk _, .vStr _, h | .vOk _, .vBool _, h | .vOk _, .vUnit, h
-    | .vOk _, .vList _, h | .vOk _, .vRecord _, h | .vOk _, .vAdt _ _, h | .vOk _, .vErr _, h | .vOk _, .vBrand _ _, h
+    | .vOk _, .vList _, h | .vOk _, .vRecord _, h | .vOk _, .vAdt _ _, h | .vOk _, .vErr _, h | .vOk _, .vEffOk _, h | .vOk _, .vEffFail _, h | .vOk _, .vBrand _ _, h
     | .vErr _, .vInt _, h | .vErr _, .vStr _, h | .vErr _, .vBool _, h | .vErr _, .vUnit, h
-    | .vErr _, .vList _, h | .vErr _, .vRecord _, h | .vErr _, .vAdt _ _, h | .vErr _, .vOk _, h | .vErr _, .vBrand _ _, h
+    | .vErr _, .vList _, h | .vErr _, .vRecord _, h | .vErr _, .vAdt _ _, h | .vErr _, .vOk _, h | .vErr _, .vEffOk _, h | .vErr _, .vEffFail _, h | .vErr _, .vBrand _ _, h
+    | .vEffOk _, .vInt _, h | .vEffOk _, .vStr _, h | .vEffOk _, .vBool _, h | .vEffOk _, .vUnit, h
+    | .vEffOk _, .vList _, h | .vEffOk _, .vRecord _, h | .vEffOk _, .vAdt _ _, h | .vEffOk _, .vOk _, h | .vEffOk _, .vErr _, h | .vEffOk _, .vEffFail _, h | .vEffOk _, .vBrand _ _, h
+    | .vEffFail _, .vInt _, h | .vEffFail _, .vStr _, h | .vEffFail _, .vBool _, h | .vEffFail _, .vUnit, h
+    | .vEffFail _, .vList _, h | .vEffFail _, .vRecord _, h | .vEffFail _, .vAdt _ _, h | .vEffFail _, .vOk _, h | .vEffFail _, .vErr _, h | .vEffFail _, .vEffOk _, h | .vEffFail _, .vBrand _ _, h
     | .vBrand _ _, .vInt _, h | .vBrand _ _, .vStr _, h | .vBrand _ _, .vBool _, h | .vBrand _ _, .vUnit, h
-    | .vBrand _ _, .vList _, h | .vBrand _ _, .vRecord _, h | .vBrand _ _, .vAdt _ _, h | .vBrand _ _, .vOk _, h | .vBrand _ _, .vErr _, h =>
+    | .vBrand _ _, .vList _, h | .vBrand _ _, .vRecord _, h | .vBrand _ _, .vAdt _ _, h | .vBrand _ _, .vOk _, h | .vBrand _ _, .vErr _, h | .vBrand _ _, .vEffOk _, h | .vBrand _ _, .vEffFail _, h =>
         by simp [Val.beq] at h
   termination_by a _ => a.size
   decreasing_by
@@ -220,6 +244,11 @@ inductive Outcome where
   | stuck
   | outOfFuel
   deriving Repr, DecidableEq, BEq
+
+/-- External FFI oracle/handler interface reachable only from `Layer.shell` via `.ffiCall`. -/
+abbrev FfiImpl := String → ExtWorld → Heap → List Val → Outcome
+
+def emptyFfi : FfiImpl := fun _ _ _ _ => .stuck
 
 /-- Parameter binding helper matching `params` names with evaluated `vs`. -/
 def bindParams : List (String × Ty) → List Val → Option Env
@@ -326,13 +355,13 @@ def evalReduceList (evalFn : Heap → Env → Expr → Outcome)
       | .stuck => .abort .stuck
       | .outOfFuel => .abort .outOfFuel
 
-/-- Fuel-bounded operational semantics for the full Dirty TS + Safe subset AST. -/
-def evalFuel (fuel : Nat) (prog : Program) (w : ExtWorld) (h : Heap) (env : Env) (e : Expr) :
+/-- Fuel-bounded operational semantics for Safe Core, Effect/FFI Shell, and Dirty TS AST. -/
+def evalFuel (fuel : Nat) (prog : Program) (ffi : FfiImpl) (w : ExtWorld) (h : Heap) (env : Env) (e : Expr) :
     Outcome :=
   match fuel with
   | 0 => .outOfFuel
   | fuel' + 1 =>
-      let go := evalFuel fuel' prog w
+      let go := evalFuel fuel' prog ffi w
       match e with
       | .intLit n => .ok (.vInt n) h
       | .strLit s => .ok (.vStr s) h
@@ -500,6 +529,39 @@ def evalFuel (fuel : Nat) (prog : Program) (w : ExtWorld) (h : Heap) (env : Env)
                   | some fnEnv => go h1 fnEnv f.body
                   | none => .stuck
               | none => .stuck
+          | .abort out => out
+      -- Effect & FFI Shell constructs
+      | .effectSucceed val _ =>
+          match go h env val with
+          | .ok v h1 => .ok (.vEffOk v) h1
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .effectFail errExpr _ =>
+          match go h env errExpr with
+          | .ok eVal h1 => .ok (.vEffFail eVal) h1
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .effectBind eff x cont =>
+          match go h env eff with
+          | .ok (.vEffOk v) h1 => go h1 ((x, v) :: env) cont
+          | .ok (.vEffFail eVal) h1 => .ok (.vEffFail eVal) h1
+          | .ok _ _ => .stuck
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .effectCatch eff eVar handler =>
+          match go h env eff with
+          | .ok (.vEffOk v) h1 => .ok (.vEffOk v) h1
+          | .ok (.vEffFail eVal) h1 => go h1 ((eVar, eVal) :: env) handler
+          | .ok _ _ => .stuck
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .ffiCall ffiName args =>
+          match evalExprList go h env args with
+          | .done vs h1 => ffi ffiName w h1 vs
           | .abort out => out
       -- Dirty TS constructs
       | .throwExpr msg => .thrown msg h
@@ -678,7 +740,7 @@ theorem evalFilterList_mono
                     simp [htl] at hnot
                     exact fun heq => hnot (by cases heq; rfl)
               rw [ih heap1 hnot_tl]
-          | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ =>
+          | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
               simp
 
 theorem evalReduceList_mono
@@ -710,9 +772,9 @@ theorem evalReduceList_mono
           exact ih heap1 acc' hnot_tl
 
 /-- Fuel monotonicity: once evaluation produces a non-`outOfFuel` result, adding fuel never changes it. -/
-theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {env : Env} {e : Expr}
-    (hle : f ≤ f') (hnot : evalFuel f prog w h env e ≠ .outOfFuel) :
-    evalFuel f' prog w h env e = evalFuel f prog w h env e := by
+theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorld} {h : Heap} {env : Env} {e : Expr}
+    (hle : f ≤ f') (hnot : evalFuel f prog ffi w h env e ≠ .outOfFuel) :
+    evalFuel f' prog ffi w h env e = evalFuel f prog ffi w h env e := by
   induction f generalizing f' h env e with
   | zero =>
       simp [evalFuel] at hnot
@@ -722,8 +784,8 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
       | succ k' =>
           have hkk : k ≤ k' := Nat.le_of_succ_le_succ hle
           have ih_fn : ∀ h0 env0 e0,
-              evalFuel k prog w h0 env0 e0 ≠ .outOfFuel →
-              evalFuel k' prog w h0 env0 e0 = evalFuel k prog w h0 env0 e0 :=
+              evalFuel k prog ffi w h0 env0 e0 ≠ .outOfFuel →
+              evalFuel k' prog ffi w h0 env0 e0 = evalFuel k prog ffi w h0 env0 e0 :=
             fun h0 env0 e0 h0not => ih hkk h0not
           cases e with
           | intLit | strLit | boolLit | unitLit | throwExpr | readHeap | impureGlobal =>
@@ -732,7 +794,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
               simp [evalFuel]
           | letConst x annTy rhs body =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env rhs with
+              cases h1 : evalFuel k prog ffi w h env rhs with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env rhs (by simp [h1]), h1]
               | ok v heap1 =>
@@ -742,24 +804,24 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   exact ih_fn heap1 ((x, v) :: env) body hnot
           | unOp op arg =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env arg with
+              cases h1 : evalFuel k prog ffi w h env arg with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env arg (by simp [h1]), h1]
           | binOp op lhs rhs =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env lhs with
+              cases h1 : evalFuel k prog ffi w h env lhs with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env lhs (by simp [h1]), h1]
               | ok v1 heap1 =>
                   rw [ih_fn h env lhs (by simp [h1]), h1]
                   dsimp only
                   simp [h1] at hnot
-                  cases h2 : evalFuel k prog w heap1 env rhs with
+                  cases h2 : evalFuel k prog ffi w heap1 env rhs with
                   | outOfFuel => simp [h2] at hnot
                   | thrown | stuck | ok _ _ => rw [ih_fn heap1 env rhs (by simp [h2]), h2]
           | ifElse cond thenBr elseBr =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env cond with
+              cases h1 : evalFuel k prog ffi w h env cond with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env cond (by simp [h1]), h1]
               | ok vc heap1 =>
@@ -768,27 +830,27 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   cases vc with
                   | vBool b =>
                       cases b <;> dsimp only <;> exact ih_fn heap1 env _ hnot
-                  | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ =>
+                  | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
                       simp
           | recordLit fields =>
               simp only [evalFuel] at hnot ⊢
-              have hnot_l : evalRecordFields (evalFuel k prog w) h env fields ≠ .abort .outOfFuel := by
+              have hnot_l : evalRecordFields (evalFuel k prog ffi w) h env fields ≠ .abort .outOfFuel := by
                 intro heq
                 simp [heq] at hnot
               rw [evalRecordFields_mono ih_fn h env fields hnot_l]
           | fieldGet target field =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env target with
+              cases h1 : evalFuel k prog ffi w h env target with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env target (by simp [h1]), h1]
           | adtCtor tag payload adtTy =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env payload with
+              cases h1 : evalFuel k prog ffi w h env payload with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env payload (by simp [h1]), h1]
           | switch scrut cases =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env scrut with
+              cases h1 : evalFuel k prog ffi w h env scrut with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env scrut (by simp [h1]), h1]
               | ok vs heap1 =>
@@ -803,21 +865,21 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                           simp [hlu] at hnot
                           dsimp only
                           exact ih_fn heap1 ((p.1, payload) :: env) p.2 hnot
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vOk _ | vErr _ | vBrand _ _ =>
+                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
                       simp
           | ok val _ =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env val with
+              cases h1 : evalFuel k prog ffi w h env val with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env val (by simp [h1]), h1]
           | err val _ =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env val with
+              cases h1 : evalFuel k prog ffi w h env val with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env val (by simp [h1]), h1]
           | matchResult scrut okVar okBr errVar errBr =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env scrut with
+              cases h1 : evalFuel k prog ffi w h env scrut with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env scrut (by simp [h1]), h1]
               | ok vs heap1 =>
@@ -826,10 +888,10 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   cases vs with
                   | vOk v => dsimp only; exact ih_fn heap1 ((okVar, v) :: env) okBr hnot
                   | vErr ev => dsimp only; exact ih_fn heap1 ((errVar, ev) :: env) errBr hnot
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vBrand _ _ => simp
+                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vEffOk _ | vEffFail _ | vBrand _ _ => simp
           | schemaDecode schemaName raw =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env raw with
+              cases h1 : evalFuel k prog ffi w h env raw with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env raw (by simp [h1]), h1]
               | ok v heap1 =>
@@ -841,23 +903,23 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   | some decl =>
                       simp [hs] at hnot
                       dsimp only
-                      cases hp : evalFuel k prog w heap1 [(decl.param, v)] decl.pred with
+                      cases hp : evalFuel k prog ffi w heap1 [(decl.param, v)] decl.pred with
                       | outOfFuel => simp [hp] at hnot
                       | thrown | stuck | ok _ _ =>
                           rw [ih_fn heap1 [(decl.param, v)] decl.pred (by simp [hp]), hp]
           | brandUnwrap target =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env target with
+              cases h1 : evalFuel k prog ffi w h env target with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env target (by simp [h1]), h1]
           | listLit _ elems =>
               simp only [evalFuel] at hnot ⊢
-              have hnot_l : evalExprList (evalFuel k prog w) h env elems ≠ .abort .outOfFuel := by
+              have hnot_l : evalExprList (evalFuel k prog ffi w) h env elems ≠ .abort .outOfFuel := by
                 intro heq; simp [heq] at hnot
               rw [evalExprList_mono ih_fn h env elems hnot_l]
           | listMap xs elemVar body =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env xs with
+              cases h1 : evalFuel k prog ffi w h env xs with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env xs (by simp [h1]), h1]
               | ok vx heap1 =>
@@ -866,13 +928,13 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   cases vx with
                   | vList vs =>
                       dsimp only
-                      have hnot_m : evalMapList (evalFuel k prog w) elemVar body heap1 env vs ≠ .abort .outOfFuel := by
+                      have hnot_m : evalMapList (evalFuel k prog ffi w) elemVar body heap1 env vs ≠ .abort .outOfFuel := by
                         intro heq; simp [heq] at hnot
                       rw [evalMapList_mono ih_fn elemVar body heap1 env vs hnot_m]
                   | _ => simp
           | listFilter xs elemVar pred =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env xs with
+              cases h1 : evalFuel k prog ffi w h env xs with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env xs (by simp [h1]), h1]
               | ok vx heap1 =>
@@ -881,13 +943,13 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   cases vx with
                   | vList vs =>
                       dsimp only
-                      have hnot_f : evalFilterList (evalFuel k prog w) elemVar pred heap1 env vs ≠ .abort .outOfFuel := by
+                      have hnot_f : evalFilterList (evalFuel k prog ffi w) elemVar pred heap1 env vs ≠ .abort .outOfFuel := by
                         intro heq; simp [heq] at hnot
                       rw [evalFilterList_mono ih_fn elemVar pred heap1 env vs hnot_f]
                   | _ => simp
           | listReduce xs init accVar elemVar body =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env xs with
+              cases h1 : evalFuel k prog ffi w h env xs with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env xs (by simp [h1]), h1]
               | ok vx heap1 =>
@@ -896,23 +958,23 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   cases vx with
                   | vList vs =>
                       dsimp only
-                      cases h2 : evalFuel k prog w heap1 env init with
+                      cases h2 : evalFuel k prog ffi w heap1 env init with
                       | outOfFuel => simp [h2] at hnot
                       | thrown | stuck => rw [ih_fn heap1 env init (by simp [h2]), h2]
                       | ok acc0 heap2 =>
                           rw [ih_fn heap1 env init (by simp [h2]), h2]
                           dsimp only
                           simp [h2] at hnot
-                          have hnot_r : evalReduceList (evalFuel k prog w) accVar elemVar body heap2 env acc0 vs ≠ .abort .outOfFuel := by
+                          have hnot_r : evalReduceList (evalFuel k prog ffi w) accVar elemVar body heap2 env acc0 vs ≠ .abort .outOfFuel := by
                             intro heq; simp [heq] at hnot
                           rw [evalReduceList_mono ih_fn accVar elemVar body heap2 env acc0 vs hnot_r]
                   | _ => simp
           | callFunc fnName args =>
               simp only [evalFuel] at hnot ⊢
-              have hnot_a : evalExprList (evalFuel k prog w) h env args ≠ .abort .outOfFuel := by
+              have hnot_a : evalExprList (evalFuel k prog ffi w) h env args ≠ .abort .outOfFuel := by
                 intro heq; simp [heq] at hnot
               rw [evalExprList_mono ih_fn h env args hnot_a]
-              cases ha : evalExprList (evalFuel k prog w) h env args with
+              cases ha : evalExprList (evalFuel k prog ffi w) h env args with
               | abort _ => simp
               | done vs heap1 =>
                   simp [ha] at hnot
@@ -928,9 +990,48 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                           simp [hb] at hnot
                           dsimp only
                           exact ih_fn heap1 fnEnv f.body hnot
+          | effectSucceed val _ =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env val with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck | ok _ _ => rw [ih_fn h env val (by simp [h1]), h1]
+          | effectFail errExpr _ =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env errExpr with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck | ok _ _ => rw [ih_fn h env errExpr (by simp [h1]), h1]
+          | effectBind eff x cont =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env eff with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck => rw [ih_fn h env eff (by simp [h1]), h1]
+              | ok vs heap1 =>
+                  rw [ih_fn h env eff (by simp [h1]), h1]
+                  simp [h1] at hnot
+                  cases vs with
+                  | vEffOk v => dsimp only; exact ih_fn heap1 ((x, v) :: env) cont hnot
+                  | vEffFail _ => rfl
+                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ => simp
+          | effectCatch eff eVar handler =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env eff with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck => rw [ih_fn h env eff (by simp [h1]), h1]
+              | ok vs heap1 =>
+                  rw [ih_fn h env eff (by simp [h1]), h1]
+                  simp [h1] at hnot
+                  cases vs with
+                  | vEffOk _ => rfl
+                  | vEffFail ev => dsimp only; exact ih_fn heap1 ((eVar, ev) :: env) handler hnot
+                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ => simp
+          | ffiCall ffiName args =>
+              simp only [evalFuel] at hnot ⊢
+              have hnot_a : evalExprList (evalFuel k prog ffi w) h env args ≠ .abort .outOfFuel := by
+                intro heq; simp [heq] at hnot
+              rw [evalExprList_mono ih_fn h env args hnot_a]
           | whileLoop cond body =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env cond with
+              cases h1 : evalFuel k prog ffi w h env cond with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env cond (by simp [h1]), h1]
               | ok vc heap1 =>
@@ -942,7 +1043,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                       | false => rfl
                       | true =>
                           dsimp only
-                          cases h2 : evalFuel k prog w heap1 env body with
+                          cases h2 : evalFuel k prog ffi w heap1 env body with
                           | outOfFuel => simp [h2] at hnot
                           | thrown | stuck => rw [ih_fn heap1 env body (by simp [h2]), h2]
                           | ok _ heap2 =>
@@ -953,7 +1054,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
                   | _ => simp
           | mutateHeap key val =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env val with
+              cases h1 : evalFuel k prog ffi w h env val with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env val (by simp [h1]), h1]
           | unsafeCast target _ =>
@@ -961,12 +1062,12 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {w : ExtWorld} {h : Heap} {e
               exact ih_fn h env target hnot
           | forgeBrand schemaName raw =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env raw with
+              cases h1 : evalFuel k prog ffi w h env raw with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env raw (by simp [h1]), h1]
           | switchWithDefault scrut cases defaultBr =>
               simp only [evalFuel] at hnot ⊢
-              cases h1 : evalFuel k prog w h env scrut with
+              cases h1 : evalFuel k prog ffi w h env scrut with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck => rw [ih_fn h env scrut (by simp [h1]), h1]
               | ok vs heap1 =>

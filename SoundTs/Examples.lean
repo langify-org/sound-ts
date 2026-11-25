@@ -114,11 +114,11 @@ def okPbtSuite : PbtSuite :=
 theorem okPbtSuite_valid : checkPbtCoverage okProgram okPbtSuite = true := by decide
 
 theorem okProgram_doublePos_ok :
-    evalFuncCall 20 okProgram emptyWorld [] "doubleIfPositive" [.vInt 6] = .ok (.vOk (.vInt 12)) [] := by
+    evalFuncCall 20 okProgram emptyFfi emptyWorld [] "doubleIfPositive" [.vInt 6] = .ok (.vOk (.vInt 12)) [] := by
   decide
 
 theorem okProgram_doubleNeg_err :
-    evalFuncCall 20 okProgram emptyWorld [] "doubleIfPositive" [.vInt (-3)] =
+    evalFuncCall 20 okProgram emptyFfi emptyWorld [] "doubleIfPositive" [.vInt (-3)] =
       .ok (.vErr (.vStr "schema_failed:PositiveInt")) [] := by
   decide
 
@@ -135,16 +135,17 @@ def ngThrowProg : Program :=
 
 theorem ngThrow_rejected : checkProgram ngThrowProg = false := by decide
 theorem ngThrow_runtime :
-    evalFuncCall 10 ngThrowProg emptyWorld [] "badThrow" [] = .thrown "boom" [] := by decide
+    evalFuncCall 10 ngThrowProg emptyFfi emptyWorld [] "badThrow" [] = .thrown "boom" [] := by decide
 
--- (2) whileLoop (diverges to outOfFuel for ALL fuel)
+-- (2) whileLoop (diverges to outOfFuel for ALL ffi and ALL fuel)
 def ngWhileProg : Program :=
   mkSingleFuncProg [] "badWhile" [] .unit (.whileLoop (.boolLit true) .unitLit)
 
 theorem ngWhile_rejected : checkProgram ngWhileProg = false := by decide
 theorem ngWhile_diverges :
-    ∀ fuel : Nat, evalFuel fuel ngWhileProg emptyWorld [] [] (.whileLoop (.boolLit true) .unitLit) = .outOfFuel := by
-  intro fuel
+    ∀ (ffi : FfiImpl) (fuel : Nat),
+      evalFuel fuel ngWhileProg ffi emptyWorld [] [] (.whileLoop (.boolLit true) .unitLit) = .outOfFuel := by
+  intro ffi fuel
   induction fuel with
   | zero => rfl
   | succ k ih =>
@@ -159,7 +160,7 @@ def ngMutateHeapProg : Program :=
 
 theorem ngMutateHeap_rejected : checkProgram ngMutateHeapProg = false := by decide
 theorem ngMutateHeap_runtime :
-    evalFuncCall 10 ngMutateHeapProg emptyWorld [] "badMutate" [] = .ok .vUnit [("counter", .vInt 42)] := by
+    evalFuncCall 10 ngMutateHeapProg emptyFfi emptyWorld [] "badMutate" [] = .ok .vUnit [("counter", .vInt 42)] := by
   decide
 
 -- (4) readHeap
@@ -168,8 +169,8 @@ def ngReadHeapProg : Program :=
 
 theorem ngReadHeap_rejected : checkProgram ngReadHeapProg = false := by decide
 theorem ngReadHeap_depends_on_heap :
-    evalFuncCall 10 ngReadHeapProg emptyWorld [("secret", .vInt 1)] "badRead" [] ≠
-    evalFuncCall 10 ngReadHeapProg emptyWorld [("secret", .vInt 99)] "badRead" [] := by
+    evalFuncCall 10 ngReadHeapProg emptyFfi emptyWorld [("secret", .vInt 1)] "badRead" [] ≠
+    evalFuncCall 10 ngReadHeapProg emptyFfi emptyWorld [("secret", .vInt 99)] "badRead" [] := by
   decide
 
 -- (5) impureGlobal
@@ -181,8 +182,8 @@ def worldB : ExtWorld := fun _ => .vInt 2
 
 theorem ngImpureGlobal_rejected : checkProgram ngImpureGlobalProg = false := by decide
 theorem ngImpureGlobal_depends_on_world :
-    evalFuncCall 10 ngImpureGlobalProg worldA [] "badGlobal" [] ≠
-    evalFuncCall 10 ngImpureGlobalProg worldB [] "badGlobal" [] := by
+    evalFuncCall 10 ngImpureGlobalProg emptyFfi worldA [] "badGlobal" [] ≠
+    evalFuncCall 10 ngImpureGlobalProg emptyFfi worldB [] "badGlobal" [] := by
   decide
 
 -- (6) unsafeCast leading to runtime stuck
@@ -192,7 +193,7 @@ def ngUnsafeCastProg : Program :=
 
 theorem ngUnsafeCast_rejected : checkProgram ngUnsafeCastProg = false := by decide
 theorem ngUnsafeCast_stuck :
-    evalFuncCall 10 ngUnsafeCastProg emptyWorld [] "badCast" [] = .stuck := by decide
+    evalFuncCall 10 ngUnsafeCastProg emptyFfi emptyWorld [] "badCast" [] = .stuck := by decide
 
 -- (7) forgeBrand bypassing schema predicate
 def ngForgeBrandProg : Program :=
@@ -201,9 +202,9 @@ def ngForgeBrandProg : Program :=
 
 theorem ngForgeBrand_rejected : checkProgram ngForgeBrandProg = false := by decide
 theorem ngForgeBrand_forges_invalid :
-    evalFuncCall 10 ngForgeBrandProg emptyWorld [] "badForge" [] =
+    evalFuncCall 10 ngForgeBrandProg emptyFfi emptyWorld [] "badForge" [] =
       .ok (.vBrand "PositiveInt" (.vInt (-5))) [] ∧
-    evalFuel 10 ngForgeBrandProg emptyWorld [] [(posIntSchema.param, .vInt (-5))] posIntSchema.pred =
+    evalFuel 10 ngForgeBrandProg emptyFfi emptyWorld [] [(posIntSchema.param, .vInt (-5))] posIntSchema.pred =
       .ok (.vBool false) [] := by
   decide
 
@@ -221,7 +222,7 @@ def ngMissingCaseProg : Program :=
 
 theorem ngMissingCase_rejected : checkProgram ngMissingCaseProg = false := by decide
 theorem ngMissingCase_stuck :
-    evalFuncCall 10 ngMissingCaseProg emptyWorld [] "badMissingCase" [] = .stuck := by decide
+    evalFuncCall 10 ngMissingCaseProg emptyFfi emptyWorld [] "badMissingCase" [] = .stuck := by decide
 
 -- (10) cyclic self-recursion
 def ngRecursionProg : Program :=
@@ -258,13 +259,145 @@ def weakSorryProp (_args : List Val) (_out : Val) : Bool := true
 
 theorem weak_pbt_misses_mutant :
     safeRatioInputs.all (fun args =>
-      match evalFuncCall 20 mutatedSafeRatioProg emptyWorld [] "safeRatio" args with
+      match evalFuncCall 20 mutatedSafeRatioProg emptyFfi emptyWorld [] "safeRatio" args with
       | .ok v _ => weakSorryProp args v
       | _ => false) = true := by
   decide
 
 theorem spec_pbt_kills_mutant :
-    killsMutantFuel 20 okProgram mutatedSafeRatioProg "safeRatio" emptyWorld [] safeRatioInputs = true := by
+    killsMutantFuel 20 okProgram mutatedSafeRatioProg "safeRatio" emptyFfi emptyWorld [] safeRatioInputs = true := by
   decide
+
+/-! ## 4. v0.2 Effect Monad & FFI Layered Boundary Showcase -/
+
+def fetchCountFfi : FfiDecl :=
+  { name := "fetchCount"
+    params := [("key", .str)]
+    okTy := .int
+    errTy := .str }
+
+def saveAuditFfi : FfiDecl :=
+  { name := "saveAudit"
+    params := [("msg", .str)]
+    okTy := .unit
+    errTy := .str }
+
+def syncPositiveCountFn : FuncDecl :=
+  { name := "syncPositiveCount"
+    params := [("key", .str)]
+    retTy := .effect .int .str
+    layer := .shell
+    exported := true
+    body :=
+      .effectBind (.ffiCall "fetchCount" [.var "key"]) "rawCount"
+        (.matchResult (.callFunc "parsePositive" [.var "rawCount"])
+          "p" (.effectBind (.ffiCall "saveAudit" [.strLit "ok"]) "_audit"
+                (.effectSucceed (.callFunc "unwrapDoublePos" [.var "p"]) .str))
+          "e" (.effectFail (.var "e") .int)) }
+
+def syncPositiveSafeFn : FuncDecl :=
+  { name := "syncPositiveSafe"
+    params := [("key", .str)]
+    retTy := .effect .int .str
+    layer := .shell
+    exported := true
+    body :=
+      .effectCatch (.callFunc "syncPositiveCount" [.var "key"])
+        "_errMsg" (.effectSucceed (.intLit 0) .str) }
+
+def okLayeredProgram : Program :=
+  { schemas := [posIntSchema, nonEmptyStrSchema]
+    ffis := [fetchCountFfi, saveAuditFfi]
+    funcs :=
+      [ syncPositiveSafeFn
+      , syncPositiveCountFn
+      , unwrapDoublePosFn
+      , parsePositiveFn ] }
+
+theorem okLayeredProgram_checked : checkProgram okLayeredProgram = true := by decide
+
+def mockFfi : FfiImpl
+  | "fetchCount", _w, h, [.vStr "valid"] => .ok (.vEffOk (.vInt 5)) h
+  | "fetchCount", _w, h, [.vStr "neg"]   => .ok (.vEffOk (.vInt (-3))) h
+  | "fetchCount", _w, h, _               => .ok (.vEffFail (.vStr "ffi_io_error")) h
+  | "saveAudit", _w, h, [.vStr msg]      => .ok (.vEffOk .vUnit) (("audit", .vStr msg) :: h)
+  | _, _, _, _                           => .stuck
+
+theorem okLayered_syncValid_ok :
+    evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveCount" [.vStr "valid"] =
+      .ok (.vEffOk (.vInt 10)) [("audit", .vStr "ok")] := by
+  decide
+
+theorem okLayered_syncNeg_fail :
+    evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveCount" [.vStr "neg"] =
+      .ok (.vEffFail (.vStr "schema_failed:PositiveInt")) [] := by
+  decide
+
+theorem okLayered_syncDown_catch_ok :
+    evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveSafe" [.vStr "down"] =
+      .ok (.vEffOk (.vInt 0)) [] := by
+  decide
+
+-- Layer-violation rejections (v0.2)
+
+def ngCoreCallsFfi : Program :=
+  { schemas := []
+    ffis := [fetchCountFfi]
+    funcs :=
+      [ { name := "badCoreFfi"
+          params := [("k", .str)]
+          retTy := .effect .int .str
+          layer := .core
+          body := .ffiCall "fetchCount" [.var "k"] } ] }
+
+theorem ngCoreCallsFfi_rejected : checkProgram ngCoreCallsFfi = false := by decide
+
+def ngCoreUsesEffect : Program :=
+  { schemas := []
+    funcs :=
+      [ { name := "badCoreEffect"
+          params := []
+          retTy := .effect .int .str
+          layer := .core
+          body := .effectSucceed (.intLit 1) .str } ] }
+
+theorem ngCoreUsesEffect_rejected : checkProgram ngCoreUsesEffect = false := by decide
+
+def ngCoreCallsShell : Program :=
+  { schemas := [posIntSchema, nonEmptyStrSchema]
+    ffis := [fetchCountFfi, saveAuditFfi]
+    funcs :=
+      [ { name := "badCoreCaller"
+          params := [("k", .str)]
+          retTy := .effect .int .str
+          layer := .core
+          body := .callFunc "syncPositiveCount" [.var "k"] }
+      , syncPositiveCountFn
+      , unwrapDoublePosFn
+      , parsePositiveFn ] }
+
+theorem ngCoreCallsShell_rejected : checkProgram ngCoreCallsShell = false := by decide
+
+def ngShellThrows : Program :=
+  { schemas := []
+    funcs :=
+      [ { name := "badShellThrow"
+          params := []
+          retTy := .effect .int .str
+          layer := .shell
+          body := .throwExpr "shell_boom" } ] }
+
+theorem ngShellThrows_rejected : checkProgram ngShellThrows = false := by decide
+
+def ngShellForgesBrand : Program :=
+  { schemas := [posIntSchema]
+    funcs :=
+      [ { name := "badShellForge"
+          params := []
+          retTy := .brand "PositiveInt"
+          layer := .shell
+          body := .forgeBrand "PositiveInt" (.intLit (-5)) } ] }
+
+theorem ngShellForgesBrand_rejected : checkProgram ngShellForgesBrand = false := by decide
 
 end SoundTs.Examples

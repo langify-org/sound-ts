@@ -14,6 +14,7 @@ inductive Ty where
   | record (fields : List (String × Ty))
   | adt (variants : List (String × Ty))
   | result (okTy : Ty) (errTy : Ty)
+  | effect (okTy : Ty) (errTy : Ty)
   | brand (name : String)
   deriving Repr
 
@@ -29,6 +30,7 @@ mutual
     | .record fields => 1 + Ty.fieldsSize fields
     | .adt variants => 1 + Ty.fieldsSize variants
     | .result okTy errTy => 1 + okTy.size + errTy.size
+    | .effect okTy errTy => 1 + okTy.size + errTy.size
 
   def Ty.fieldsSize : List (String × Ty) → Nat
     | [] => 0
@@ -77,6 +79,7 @@ mutual
     | .record as, .record bs => Ty.beqFields as bs
     | .adt as, .adt bs => Ty.beqFields as bs
     | .result a1 a2, .result b1 b2 => Ty.beq a1 b1 && Ty.beq a2 b2
+    | .effect a1 a2, .effect b1 b2 => Ty.beq a1 b1 && Ty.beq a2 b2
     | .brand n1, .brand n2 => n1 == n2
     | _, _ => false
 
@@ -103,6 +106,8 @@ mutual
         simp [Ty.beq]
         exact Ty.beqFields_refl vs
     | result o e =>
+        simp [Ty.beq, Ty.beq_refl o, Ty.beq_refl e]
+    | effect o e =>
         simp [Ty.beq, Ty.beq_refl o, Ty.beq_refl e]
   termination_by a.size
   decreasing_by
@@ -150,24 +155,32 @@ mutual
         have h2 := Ty.eq_of_beq a2 b2 h.2
         subst h1 h2
         rfl
+    | .effect a1 a2, .effect b1 b2, h => by
+        simp [Ty.beq] at h
+        have h1 := Ty.eq_of_beq a1 b1 h.1
+        have h2 := Ty.eq_of_beq a2 b2 h.2
+        subst h1 h2
+        rfl
     | .int, .str, h | .int, .bool, h | .int, .unit, h | .int, .list _, h | .int, .record _, h
-    | .int, .adt _, h | .int, .result _ _, h | .int, .brand _, h
+    | .int, .adt _, h | .int, .result _ _, h | .int, .effect _ _, h | .int, .brand _, h
     | .str, .int, h | .str, .bool, h | .str, .unit, h | .str, .list _, h | .str, .record _, h
-    | .str, .adt _, h | .str, .result _ _, h | .str, .brand _, h
+    | .str, .adt _, h | .str, .result _ _, h | .str, .effect _ _, h | .str, .brand _, h
     | .bool, .int, h | .bool, .str, h | .bool, .unit, h | .bool, .list _, h | .bool, .record _, h
-    | .bool, .adt _, h | .bool, .result _ _, h | .bool, .brand _, h
+    | .bool, .adt _, h | .bool, .result _ _, h | .bool, .effect _ _, h | .bool, .brand _, h
     | .unit, .int, h | .unit, .str, h | .unit, .bool, h | .unit, .list _, h | .unit, .record _, h
-    | .unit, .adt _, h | .unit, .result _ _, h | .unit, .brand _, h
+    | .unit, .adt _, h | .unit, .result _ _, h | .unit, .effect _ _, h | .unit, .brand _, h
     | .list _, .int, h | .list _, .str, h | .list _, .bool, h | .list _, .unit, h | .list _, .record _, h
-    | .list _, .adt _, h | .list _, .result _ _, h | .list _, .brand _, h
+    | .list _, .adt _, h | .list _, .result _ _, h | .list _, .effect _ _, h | .list _, .brand _, h
     | .record _, .int, h | .record _, .str, h | .record _, .bool, h | .record _, .unit, h | .record _, .list _, h
-    | .record _, .adt _, h | .record _, .result _ _, h | .record _, .brand _, h
+    | .record _, .adt _, h | .record _, .result _ _, h | .record _, .effect _ _, h | .record _, .brand _, h
     | .adt _, .int, h | .adt _, .str, h | .adt _, .bool, h | .adt _, .unit, h | .adt _, .list _, h
-    | .adt _, .record _, h | .adt _, .result _ _, h | .adt _, .brand _, h
+    | .adt _, .record _, h | .adt _, .result _ _, h | .adt _, .effect _ _, h | .adt _, .brand _, h
     | .result _ _, .int, h | .result _ _, .str, h | .result _ _, .bool, h | .result _ _, .unit, h
-    | .result _ _, .list _, h | .result _ _, .record _, h | .result _ _, .adt _, h | .result _ _, .brand _, h
+    | .result _ _, .list _, h | .result _ _, .record _, h | .result _ _, .adt _, h | .result _ _, .effect _ _, h | .result _ _, .brand _, h
+    | .effect _ _, .int, h | .effect _ _, .str, h | .effect _ _, .bool, h | .effect _ _, .unit, h
+    | .effect _ _, .list _, h | .effect _ _, .record _, h | .effect _ _, .adt _, h | .effect _ _, .result _ _, h | .effect _ _, .brand _, h
     | .brand _, .int, h | .brand _, .str, h | .brand _, .bool, h | .brand _, .unit, h
-    | .brand _, .list _, h | .brand _, .record _, h | .brand _, .adt _, h | .brand _, .result _ _, h =>
+    | .brand _, .list _, h | .brand _, .record _, h | .brand _, .adt _, h | .brand _, .result _ _, h | .brand _, .effect _ _, h =>
         by simp [Ty.beq] at h
   termination_by a _ => a.size
   decreasing_by

@@ -25,9 +25,15 @@ inductive BinOp where
   | safeDiv
   deriving Repr, BEq, DecidableEq
 
-/-- Full expression AST covering both the safe pure TS subset and banned Dirty TS patterns. -/
+/-- Architectural layer separating Pure Core (`core`) from Effectful Shell (`shell`). -/
+inductive Layer where
+  | core
+  | shell
+  deriving Repr, BEq, DecidableEq
+
+/-- Full expression AST covering safe Core, Effect/FFI Shell, and banned Dirty TS patterns. -/
 inductive Expr where
-  -- Safe subset
+  -- Safe pure core subset
   | intLit (n : Int)
   | strLit (s : String)
   | boolLit (b : Bool)
@@ -51,6 +57,12 @@ inductive Expr where
   | listFilter (xs : Expr) (elemVar : String) (pred : Expr)
   | listReduce (xs : Expr) (init : Expr) (accVar : String) (elemVar : String) (body : Expr)
   | callFunc (fnName : String) (args : List Expr)
+  -- Effect & FFI Shell constructs (allowed only in `Layer.shell`)
+  | effectSucceed (val : Expr) (errTy : Ty)
+  | effectFail (err : Expr) (okTy : Ty)
+  | effectBind (eff : Expr) (varName : String) (cont : Expr)
+  | effectCatch (eff : Expr) (errVar : String) (handler : Expr)
+  | ffiCall (ffiName : String) (args : List Expr)
   -- Dirty TS constructs (intentionally modeled so we can prove the checker rejects them)
   | throwExpr (msg : String)
   | whileLoop (cond : Expr) (body : Expr)
@@ -85,6 +97,11 @@ mutual
     | .listFilter xs _ pred => 1 + xs.size + pred.size
     | .listReduce xs init _ _ body => 1 + xs.size + init.size + body.size
     | .callFunc _ args => 1 + Expr.listSize args
+    | .effectSucceed val _ => 1 + val.size
+    | .effectFail errExpr _ => 1 + errExpr.size
+    | .effectBind eff _ cont => 1 + eff.size + cont.size
+    | .effectCatch eff _ handler => 1 + eff.size + handler.size
+    | .ffiCall _ args => 1 + Expr.listSize args
     | .whileLoop cond body => 1 + cond.size + body.size
     | .mutateHeap _ val => 1 + val.size
     | .unsafeCast target _ => 1 + target.size
@@ -151,16 +168,25 @@ structure SchemaDecl where
   pred   : Expr
   deriving Repr
 
+structure FfiDecl where
+  name   : String
+  params : List (String × Ty)
+  okTy   : Ty
+  errTy  : Ty
+  deriving Repr
+
 structure FuncDecl where
   name     : String
   params   : List (String × Ty)
   retTy    : Ty
   body     : Expr
   exported : Bool := true
+  layer    : Layer := .core
   deriving Repr
 
 structure Program where
   schemas : List SchemaDecl
+  ffis    : List FfiDecl := []
   funcs   : List FuncDecl
   deriving Repr
 
@@ -183,6 +209,18 @@ def lookupFunc (fs : List FuncDecl) (name : String) : Option FuncDecl :=
 
 def hasFuncName (fs : List FuncDecl) (name : String) : Bool :=
   (lookupFunc fs name).isSome
+
+def lookupFfi : List FfiDecl → String → Option FfiDecl
+  | [], _ => none
+  | d :: rest, name => if d.name == name then some d else lookupFfi rest name
+
+def hasFfiName (ds : List FfiDecl) (name : String) : Bool :=
+  (lookupFfi ds name).isSome
+
+theorem lookupFfi_cons_ne {d : FfiDecl} {rest : List FfiDecl} {name : String}
+    (hne : d.name ≠ name) :
+    lookupFfi (d :: rest) name = lookupFfi rest name := by
+  simp [lookupFfi, hne]
 
 theorem lookupSchemaWithRest_length_lt {ss : List SchemaDecl} {name : String}
     {decl : SchemaDecl} {rest : List SchemaDecl}

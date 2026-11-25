@@ -1,5 +1,5 @@
 /-
-  SoundTs.Checker — Proof-Carrying Decidable Type & Safety Checker + PBT Coverage Checker
+  SoundTs.Checker — Layer-Aware Proof-Carrying Decidable Type & Safety Checker + PBT Coverage Checker
 -/
 import SoundTs.Syntax
 import SoundTs.Semantics
@@ -8,26 +8,34 @@ namespace SoundTs
 
 abbrev TyEnv := List (String × Ty)
 
+def allowEffectOfLayer : Layer → Bool
+  | .core => false
+  | .shell => true
+
 /-! ## Decidable Type Well-Formedness -/
 
 mutual
-  /-- Verify a `Ty` has unique record/adt keys, non-empty ADTs, and only declared Brand names. -/
-  def checkTy (schemas : List SchemaDecl) : Ty → Bool
+  /--
+    Verify a `Ty` has unique record/adt keys, non-empty ADTs, and only declared Brand names.
+    When `allowEffect = false` (`Layer.core`), `.effect` types are forbidden.
+  -/
+  def checkTy (allowEffect : Bool) (schemas : List SchemaDecl) : Ty → Bool
     | .int | .str | .bool | .unit => true
-    | .list elem => checkTy schemas elem
-    | .record fields => noDupKeys fields && checkTyFields schemas fields
-    | .adt variants => !variants.isEmpty && noDupKeys variants && checkTyFields schemas variants
-    | .result okTy errTy => checkTy schemas okTy && checkTy schemas errTy
+    | .list elem => checkTy allowEffect schemas elem
+    | .record fields => noDupKeys fields && checkTyFields allowEffect schemas fields
+    | .adt variants => !variants.isEmpty && noDupKeys variants && checkTyFields allowEffect schemas variants
+    | .result okTy errTy => checkTy allowEffect schemas okTy && checkTy allowEffect schemas errTy
+    | .effect okTy errTy => allowEffect && checkTy allowEffect schemas okTy && checkTy allowEffect schemas errTy
     | .brand name => hasSchemaName schemas name
 
-  def checkTyFields (schemas : List SchemaDecl) : List (String × Ty) → Bool
+  def checkTyFields (allowEffect : Bool) (schemas : List SchemaDecl) : List (String × Ty) → Bool
     | [] => true
-    | (_, t) :: rest => checkTy schemas t && checkTyFields schemas rest
+    | (_, t) :: rest => checkTy allowEffect schemas t && checkTyFields allowEffect schemas rest
 end
 
-theorem checkTyFields_mem {schemas : List SchemaDecl} {fs : List (String × Ty)}
-    (h : checkTyFields schemas fs = true) {k : String} {t : Ty} (hmem : (k, t) ∈ fs) :
-    checkTy schemas t = true := by
+theorem checkTyFields_mem {allowEffect : Bool} {schemas : List SchemaDecl} {fs : List (String × Ty)}
+    (h : checkTyFields allowEffect schemas fs = true) {k : String} {t : Ty} (hmem : (k, t) ∈ fs) :
+    checkTy allowEffect schemas t = true := by
   induction fs with
   | nil => simp at hmem
   | cons hd tl ih =>
@@ -41,21 +49,24 @@ theorem checkTyFields_mem {schemas : List SchemaDecl} {fs : List (String × Ty)}
 
 mutual
   /-- Extending `schemas` preserves `checkTy` monotonicity. -/
-  theorem checkTy_cons (s : SchemaDecl) (ss : List SchemaDecl) :
-      ∀ (τ : Ty), checkTy ss τ = true → checkTy (s :: ss) τ = true
+  theorem checkTy_cons (allowEffect : Bool) (s : SchemaDecl) (ss : List SchemaDecl) :
+      ∀ (τ : Ty), checkTy allowEffect ss τ = true → checkTy allowEffect (s :: ss) τ = true
     | .int, _ | .str, _ | .bool, _ | .unit, _ => by simp [checkTy]
     | .list elem, h => by
         simp only [checkTy] at h ⊢
-        exact checkTy_cons s ss elem h
+        exact checkTy_cons allowEffect s ss elem h
     | .record fields, h => by
         simp only [checkTy, Bool.and_eq_true] at h ⊢
-        exact ⟨h.1, checkTyFields_cons s ss fields h.2⟩
+        exact ⟨h.1, checkTyFields_cons allowEffect s ss fields h.2⟩
     | .adt variants, h => by
         simp only [checkTy, Bool.and_eq_true] at h ⊢
-        exact ⟨h.1, checkTyFields_cons s ss variants h.2⟩
+        exact ⟨h.1, checkTyFields_cons allowEffect s ss variants h.2⟩
     | .result okTy errTy, h => by
         simp only [checkTy, Bool.and_eq_true] at h ⊢
-        exact ⟨checkTy_cons s ss okTy h.1, checkTy_cons s ss errTy h.2⟩
+        exact ⟨checkTy_cons allowEffect s ss okTy h.1, checkTy_cons allowEffect s ss errTy h.2⟩
+    | .effect okTy errTy, h => by
+        simp only [checkTy, Bool.and_eq_true] at h ⊢
+        exact ⟨⟨h.1.1, checkTy_cons allowEffect s ss okTy h.1.2⟩, checkTy_cons allowEffect s ss errTy h.2⟩
     | .brand name, h => by
         simp only [checkTy, hasSchemaName] at h ⊢
         cases hlu : lookupSchema ss name with
@@ -69,12 +80,46 @@ mutual
   decreasing_by
     all_goals (simp [Ty.size] <;> omega)
 
-  theorem checkTyFields_cons (s : SchemaDecl) (ss : List SchemaDecl) :
-      ∀ (fs : List (String × Ty)), checkTyFields ss fs = true → checkTyFields (s :: ss) fs = true
+  theorem checkTyFields_cons (allowEffect : Bool) (s : SchemaDecl) (ss : List SchemaDecl) :
+      ∀ (fs : List (String × Ty)), checkTyFields allowEffect ss fs = true → checkTyFields allowEffect (s :: ss) fs = true
     | [], _ => by simp [checkTyFields]
     | (_, t) :: tl, h => by
         simp only [checkTyFields, Bool.and_eq_true] at h ⊢
-        exact ⟨checkTy_cons s ss t h.1, checkTyFields_cons s ss tl h.2⟩
+        exact ⟨checkTy_cons allowEffect s ss t h.1, checkTyFields_cons allowEffect s ss tl h.2⟩
+  termination_by fs _ => Ty.fieldsSize fs
+  decreasing_by
+    all_goals (simp [Ty.fieldsSize] <;> omega)
+end
+
+mutual
+  /-- Any pure `core` type (`checkTy false`) is also valid in `shell` (`checkTy true`). -/
+  theorem checkTy_core_to_shell (ss : List SchemaDecl) :
+      ∀ (τ : Ty), checkTy false ss τ = true → checkTy true ss τ = true
+    | .int, h | .str, h | .bool, h | .unit, h | .brand _, h => by
+        simp only [checkTy] at h ⊢ <;> exact h
+    | .list elem, h => by
+        simp only [checkTy] at h ⊢
+        exact checkTy_core_to_shell ss elem h
+    | .record fields, h => by
+        simp only [checkTy, Bool.and_eq_true] at h ⊢
+        exact ⟨h.1, checkTyFields_core_to_shell ss fields h.2⟩
+    | .adt variants, h => by
+        simp only [checkTy, Bool.and_eq_true] at h ⊢
+        exact ⟨h.1, checkTyFields_core_to_shell ss variants h.2⟩
+    | .result okTy errTy, h => by
+        simp only [checkTy, Bool.and_eq_true] at h ⊢
+        exact ⟨checkTy_core_to_shell ss okTy h.1, checkTy_core_to_shell ss errTy h.2⟩
+    | .effect _ _, h => by simp [checkTy] at h
+  termination_by τ _ => τ.size
+  decreasing_by
+    all_goals (simp [Ty.size] <;> omega)
+
+  theorem checkTyFields_core_to_shell (ss : List SchemaDecl) :
+      ∀ (fs : List (String × Ty)), checkTyFields false ss fs = true → checkTyFields true ss fs = true
+    | [], _ => by simp [checkTyFields]
+    | (_, t) :: tl, h => by
+        simp only [checkTyFields, Bool.and_eq_true] at h ⊢
+        exact ⟨checkTy_core_to_shell ss t h.1, checkTyFields_core_to_shell ss tl h.2⟩
   termination_by fs _ => Ty.fieldsSize fs
   decreasing_by
     all_goals (simp [Ty.fieldsSize] <;> omega)
@@ -104,11 +149,15 @@ def checkBinOp (op : BinOp) (lhsTy rhsTy : Ty) : Option Ty :=
   | .safeDiv, .int, .int => some (.result .int .str)
   | _, _, _ => none
 
-/-! ## Decidable Expression Type Checker (Rejects all Dirty TS constructs) -/
+/-! ## Layer-Aware Decidable Expression Type Checker -/
 
 mutual
-  /-- Type-check `e` in `prog` and `Γ`, rejecting all Dirty TS constructs (`none`). -/
-  def checkExpr (prog : Program) (Γ : TyEnv) (e : Expr) : Option Ty :=
+  /--
+    Type-check `e` at `layer` in `prog` and `Γ`.
+    - Rejects ALL Dirty TS constructs in both `.core` and `.shell`.
+    - Forbids `Effect` / `ffiCall` / calling `.shell` functions inside `Layer.core`.
+  -/
+  def checkExpr (layer : Layer) (prog : Program) (Γ : TyEnv) (e : Expr) : Option Ty :=
     match e with
     | .intLit _ => some .int
     | .strLit _ => some .str
@@ -116,115 +165,165 @@ mutual
     | .unitLit => some .unit
     | .var x => lookupAssoc Γ x
     | .letConst x annTy rhs body =>
-        if checkTy prog.schemas annTy then
-          match checkExpr prog Γ rhs with
+        if checkTy (allowEffectOfLayer layer) prog.schemas annTy then
+          match checkExpr layer prog Γ rhs with
           | some rhsTy =>
-              if rhsTy == annTy then checkExpr prog ((x, annTy) :: Γ) body
+              if rhsTy == annTy then checkExpr layer prog ((x, annTy) :: Γ) body
               else none
           | none => none
         else none
     | .unOp op arg =>
-        match checkExpr prog Γ arg with
+        match checkExpr layer prog Γ arg with
         | some argTy => checkUnOp op argTy
         | none => none
     | .binOp op lhs rhs =>
-        match checkExpr prog Γ lhs, checkExpr prog Γ rhs with
+        match checkExpr layer prog Γ lhs, checkExpr layer prog Γ rhs with
         | some lTy, some rTy => checkBinOp op lTy rTy
         | _, _ => none
     | .ifElse cond thenBr elseBr =>
-        match checkExpr prog Γ cond with
+        match checkExpr layer prog Γ cond with
         | some .bool =>
-            match checkExpr prog Γ thenBr, checkExpr prog Γ elseBr with
+            match checkExpr layer prog Γ thenBr, checkExpr layer prog Γ elseBr with
             | some t1, some t2 => if t1 == t2 then some t1 else none
             | _, _ => none
         | _ => none
     | .recordLit fields =>
         if noDupKeys fields then
-          match checkRecordFields prog Γ fields with
+          match checkRecordFields layer prog Γ fields with
           | some ftys => some (.record ftys)
           | none => none
         else none
     | .fieldGet target field =>
-        match checkExpr prog Γ target with
+        match checkExpr layer prog Γ target with
         | some (.record ftys) => lookupAssoc ftys field
         | _ => none
     | .adtCtor tag payload adtTy =>
-        if checkTy prog.schemas adtTy then
+        if checkTy (allowEffectOfLayer layer) prog.schemas adtTy then
           match adtTy with
           | .adt variants =>
-              match lookupAssoc variants tag, checkExpr prog Γ payload with
+              match lookupAssoc variants tag, checkExpr layer prog Γ payload with
               | some payloadTy, some actualTy =>
                   if actualTy == payloadTy then some adtTy else none
               | _, _ => none
           | _ => none
         else none
     | .switch scrut cases =>
-        match checkExpr prog Γ scrut with
-        | some (.adt variants) => checkSwitchBody prog Γ variants cases
+        match checkExpr layer prog Γ scrut with
+        | some (.adt variants) => checkSwitchBody layer prog Γ variants cases
         | _ => none
     | .ok val errTy =>
-        if checkTy prog.schemas errTy then
-          match checkExpr prog Γ val with
+        if checkTy (allowEffectOfLayer layer) prog.schemas errTy then
+          match checkExpr layer prog Γ val with
           | some okTy => some (.result okTy errTy)
           | none => none
         else none
     | .err val okTy =>
-        if checkTy prog.schemas okTy then
-          match checkExpr prog Γ val with
+        if checkTy (allowEffectOfLayer layer) prog.schemas okTy then
+          match checkExpr layer prog Γ val with
           | some errTy => some (.result okTy errTy)
           | none => none
         else none
     | .matchResult scrut okVar okBr errVar errBr =>
-        match checkExpr prog Γ scrut with
+        match checkExpr layer prog Γ scrut with
         | some (.result okTy errTy) =>
-            match checkExpr prog ((okVar, okTy) :: Γ) okBr,
-                  checkExpr prog ((errVar, errTy) :: Γ) errBr with
+            match checkExpr layer prog ((okVar, okTy) :: Γ) okBr,
+                  checkExpr layer prog ((errVar, errTy) :: Γ) errBr with
             | some t1, some t2 => if t1 == t2 then some t1 else none
             | _, _ => none
         | _ => none
     | .schemaDecode schemaName raw =>
-        match lookupSchema prog.schemas schemaName, checkExpr prog Γ raw with
+        match lookupSchema prog.schemas schemaName, checkExpr layer prog Γ raw with
         | some decl, some rawTy =>
             if rawTy == decl.baseTy then some (.result (.brand schemaName) .str) else none
         | _, _ => none
     | .brandUnwrap target =>
-        match checkExpr prog Γ target with
+        match checkExpr layer prog Γ target with
         | some (.brand schemaName) =>
             match lookupSchema prog.schemas schemaName with
             | some decl => some decl.baseTy
             | none => none
         | _ => none
     | .listLit elemTy elems =>
-        if checkTy prog.schemas elemTy then
-          if checkListElems prog Γ elemTy elems then some (.list elemTy) else none
+        if checkTy (allowEffectOfLayer layer) prog.schemas elemTy then
+          if checkListElems layer prog Γ elemTy elems then some (.list elemTy) else none
         else none
     | .listMap xs elemVar body =>
-        match checkExpr prog Γ xs with
+        match checkExpr layer prog Γ xs with
         | some (.list elemTy) =>
-            match checkExpr prog ((elemVar, elemTy) :: Γ) body with
+            match checkExpr layer prog ((elemVar, elemTy) :: Γ) body with
             | some outTy => some (.list outTy)
             | none => none
         | _ => none
     | .listFilter xs elemVar pred =>
-        match checkExpr prog Γ xs with
+        match checkExpr layer prog Γ xs with
         | some (.list elemTy) =>
-            match checkExpr prog ((elemVar, elemTy) :: Γ) pred with
+            match checkExpr layer prog ((elemVar, elemTy) :: Γ) pred with
             | some .bool => some (.list elemTy)
             | _ => none
         | _ => none
     | .listReduce xs init accVar elemVar body =>
-        match checkExpr prog Γ xs, checkExpr prog Γ init with
+        match checkExpr layer prog Γ xs, checkExpr layer prog Γ init with
         | some (.list elemTy), some accTy =>
-            match checkExpr prog ((elemVar, elemTy) :: (accVar, accTy) :: Γ) body with
+            match checkExpr layer prog ((elemVar, elemTy) :: (accVar, accTy) :: Γ) body with
             | some nextTy => if nextTy == accTy then some accTy else none
             | none => none
         | _, _ => none
     | .callFunc fnName args =>
         match lookupFunc prog.funcs fnName with
         | some f =>
-            if checkArgList prog Γ args f.params then some f.retTy else none
+            let layerAllowed := match layer, f.layer with | .core, .shell => false | _, _ => true
+            if layerAllowed && checkArgList layer prog Γ args f.params then some f.retTy else none
         | none => none
-    -- All Dirty TS constructs are unconditionally rejected
+    -- Effect & FFI Shell constructs (forbidden in `.core`)
+    | .effectSucceed val errTy =>
+        match layer with
+        | .core => none
+        | .shell =>
+            if checkTy true prog.schemas errTy then
+              match checkExpr .shell prog Γ val with
+              | some okTy => some (.effect okTy errTy)
+              | none => none
+            else none
+    | .effectFail errExpr okTy =>
+        match layer with
+        | .core => none
+        | .shell =>
+            if checkTy true prog.schemas okTy then
+              match checkExpr .shell prog Γ errExpr with
+              | some errTy => some (.effect okTy errTy)
+              | none => none
+            else none
+    | .effectBind eff varName cont =>
+        match layer with
+        | .core => none
+        | .shell =>
+            match checkExpr .shell prog Γ eff with
+            | some (.effect aTy eTy1) =>
+                match checkExpr .shell prog ((varName, aTy) :: Γ) cont with
+                | some (.effect bTy eTy2) =>
+                    if eTy1 == eTy2 then some (.effect bTy eTy1) else none
+                | _ => none
+            | _ => none
+    | .effectCatch eff errVar handler =>
+        match layer with
+        | .core => none
+        | .shell =>
+            match checkExpr .shell prog Γ eff with
+            | some (.effect aTy eTy1) =>
+                match checkExpr .shell prog ((errVar, eTy1) :: Γ) handler with
+                | some (.effect aTy2 eTy2) =>
+                    if aTy == aTy2 then some (.effect aTy eTy2) else none
+                | _ => none
+            | _ => none
+    | .ffiCall ffiName args =>
+        match layer with
+        | .core => none
+        | .shell =>
+            match lookupFfi prog.ffis ffiName with
+            | some d =>
+                if checkArgList .shell prog Γ args d.params then some (.effect d.okTy d.errTy) else none
+            | none => none
+    -- All Dirty TS constructs are unconditionally rejected in all layers
     | .throwExpr _ => none
     | .whileLoop _ _ => none
     | .mutateHeap _ _ => none
@@ -234,15 +333,15 @@ mutual
     | .forgeBrand _ _ => none
     | .switchWithDefault _ _ _ => none
 
-  def checkRecordFields (prog : Program) (Γ : TyEnv) :
+  def checkRecordFields (layer : Layer) (prog : Program) (Γ : TyEnv) :
       List (String × Expr) → Option (List (String × Ty))
     | [] => some []
     | (k, e) :: rest =>
-        match checkExpr prog Γ e, checkRecordFields prog Γ rest with
+        match checkExpr layer prog Γ e, checkRecordFields layer prog Γ rest with
         | some t, some ts => some ((k, t) :: ts)
         | _, _ => none
 
-  def checkSwitchBody (prog : Program) (Γ : TyEnv) (variants : List (String × Ty)) :
+  def checkSwitchBody (layer : Layer) (prog : Program) (Γ : TyEnv) (variants : List (String × Ty)) :
       List (String × String × Expr) → Option Ty
     | [] => none
     | (t0, b0, e0) :: rest =>
@@ -251,57 +350,73 @@ mutual
           match lookupAssoc variants t0 with
           | none => none
           | some pty0 =>
-              match checkExpr prog ((b0, pty0) :: Γ) e0 with
+              match checkExpr layer prog ((b0, pty0) :: Γ) e0 with
               | none => none
               | some resTy =>
-                  if checkSwitchCases prog Γ variants resTy rest then some resTy else none
+                  if checkSwitchCases layer prog Γ variants resTy rest then some resTy else none
         else none
 
-  def checkSwitchCases (prog : Program) (Γ : TyEnv) (variants : List (String × Ty))
+  def checkSwitchCases (layer : Layer) (prog : Program) (Γ : TyEnv) (variants : List (String × Ty))
       (expectedTy : Ty) : List (String × String × Expr) → Bool
     | [] => true
     | (tag, binder, body) :: rest =>
         match lookupAssoc variants tag with
         | none => false
         | some payloadTy =>
-            (checkExpr prog ((binder, payloadTy) :: Γ) body == some expectedTy) &&
-              checkSwitchCases prog Γ variants expectedTy rest
+            (checkExpr layer prog ((binder, payloadTy) :: Γ) body == some expectedTy) &&
+              checkSwitchCases layer prog Γ variants expectedTy rest
 
-  def checkListElems (prog : Program) (Γ : TyEnv) (elemTy : Ty) : List Expr → Bool
+  def checkListElems (layer : Layer) (prog : Program) (Γ : TyEnv) (elemTy : Ty) : List Expr → Bool
     | [] => true
-    | e :: es => (checkExpr prog Γ e == some elemTy) && checkListElems prog Γ elemTy es
+    | e :: es => (checkExpr layer prog Γ e == some elemTy) && checkListElems layer prog Γ elemTy es
 
-  def checkArgList (prog : Program) (Γ : TyEnv) : List Expr → List (String × Ty) → Bool
+  def checkArgList (layer : Layer) (prog : Program) (Γ : TyEnv) : List Expr → List (String × Ty) → Bool
     | [], [] => true
-    | e :: es, (_, pTy) :: ps => (checkExpr prog Γ e == some pTy) && checkArgList prog Γ es ps
+    | e :: es, (_, pTy) :: ps => (checkExpr layer prog Γ e == some pTy) && checkArgList layer prog Γ es ps
     | _, _ => false
 end
 
 /-! ## Module DAG Checkers -/
 
-/-- Validate schema declarations in stack order (no duplicates, non-cyclic DAG, pure bool predicates). -/
+/-- Validate schema declarations in stack order (pure `core` predicates only). -/
 def checkSchemas : List SchemaDecl → Bool
   | [] => true
   | s :: rest =>
       !hasSchemaName rest s.name &&
-        checkTy rest s.baseTy &&
-        (checkExpr { schemas := rest, funcs := [] } [(s.param, s.baseTy)] s.pred == some .bool) &&
+        checkTy false rest s.baseTy &&
+        (checkExpr .core { schemas := rest, ffis := [], funcs := [] } [(s.param, s.baseTy)] s.pred == some .bool) &&
         checkSchemas rest
 
-/-- Validate function declarations in stack order (no duplicates, non-cyclic DAG, matching return types). -/
-def checkFuncs (schemas : List SchemaDecl) : List FuncDecl → Bool
+/-- Validate FFI boundary declarations (unique names, pure boundary types). -/
+def checkFfis (schemas : List SchemaDecl) : List FfiDecl → Bool
+  | [] => true
+  | d :: rest =>
+      !hasFfiName rest d.name &&
+        noDupKeys d.params &&
+        d.params.all (fun p => checkTy false schemas p.2) &&
+        checkTy false schemas d.okTy &&
+        checkTy false schemas d.errTy &&
+        checkFfis schemas rest
+
+/-- Validate function declarations in stack order with strict Core vs Shell isolation. -/
+def checkFuncs (schemas : List SchemaDecl) (ffis : List FfiDecl) : List FuncDecl → Bool
   | [] => true
   | f :: rest =>
+      let allowEff := allowEffectOfLayer f.layer
+      let bodyProg : Program :=
+        match f.layer with
+        | .core => { schemas := schemas, ffis := [], funcs := rest }
+        | .shell => { schemas := schemas, ffis := ffis, funcs := rest }
       !hasFuncName rest f.name &&
         noDupKeys f.params &&
-        f.params.all (fun p => checkTy schemas p.2) &&
-        checkTy schemas f.retTy &&
-        (checkExpr { schemas := schemas, funcs := rest } f.params f.body == some f.retTy) &&
-        checkFuncs schemas rest
+        f.params.all (fun p => checkTy allowEff schemas p.2) &&
+        checkTy allowEff schemas f.retTy &&
+        (checkExpr f.layer bodyProg f.params f.body == some f.retTy) &&
+        checkFuncs schemas ffis rest
 
-/-- Top-level program verifier. -/
+/-- Top-level layered program verifier. -/
 def checkProgram (prog : Program) : Bool :=
-  checkSchemas prog.schemas && checkFuncs prog.schemas prog.funcs
+  checkSchemas prog.schemas && checkFfis prog.schemas prog.ffis && checkFuncs prog.schemas prog.ffis prog.funcs
 
 /-! ## PBT Coverage Checker -/
 
