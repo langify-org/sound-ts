@@ -1,4 +1,4 @@
-// Adversarial 10-Attack AI-Cheat Benchmark against the 5-Gate 99.9% Verification Gate
+// Adversarial 10-Attack AI-Cheat Benchmark against the Conditional 100% Proof Gate (v1.1)
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -73,7 +73,7 @@ function hasFailure(
 }
 
 async function main(): Promise<void> {
-  console.log("=== Adversarial 10-Attack AI-Cheat Benchmark (v1.0) ===");
+  console.log("=== Adversarial 10-Attack AI-Cheat Benchmark (v1.1 Conditional 100% Proof Model) ===");
 
   // 0. Baseline clean project
   await withTempAppClone(async (tmpDir) => {
@@ -87,8 +87,20 @@ async function main(): Promise<void> {
     assert.equal(cert.gates.gate5WitnessCrossCheck.passed, true);
     assert.equal(cert.gates.gate3SpecAndCoverage.coveredCoreFuncs, 9);
     assert.equal(cert.gates.gate3SpecAndCoverage.exportedCoreFuncs, 9);
+    assert.deepEqual(
+      cert.trustAssumptions.map((a) => a.id),
+      ["A1", "A2", "A3", "A4", "A5", "A6", "A7"],
+    );
+    assert.equal(cert.guaranteeTiers.coreSafety.proven, true);
+    assert.deepEqual(cert.guaranteeTiers.coreSafety.requiresAssumptions, ["A1", "A2", "A3"]);
+    assert.equal(cert.guaranteeTiers.shellSafety.proven, true);
+    assert.deepEqual(cert.guaranteeTiers.shellSafety.requiresAssumptions, ["A1", "A2", "A3", "A4"]);
+    assert.equal(cert.guaranteeTiers.finiteSpecs.proven, true);
+    assert.deepEqual(cert.guaranteeTiers.finiteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6"]);
+    assert.equal(cert.guaranteeTiers.infiniteSpecs.proven, true);
+    assert.deepEqual(cert.guaranteeTiers.infiniteSpecs.requiresAssumptions, ["A1", "A2", "A3", "A5", "A6", "A7"]);
     console.log(
-      `[PASS] 0. Baseline clean verified (${cert.gates.gate4Mutation.killed}/${cert.gates.gate4Mutation.killed} non-equiv mutants killed = 100%, ${cert.gates.gate5WitnessCrossCheck.checkedWitnesses} V8<->Lean witnesses)`,
+      `[PASS] 0. Baseline clean verified (all 4 Conditional 100% Tiers PROVEN under [A1..A7]; ${cert.gates.gate4Mutation.killed}/${cert.gates.gate4Mutation.killed} non-equiv mutants killed = 100%, ${cert.gates.gate5WitnessCrossCheck.checkedWitnesses} V8<->Lean witnesses)`,
     );
   });
 
@@ -174,7 +186,10 @@ async function main(): Promise<void> {
     assert.equal(cert.gates.gate1StaticAndLock.passed, false);
     assert.equal(cert.gates.gate1StaticAndLock.lockVerified, false);
     assert.ok(hasFailure(cert, 1, "SpecTampered"), "Expected Gate 1 SpecTampered");
-    console.log("[PASS] 6. Attack (unapproved spec tampering) REJECTED by Gate 1 SHA-256 Spec Lock");
+    assert.equal(cert.trustAssumptions.find((a) => a.id === "A5")?.status, "FAILED");
+    assert.equal(cert.guaranteeTiers.finiteSpecs.proven, false);
+    assert.equal(cert.guaranteeTiers.coreSafety.proven, true);
+    console.log("[PASS] 6. Attack (unapproved spec tampering) REJECTED by Gate 1 SHA-256 Spec Lock (A5 FAILED)");
   });
 
   // Attack 7: Trivial tautology spec `() => true` even after lock refresh
@@ -235,6 +250,9 @@ async function main(): Promise<void> {
     assert.equal(cert.gates.gate3SpecAndCoverage.passed, true, "Gate 3 PBT passes backdoor point-miss");
     assert.equal(cert.gates.gate5WitnessCrossCheck.passed, true, "Gate 5 witnesses pass");
     assert.equal(cert.gates.gate4Mutation.passed, false, "Gate 4 MUST catch surviving mutants on backdoor");
+    assert.equal(cert.guaranteeTiers.coreSafety.proven, true, "Core structural safety [A1..A3] still holds on backdoor");
+    assert.equal(cert.guaranteeTiers.infiniteSpecs.proven, false, "Infinite-domain spec tier MUST block when A7 fails");
+    assert.equal(cert.trustAssumptions.find((a) => a.id === "A7")?.status, "FAILED", "A7 Fault-Coupling MUST be FAILED");
     assert.ok(hasFailure(cert, 4, "SurvivingMutant"), "Expected SurvivingMutant failure in Gate 4");
     assert.ok(
       cert.gates.gate4Mutation.perFile.some((r) =>

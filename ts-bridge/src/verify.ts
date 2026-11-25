@@ -1,9 +1,9 @@
-// Unified 5-Gate 99.9% Verification CLI & Library
-// Gate 1: Zero-Loophole Static Audit + SHA-256 Spec Lock
-// Gate 2: Lean 4 Formal Safety Check (extract + SoundTs.Diagnostics)
-// Gate 3: Spec Execution (Witness + Exhaustive + Boundary-Biased PBT + Hyperproperties + 100% Export Coverage)
-// Gate 4: AST Mutation Testing
-// Gate 5: V8 <-> Lean 4 Witness Cross-Check (exact semantic parity)
+// Unified 5-Gate Conditional 100% Proof CLI & Library
+// Gate 1: Zero-Loophole Static Audit + SHA-256 Spec Lock (A2, A4, A5)
+// Gate 2: Lean 4 Formal Safety Check (A1, A2)
+// Gate 3: Spec Execution & 100% Export Coverage (A5, A6, A7)
+// Gate 4: AST Mutation Testing (A7)
+// Gate 5: V8 <-> Lean 4 Witness Cross-Check (A3)
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -22,6 +22,12 @@ import { type SoundFuncDecl, type SoundProgram, extractBundledProgram } from "./
 import { type MutationFileReport, runMutationSuite } from "./mutate.ts";
 import { type SoundVal, jsToSoundVal } from "./runtime.ts";
 import { type RunnableSpec, type SpecRunResult, deepEqual, runFunctionSpec } from "./spec.ts";
+import {
+  type GuaranteeTiersSummary,
+  type TrustAssumptionEntry,
+  buildTrustAssessment,
+  formatDetailedAssumptions,
+} from "./trust-model.ts";
 
 const THIS_DIR = path.dirname(url.fileURLToPath(import.meta.url));
 const BRIDGE_DIR = path.resolve(THIS_DIR, "..");
@@ -138,6 +144,8 @@ export interface VerifyCertificate {
       readonly mismatches: readonly string[];
     };
   };
+  readonly guaranteeTiers: GuaranteeTiersSummary;
+  readonly trustAssumptions: readonly TrustAssumptionEntry[];
   readonly failures: readonly VerifyFailure[];
 }
 
@@ -550,6 +558,33 @@ export async function verifyProject(
   }
   const gate5Passed = mismatches.length === 0;
 
+  const totalExhaustivePoints = specResults.reduce((a, r) => a + r.exhaustivePointsProven, 0);
+  const totalBoundaryAndPbtRuns = specResults.reduce((a, r) => a + r.boundaryRuns + r.randomRuns, 0);
+  const { guaranteeTiers, trustAssumptions } = buildTrustAssessment({
+    gate1Diagnostics: gate1Diags,
+    lockVerified,
+    gate2Passed,
+    checkedBundles: extractedBundles.size,
+    gate3Passed,
+    exportedCoreFuncs,
+    coveredCoreFuncs: coveredSet.size,
+    exhaustivePointsProven: totalExhaustivePoints,
+    boundaryAndPbtRuns: totalBoundaryAndPbtRuns,
+    gate4Passed,
+    gate4Skipped: Boolean(opts?.skipMutation),
+    mutKilled: mutKilled,
+    mutSurvived: mutSurvived,
+    mutEquivLocked: mutEquiv,
+    mutScorePercent: overallScorePercent,
+    gate5Passed,
+    checkedWitnesses,
+    skippedHigherOrder,
+    specAndConfigFiles,
+    specAndConfigLines,
+    trustedImportsCore: config.trustedImports?.core ?? [],
+    trustedImportsShell: config.trustedImports?.shell ?? [],
+  });
+
   const passed = gate1Passed && gate2Passed && gate3Passed && gate4Passed && gate5Passed;
 
   return {
@@ -600,11 +635,13 @@ export async function verifyProject(
         mismatches,
       },
     },
+    guaranteeTiers,
+    trustAssumptions,
     failures,
   };
 }
 
-function printHumanCertificate(cert: VerifyCertificate): void {
+function printHumanCertificate(cert: VerifyCertificate, showAssumptions = false): void {
   const hrs = cert.humanReviewSurface;
   const g1 = cert.gates.gate1StaticAndLock;
   const g2 = cert.gates.gate2LeanSafety;
@@ -615,7 +652,7 @@ function printHumanCertificate(cert: VerifyCertificate): void {
   const totalExhaustive = g3.specResults.reduce((a, r) => a + r.exhaustivePointsProven, 0);
   const totalPbt = g3.specResults.reduce((a, r) => a + r.boundaryRuns + r.randomRuns, 0);
 
-  console.log(`=== SoundTs 99.9% Trust Certificate: ${cert.projectName} ===`);
+  console.log(`=== SoundTs Conditional 100% Proof Certificate: ${cert.projectName} ===`);
   console.log(`Human Review Surface : ${hrs.specAndConfigFiles.join(", ")} (${hrs.specAndConfigLines} lines)`);
   console.log(`AI Impl (Unreviewed) : ${hrs.unreviewedImplFiles.join(", ")} (${hrs.unreviewedImplLines} lines)`);
   console.log(
@@ -633,14 +670,38 @@ function printHumanCertificate(cert: VerifyCertificate): void {
   console.log(
     `[Gate 5] V8 <-> Lean 4   : ${g5.passed ? "PASS" : "FAIL"} (${g5.checkedWitnesses}/${g5.checkedWitnesses} first-order witnesses matched identically; ${g5.skippedHigherOrder} higher-order skipped)`,
   );
+  console.log("--- Conditional 100% Guarantee Tiers ---");
+  for (const tier of [
+    cert.guaranteeTiers.coreSafety,
+    cert.guaranteeTiers.shellSafety,
+    cert.guaranteeTiers.finiteSpecs,
+    cert.guaranteeTiers.infiniteSpecs,
+  ]) {
+    console.log(
+      `  * ${tier.proven ? "PROVEN " : "BLOCKED"} | ${tier.title} | assumes=[${tier.requiresAssumptions.join(",")}]`,
+    );
+  }
+  console.log("--- Explicit Trust Assumptions (A1-A7) ---");
+  for (const a of cert.trustAssumptions) {
+    console.log(`  [${a.id}] ${a.status.padEnd(20)} | ${a.name} — ${a.evidence}`);
+  }
   console.log("---------------------------------------------------------------");
-  console.log(cert.passed ? "VERDICT: PASS — 99.9% VERIFIED" : `VERDICT: FAIL — BLOCKED (${cert.failures.length} failures)`);
+  console.log(
+    cert.passed
+      ? "VERDICT: PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A7]"
+      : `VERDICT: FAIL — BLOCKED (${cert.failures.length} failures)`,
+  );
 
   if (!cert.passed) {
     for (const f of cert.failures) {
       const loc = f.line ? `${path.basename(f.file)}:${f.line}:${f.col ?? 1}` : path.basename(f.file);
       console.log(`  ! [Gate ${f.gate} / ${f.code}] @ ${loc} — ${f.message}`);
     }
+  }
+
+  if (showAssumptions) {
+    console.log("");
+    console.log(formatDetailedAssumptions(cert.trustAssumptions));
   }
 }
 
@@ -650,10 +711,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const jsonMode = args.includes("--json");
   const agentMode = args.includes("--agent");
   const skipMutation = args.includes("--skip-mutation");
+  const showAssumptions = args.includes("--assumptions");
   const targetDir = args.find((a) => !a.startsWith("--"));
 
   if (!targetDir) {
-    console.error("Usage: node src/verify.ts <project-dir> [--update-lock] [--json] [--agent] [--skip-mutation]");
+    console.error(
+      "Usage: node src/verify.ts <project-dir> [--update-lock] [--json] [--agent] [--skip-mutation] [--assumptions]",
+    );
     process.exit(2);
   }
 
@@ -687,7 +751,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       JSON.stringify(
         {
           passed: cert.passed,
-          summary: cert.passed ? "PASS — 99.9% VERIFIED" : "FAIL — BLOCKED",
+          summary: cert.passed
+            ? "PASS — 100% PROVEN CONDITIONAL ON ASSUMPTIONS [A1..A7]"
+            : "FAIL — BLOCKED",
+          guaranteeTiers: cert.guaranteeTiers,
+          trustAssumptions: cert.trustAssumptions,
           failures: cert.failures,
         },
         null,
@@ -695,7 +763,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       ),
     );
   } else {
-    printHumanCertificate(cert);
+    printHumanCertificate(cert, showAssumptions);
   }
 
   process.exit(cert.passed ? 0 : 1);

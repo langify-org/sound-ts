@@ -1,4 +1,4 @@
-// Pure-TypeScript 99.9% Spec DSL & Verification Runner (zero external dependencies)
+// Pure-TypeScript Spec DSL & Runner for the Conditional 100% Proof Gate (zero external dependencies)
 // Combines concrete cross-checkable witnesses, finite-domain exhaustive sweeps,
 // boundary-biased deterministic PBT with shrinking, hyperproperties, and differential oracles.
 import { MAX_SAFE_INT, MIN_SAFE_INT } from "./runtime.ts";

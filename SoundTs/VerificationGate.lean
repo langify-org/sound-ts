@@ -1,5 +1,5 @@
 /-
-  SoundTs.VerificationGate — Meta-Theorems for the 99.9% Verification Gate (Theorems 16–19)
+  SoundTs.VerificationGate — Meta-Theorems for the Conditional 100% Proof Gate (Theorems 16–19)
   Zero `sorry` / Zero Custom Axioms
 
   Theorem 16 (`verified_gate_soundness`): Passing `checkGate` certifies Lean soundness + 100% PBT export coverage + spec lock integrity

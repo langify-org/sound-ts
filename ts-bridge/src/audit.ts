@@ -1,4 +1,4 @@
-// Zero-Loophole Static Auditor & SHA-256 Spec LockVerifier for the 99.9% Gate
+// Zero-Loophole Static Auditor & SHA-256 Spec Lock Verifier for the Conditional 100% Proof Gate
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";

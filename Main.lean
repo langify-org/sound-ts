@@ -118,7 +118,14 @@ def runSelfTest : IO UInt32 := do
       !checkGate { prog := okProgram, suite := okPbtSuite, specs := [noWit] } &&
       !checkGate { prog := okProgram, suite := okPbtSuite, specs := [mockSpec] }),
     checkAssertion "v0.7 allMutantsKilled kills mutant suite for safeRatio"
-      (allMutantsKilled 20 okProgram [mutatedSafeRatioProg] "safeRatio" emptyFfi emptyW [] safeRatioInputs)
+      (allMutantsKilled 20 okProgram [mutatedSafeRatioProg] "safeRatio" emptyFfi emptyW [] safeRatioInputs),
+    checkAssertion "v1.1 TrustModel finiteSpec tier does NOT depend on A7_FaultCoupling"
+      (!(requiredAssumptions .finiteSpec).contains .A7_FaultCoupling),
+    checkAssertion "v1.1 TrustModel coreSafety tier depends strictly on [A1, A2, A3]"
+      (requiredAssumptions .coreSafety == [.A1_LeanKernel, .A2_ExtractorFaithful, .A3_RuntimeEquiv]),
+    checkAssertion "v1.1 TrustModel infiniteSpec tier explicitly includes A5, A6, A7"
+      (let reqs := requiredAssumptions .infiniteSpec
+       reqs.contains .A5_SpecLockIntegrity && reqs.contains .A6_SpecAdequacy && reqs.contains .A7_FaultCoupling)
   ].mapM id
 
   if results.all id then
