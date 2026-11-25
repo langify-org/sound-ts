@@ -1,11 +1,12 @@
 {
   "name": "sound-ts-bridge",
-  "version": "0.6.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node src/diff-test.ts",
+    "test": "node src/diff-test.ts && node src/verify-test.ts",
+    "test:verify": "node src/verify-test.ts",
     "scan": "node src/scan.ts",
     "verify": "node src/verify.ts"
   },

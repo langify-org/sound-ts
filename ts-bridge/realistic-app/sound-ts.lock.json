@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "specHashes": {
+    "domain.spec.ts": "7c26465a292b3b872aaccadff7c87d932241169ac9e40d7d09e0a9cf56af6149",
+    "pipeline.spec.ts": "1d9aa203af6794035608404583873c091be589072b5500dafa28c9e36dd6c386"
+  },
+  "trustedImportsHash": "b410dddfdbae5e64aed0f898725950ee16a2215a51cb6dae295bfbd88abca60c",
+  "equivalentMutantsHash": "5b280df2fcc43ff063c2c68af1a222debf11fbf7f49685d2f0aa673da24f6adf",
+  "thresholdsHash": "c1f3af34be69a2047a3f63da72a01f35addc77138deb3afc419bbdebafcb02a3",
+  "manifestHash": "cf34e438dee862ec342dec551f3f7618d3da0e4b31a6941c057a8d234b2bbe04"
+}

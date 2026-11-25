@@ -668,7 +668,7 @@ export interface WitnessCase<Args extends readonly unknown[], R> {
   readonly label: string;
   readonly args: Args;
   readonly expected?: R;
-  readonly check?: (out: R, ...args: Args) => boolean;
+  readonly check?: (out: R) => boolean;
 }
 
 export interface ExhaustiveCase<Args extends readonly unknown[], R> {
@@ -706,11 +706,38 @@ export interface FunctionSpec<Args extends readonly unknown[], R> {
   readonly targetFile: string;
   readonly targetExport: string;
   readonly fn: (...args: Args) => R;
-  readonly witnesses: readonly WitnessCase<Args, R>[];
-  readonly exhaustive?: readonly ExhaustiveCase<Args, R>[];
-  readonly properties?: readonly PropertyCase<Args, R>[];
-  readonly relational?: readonly RelationalCase<Args, R>[];
-  readonly differentialOracle?: DifferentialOracleCase<Args, R>;
+  readonly witnesses: readonly {
+    readonly label: string;
+    readonly args: Args;
+    readonly expected?: NoInfer<R>;
+    readonly check?: (out: NoInfer<R>) => boolean;
+  }[];
+  readonly exhaustive?: readonly {
+    readonly label: string;
+    readonly domain: Arb<Args>;
+    readonly check: (out: NoInfer<R>, ...args: Args) => boolean;
+  }[];
+  readonly properties?: readonly {
+    readonly label: string;
+    readonly arb: Arb<Args>;
+    readonly numRuns?: number;
+    readonly seed?: number;
+    readonly check: (out: NoInfer<R>, ...args: Args) => boolean;
+  }[];
+  readonly relational?: readonly {
+    readonly label: string;
+    readonly arb: Arb<readonly [Args, Args]>;
+    readonly numRuns?: number;
+    readonly seed?: number;
+    readonly check: (out1: NoInfer<R>, out2: NoInfer<R>, args1: Args, args2: Args) => boolean;
+  }[];
+  readonly differentialOracle?: {
+    readonly label: string;
+    readonly arb: Arb<Args>;
+    readonly numRuns?: number;
+    readonly seed?: number;
+    readonly oracle: (...args: Args) => NoInfer<R>;
+  };
 }
 
 /** Type-erased runtime representation produced by `defineSpec`, avoiding `any` in human `.spec.ts` files. */
@@ -729,7 +756,19 @@ export interface RunnableSpec {
 export function defineSpec<Args extends readonly unknown[], R>(
   spec: FunctionSpec<Args, R>,
 ): RunnableSpec {
-  return spec as unknown as RunnableSpec;
+  return {
+    name: spec.name,
+    targetFile: spec.targetFile,
+    targetExport: spec.targetExport,
+    fn: spec.fn as (...args: readonly unknown[]) => unknown,
+    witnesses: spec.witnesses as readonly WitnessCase<readonly unknown[], unknown>[],
+    exhaustive: (spec.exhaustive ?? []) as unknown as readonly ExhaustiveCase<readonly unknown[], unknown>[],
+    properties: (spec.properties ?? []) as unknown as readonly PropertyCase<readonly unknown[], unknown>[],
+    relational: (spec.relational ?? []) as unknown as readonly RelationalCase<readonly unknown[], unknown>[],
+    differentialOracle: spec.differentialOracle as unknown as
+      | DifferentialOracleCase<readonly unknown[], unknown>
+      | undefined,
+  };
 }
 
 export interface SpecFailure {
@@ -874,7 +913,7 @@ export function runFunctionSpec(spec: RunnableSpec, opts?: RunSpecOptions): Spec
     if (w.check) {
       let ok = false;
       try {
-        ok = w.check(r1.val, ...w.args);
+        ok = w.check(r1.val);
       } catch {
         ok = false;
       }

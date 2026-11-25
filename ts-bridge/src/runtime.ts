@@ -9,7 +9,7 @@ export function ok<T, E = string>(value: T): Result<T, E> {
   return { tag: "ok", value };
 }
 
-export function err<T, E = string>(error: E): Result<T, E> {
+export function err<T = never, E = string>(error: E): Result<T, E> {
   return { tag: "err", error };
 }
 

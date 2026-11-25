@@ -1,0 +1,28 @@
+{
+  "name": "sound-ts-realistic-app",
+  "core": ["domain.ts", "pipeline.ts"],
+  "shell": ["sync-shell.ts"],
+  "specs": ["domain.spec.ts", "pipeline.spec.ts"],
+  "trustedImports": {
+    "core": [],
+    "shell": []
+  },
+  "equivalentMutants": [
+    {
+      "file": "pipeline.ts",
+      "line": 58,
+      "kind": "relop",
+      "original": ">",
+      "mutated": ">=",
+      "reason": "0 is the additive identity of safeAdd(acc, cur), so keeping or dropping 0-cent line items produces identical sumGross"
+    }
+  ],
+  "thresholds": {
+    "minMutationScore": 100,
+    "minPbtRunsPerProperty": 300,
+    "requireSpecLock": true,
+    "require100ExportCoverage": true,
+    "requireWitnessCrossCheck": true
+  },
+  "lockfile": "sound-ts.lock.json"
+}
