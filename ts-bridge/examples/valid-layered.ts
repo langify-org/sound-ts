@@ -11,6 +11,7 @@ import {
   effectSucceed,
   ffiCall,
   matchResult,
+  safeMul,
   schemaDecode,
 } from "../src/runtime.ts";
 
@@ -32,7 +33,7 @@ export function parsePositive(raw: number): Result<PositiveInt, string> {
 
 export function unwrapDoublePos(p: PositiveInt): number {
   const raw: number = brandUnwrap(p);
-  return raw * 2;
+  return matchResult(safeMul(raw, 2), (v) => v, (_e) => 0);
 }
 
 /** @layer shell */

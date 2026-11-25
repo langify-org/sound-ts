@@ -1,4 +1,4 @@
-// Runtime library for the SoundTs verified TypeScript subset (`ts_mini` + Effect/FFI)
+// Runtime library for the SoundTs verified TypeScript subset (`ts_mini` + Effect/FFI + SafeInt/Option/Closures)
 // Compatible with both `tsc --strict` and Node 24 native TypeScript execution.
 
 export type Result<T, E> =
@@ -19,6 +19,24 @@ export function matchResult<T, E, R>(
   onErr: (e: E) => R,
 ): R {
   return res.tag === "ok" ? onOk(res.value) : onErr(res.error);
+}
+
+export type Option<T> = T | undefined;
+
+export function none<T = never>(): Option<T> {
+  return undefined;
+}
+
+export function some<T>(value: T): Option<T> {
+  return value;
+}
+
+export function matchOption<T, R>(
+  opt: Option<T>,
+  onSome: (v: T) => R,
+  onNone: () => R,
+): R {
+  return opt !== undefined ? onSome(opt) : onNone();
 }
 
 declare const BRAND_SYMBOL: unique symbol;
@@ -143,32 +161,94 @@ export function ffiCall<Args extends readonly unknown[], A, E>(
   return ffi.impl(...args);
 }
 
-/** Integer Euclidean division matching Lean 4 `Int.div` (`Int.ediv`). */
-export function safeDiv(a: number, b: number): Result<number, string> {
-  if (b === 0) return err("division_by_zero");
-  const absB = Math.abs(b);
+export const MIN_SAFE_INT = -9007199254740991;
+export const MAX_SAFE_INT = 9007199254740991;
+const MIN_SAFE_BIG = -9007199254740991n;
+const MAX_SAFE_BIG = 9007199254740991n;
+
+export function inSafeIntRange(n: number): boolean {
+  return Number.isInteger(n) && n >= MIN_SAFE_INT && n <= MAX_SAFE_INT;
+}
+
+function normNumZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function bigToSafeResult(r: bigint): Result<number, string> {
+  if (r < MIN_SAFE_BIG || r > MAX_SAFE_BIG) {
+    return err("safe_int_overflow");
+  }
+  return ok(normNumZero(Number(r)));
+}
+
+/** BigInt Euclidean division matching Lean 4 `Int.div` (`Int.ediv`). */
+export function safeDivBig(a: bigint, b: bigint): Result<bigint, string> {
+  if (b === 0n) return err("division_by_zero");
+  const absB = b < 0n ? -b : b;
   const rem = ((a % absB) + absB) % absB;
-  const q = (a - rem) / b;
-  return ok(q === 0 ? 0 : q);
+  return ok((a - rem) / b);
+}
+
+export function safeAdd(a: number, b: number): Result<number, string> {
+  if (!inSafeIntRange(a) || !inSafeIntRange(b)) return err("safe_int_overflow");
+  return bigToSafeResult(BigInt(Math.trunc(a)) + BigInt(Math.trunc(b)));
+}
+
+export function safeSub(a: number, b: number): Result<number, string> {
+  if (!inSafeIntRange(a) || !inSafeIntRange(b)) return err("safe_int_overflow");
+  return bigToSafeResult(BigInt(Math.trunc(a)) - BigInt(Math.trunc(b)));
+}
+
+export function safeMul(a: number, b: number): Result<number, string> {
+  if (!inSafeIntRange(a) || !inSafeIntRange(b)) return err("safe_int_overflow");
+  return bigToSafeResult(BigInt(Math.trunc(a)) * BigInt(Math.trunc(b)));
+}
+
+export function safeDiv53(a: number, b: number): Result<number, string> {
+  if (!inSafeIntRange(a) || !inSafeIntRange(b)) return err("safe_int_overflow");
+  const denom = BigInt(Math.trunc(b));
+  if (denom === 0n) return err("division_by_zero");
+  const numer = BigInt(Math.trunc(a));
+  const absB = denom < 0n ? -denom : denom;
+  const rem = ((numer % absB) + absB) % absB;
+  return bigToSafeResult((numer - rem) / denom);
+}
+
+export function safeDiv(a: number, b: number): Result<number, string> {
+  return safeDiv53(a, b);
+}
+
+export function intToSafeInt(n: bigint): Result<number, string> {
+  return bigToSafeResult(n);
+}
+
+export function safeIntToInt(n: number): bigint {
+  return BigInt(Math.trunc(n));
 }
 
 export type SoundTy =
   | { tag: "int" }
+  | { tag: "safeInt" }
   | { tag: "str" }
   | { tag: "bool" }
   | { tag: "unit" }
   | { tag: "list"; elem: SoundTy }
+  | { tag: "option"; elem: SoundTy }
   | { tag: "record"; fields: [string, SoundTy][] }
   | { tag: "adt"; variants: [string, SoundTy][] }
   | { tag: "result"; ok: SoundTy; err: SoundTy }
   | { tag: "effect"; ok: SoundTy; err: SoundTy }
+  | { tag: "fn"; isShell: boolean; params: SoundTy[]; retTy: SoundTy }
   | { tag: "brand"; name: string };
 
 export type SoundVal =
-  | { tag: "vInt"; val: number }
+  | { tag: "vInt"; val: string }
+  | { tag: "vSafeInt"; val: number }
   | { tag: "vStr"; val: string }
   | { tag: "vBool"; val: boolean }
   | { tag: "vUnit" }
+  | { tag: "vNone" }
+  | { tag: "vSome"; val: SoundVal }
   | { tag: "vList"; elems: SoundVal[] }
   | { tag: "vRecord"; fields: [string, SoundVal][] }
   | { tag: "vAdt"; ctorTag: string; payload: SoundVal }
@@ -176,14 +256,33 @@ export type SoundVal =
   | { tag: "vErr"; val: SoundVal }
   | { tag: "vEffOk"; val: SoundVal }
   | { tag: "vEffFail"; val: SoundVal }
-  | { tag: "vBrand"; name: string; raw: SoundVal };
+  | { tag: "vBrand"; name: string; raw: SoundVal }
+  | { tag: "vClosure" };
+
+function inferDynamicSoundVal(v: unknown): SoundVal {
+  if (typeof v === "bigint") return { tag: "vInt", val: v.toString() };
+  if (typeof v === "number") return { tag: "vSafeInt", val: normNumZero(Math.trunc(v)) };
+  if (typeof v === "string") return { tag: "vStr", val: v };
+  if (typeof v === "boolean") return { tag: "vBool", val: v };
+  if (v === undefined) return { tag: "vUnit" };
+  if (Array.isArray(v)) return { tag: "vList", elems: v.map(inferDynamicSoundVal) };
+  if (typeof v === "object" && v !== null) {
+    const fields: [string, SoundVal][] = Object.entries(v).map(([k, fv]) => [k, inferDynamicSoundVal(fv)]);
+    return { tag: "vRecord", fields };
+  }
+  return { tag: "vUnit" };
+}
 
 /** Converts a runtime JS value into SoundTs canonical `Val` JSON guided by its Lean `SoundTy`. */
 export function jsToSoundVal(ty: SoundTy, v: unknown): SoundVal {
   switch (ty.tag) {
     case "int": {
+      const b = typeof v === "bigint" ? v : BigInt(Math.trunc(Number(v)));
+      return { tag: "vInt", val: b.toString() };
+    }
+    case "safeInt": {
       const n = Number(v);
-      return { tag: "vInt", val: n === 0 ? 0 : Math.trunc(n) };
+      return { tag: "vSafeInt", val: normNumZero(Math.trunc(n)) };
     }
     case "str":
       return { tag: "vStr", val: String(v) };
@@ -191,16 +290,28 @@ export function jsToSoundVal(ty: SoundTy, v: unknown): SoundVal {
       return { tag: "vBool", val: Boolean(v) };
     case "unit":
       return { tag: "vUnit" };
+    case "option": {
+      if (v === undefined || v === null) return { tag: "vNone" };
+      return { tag: "vSome", val: jsToSoundVal(ty.elem, v) };
+    }
     case "list": {
       if (!Array.isArray(v)) throw new Error(`Expected array for list, got ${typeof v}`);
       return { tag: "vList", elems: v.map((el) => jsToSoundVal(ty.elem, el)) };
     }
     case "record": {
       const obj = v as Record<string, unknown>;
-      return {
-        tag: "vRecord",
-        fields: ty.fields.map(([k, fty]) => [k, jsToSoundVal(fty, obj[k])]),
-      };
+      const typeMap = new Map(ty.fields);
+      const outFields: [string, SoundVal][] = [];
+      for (const k of Object.keys(obj)) {
+        const fty = typeMap.get(k);
+        outFields.push([k, fty ? jsToSoundVal(fty, obj[k]) : inferDynamicSoundVal(obj[k])]);
+      }
+      for (const [k, fty] of ty.fields) {
+        if (!(k in obj)) {
+          outFields.push([k, jsToSoundVal(fty, undefined)]);
+        }
+      }
+      return { tag: "vRecord", fields: outFields };
     }
     case "adt": {
       const obj = v as { tag: string; value: unknown };
@@ -222,8 +333,11 @@ export function jsToSoundVal(ty: SoundTy, v: unknown): SoundVal {
         ? { tag: "vEffOk", val: jsToSoundVal(ty.ok, e.value) }
         : { tag: "vEffFail", val: jsToSoundVal(ty.err, e.error) };
     }
+    case "fn":
+      return { tag: "vClosure" };
     case "brand": {
-      if (typeof v === "number") return { tag: "vBrand", name: ty.name, raw: { tag: "vInt", val: v === 0 ? 0 : Math.trunc(v) } };
+      if (typeof v === "bigint") return { tag: "vBrand", name: ty.name, raw: { tag: "vInt", val: v.toString() } };
+      if (typeof v === "number") return { tag: "vBrand", name: ty.name, raw: { tag: "vSafeInt", val: normNumZero(Math.trunc(v)) } };
       if (typeof v === "string") return { tag: "vBrand", name: ty.name, raw: { tag: "vStr", val: v } };
       if (typeof v === "boolean") return { tag: "vBrand", name: ty.name, raw: { tag: "vBool", val: v } };
       throw new Error(`Unsupported branded runtime value for '${ty.name}': ${typeof v}`);

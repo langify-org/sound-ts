@@ -7,6 +7,8 @@ namespace SoundTs
 
 inductive UnOp where
   | negInt
+  | negSafeInt
+  | safeIntToInt
   | notBool
   | strLen
   deriving Repr, BEq, DecidableEq
@@ -23,6 +25,12 @@ inductive BinOp where
   | andBool
   | orBool
   | safeDiv
+  | safeAdd
+  | safeSub
+  | safeMul
+  | safeDiv53
+  | eqSafeInt
+  | ltSafeInt
   deriving Repr, BEq, DecidableEq
 
 /-- Architectural layer separating Pure Core (`core`) from Effectful Shell (`shell`). -/
@@ -35,6 +43,7 @@ inductive Layer where
 inductive Expr where
   -- Safe pure core subset
   | intLit (n : Int)
+  | safeIntLit (n : Int)
   | strLit (s : String)
   | boolLit (b : Bool)
   | unitLit
@@ -42,11 +51,15 @@ inductive Expr where
   | letConst (x : String) (annTy : Ty) (rhs : Expr) (body : Expr)
   | unOp (op : UnOp) (arg : Expr)
   | binOp (op : BinOp) (lhs : Expr) (rhs : Expr)
+  | intToSafeInt (arg : Expr)
   | ifElse (cond : Expr) (thenBr : Expr) (elseBr : Expr)
   | recordLit (fields : List (String × Expr))
   | fieldGet (target : Expr) (field : String)
   | adtCtor (tag : String) (payload : Expr) (adtTy : Ty)
   | switch (scrut : Expr) (cases : List (String × String × Expr))
+  | optNone (elemTy : Ty)
+  | optSome (val : Expr)
+  | matchOpt (scrut : Expr) (someVar : String) (someBr : Expr) (noneBr : Expr)
   | ok (val : Expr) (errTy : Ty)
   | err (val : Expr) (okTy : Ty)
   | matchResult (scrut : Expr) (okVar : String) (okBr : Expr) (errVar : String) (errBr : Expr)
@@ -57,6 +70,8 @@ inductive Expr where
   | listFilter (xs : Expr) (elemVar : String) (pred : Expr)
   | listReduce (xs : Expr) (init : Expr) (accVar : String) (elemVar : String) (body : Expr)
   | callFunc (fnName : String) (args : List Expr)
+  | lam (isShell : Bool) (params : List (String × Ty)) (retTy : Ty) (body : Expr)
+  | callClosure (callee : Expr) (args : List Expr)
   -- Effect & FFI Shell constructs (allowed only in `Layer.shell`)
   | effectSucceed (val : Expr) (errTy : Ty)
   | effectFail (err : Expr) (okTy : Ty)
@@ -72,21 +87,23 @@ inductive Expr where
   | unsafeCast (target : Expr) (asTy : Ty)
   | forgeBrand (schemaName : String) (raw : Expr)
   | switchWithDefault (scrut : Expr) (cases : List (String × String × Expr)) (defaultBr : Expr)
+  | uncheckedSafeIntArith (op : String) (lhs : Expr) (rhs : Expr)
   deriving Repr
 
 mutual
   /-- Explicit structural size for well-founded recursion on `Expr`. -/
   def Expr.size : Expr → Nat
-    | .intLit _ | .strLit _ | .boolLit _ | .unitLit | .var _
-    | .throwExpr _ | .readHeap _ | .impureGlobal _ => 1
+    | .intLit _ | .safeIntLit _ | .strLit _ | .boolLit _ | .unitLit | .var _
+    | .optNone _ | .throwExpr _ | .readHeap _ | .impureGlobal _ => 1
     | .letConst _ _ rhs body => 1 + rhs.size + body.size
-    | .unOp _ arg => 1 + arg.size
-    | .binOp _ lhs rhs => 1 + lhs.size + rhs.size
+    | .unOp _ arg | .intToSafeInt arg | .optSome arg => 1 + arg.size
+    | .binOp _ lhs rhs | .uncheckedSafeIntArith _ lhs rhs => 1 + lhs.size + rhs.size
     | .ifElse c t e => 1 + c.size + t.size + e.size
     | .recordLit fields => 1 + Expr.fieldsSize fields
     | .fieldGet target _ => 1 + target.size
     | .adtCtor _ payload _ => 1 + payload.size
     | .switch scrut cases => 1 + scrut.size + Expr.casesSize cases
+    | .matchOpt scrut _ sBr nBr => 1 + scrut.size + sBr.size + nBr.size
     | .ok val _ => 1 + val.size
     | .err val _ => 1 + val.size
     | .matchResult scrut _ okBr _ errBr => 1 + scrut.size + okBr.size + errBr.size
@@ -97,6 +114,8 @@ mutual
     | .listFilter xs _ pred => 1 + xs.size + pred.size
     | .listReduce xs init _ _ body => 1 + xs.size + init.size + body.size
     | .callFunc _ args => 1 + Expr.listSize args
+    | .lam _ _ _ body => 1 + body.size
+    | .callClosure callee args => 1 + callee.size + Expr.listSize args
     | .effectSucceed val _ => 1 + val.size
     | .effectFail errExpr _ => 1 + errExpr.size
     | .effectBind eff _ cont => 1 + eff.size + cont.size

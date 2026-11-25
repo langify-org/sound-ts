@@ -29,6 +29,7 @@ inductive DiagCode where
   | ForbiddenSwitchDefault
   | UncheckedSafeIntArith
   | SafeIntOutOfRange
+  | ClosureLayerViolation
   | CoreUsesEffect
   | CoreCallsFfi
   | CoreCallsShell
@@ -72,6 +73,10 @@ mutual
   def diagnoseExpr (declKind declName : String) (span : Option SourceSpan)
       (layer : Layer) (fullFuncs : List FuncDecl) (prog : Program) (Γ : TyEnv) : Expr → List Diagnostic
     | .intLit _ | .strLit _ | .boolLit _ | .unitLit => []
+    | .safeIntLit n =>
+        if inSafeIntRange n then []
+        else [mkDiag .SafeIntOutOfRange declKind declName span
+          s!"safe integer literal '{n}' outside 53-bit IEEE-754 range (±(2^53 - 1))"]
     | .var x =>
         match lookupAssoc Γ x with
         | some _ => []
@@ -83,11 +88,19 @@ mutual
         let mismatchD :=
           match checkExpr layer prog Γ rhs with
           | some rhsTy =>
-              if rhsTy == annTy then []
+              if subTy rhsTy annTy then []
               else [mkDiag .TypeMismatch declKind declName span s!"type mismatch on let '{x}'"]
           | none => []
         let bodyD := diagnoseExpr declKind declName span layer fullFuncs prog ((x, annTy) :: Γ) body
         tyD ++ rhsD ++ mismatchD ++ bodyD
+    | .intToSafeInt arg =>
+        let argD := diagnoseExpr declKind declName span layer fullFuncs prog Γ arg
+        let tyD :=
+          match checkExpr layer prog Γ arg with
+          | some .int => []
+          | some _ => [mkDiag .TypeMismatch declKind declName span "intToSafeInt expects bigint (Int) argument"]
+          | none => []
+        argD ++ tyD
     | .unOp op arg =>
         let argD := diagnoseExpr declKind declName span layer fullFuncs prog Γ arg
         let opD :=
@@ -145,6 +158,27 @@ mutual
           | some _ => [mkDiag .TypeMismatch declKind declName span "switch scrutinee is not an ADT"]
           | none => diagnoseSwitchCaseBodies declKind declName span layer fullFuncs prog Γ cases
         sD ++ covD
+    | .optNone elemTy =>
+        if checkTy (allowEffectOfLayer layer) prog.schemas elemTy then []
+        else [mkDiag .TypeMismatch declKind declName span "invalid element type on None"]
+    | .optSome val =>
+        diagnoseExpr declKind declName span layer fullFuncs prog Γ val
+    | .matchOpt scrut someVar someBr noneBr =>
+        let sD := diagnoseExpr declKind declName span layer fullFuncs prog Γ scrut
+        match checkExpr layer prog Γ scrut with
+        | some (.option elemTy) =>
+            sD ++
+            diagnoseExpr declKind declName span layer fullFuncs prog ((someVar, elemTy) :: Γ) someBr ++
+            diagnoseExpr declKind declName span layer fullFuncs prog Γ noneBr
+        | some _ =>
+            sD ++
+            [mkDiag .TypeMismatch declKind declName span "matchOpt scrutinee is not an Option"] ++
+            diagnoseExpr declKind declName span layer fullFuncs prog Γ someBr ++
+            diagnoseExpr declKind declName span layer fullFuncs prog Γ noneBr
+        | none =>
+            sD ++
+            diagnoseExpr declKind declName span layer fullFuncs prog Γ someBr ++
+            diagnoseExpr declKind declName span layer fullFuncs prog Γ noneBr
     | .ok val errTy =>
         let tyD := if checkTy (allowEffectOfLayer layer) prog.schemas errTy then []
                    else [mkDiag .TypeMismatch declKind declName span "invalid error type on Ok"]
@@ -209,6 +243,42 @@ mutual
               | none =>
                   [mkDiag .UnknownFunc declKind declName span s!"unknown function '{fnName}'"]
         callD ++ argsD
+    | .lam isShell params retTy body =>
+        let layerD :=
+          if layer == .core && isShell then
+            [mkDiag .ClosureLayerViolation declKind declName span "pure core cannot construct shell closure"]
+          else []
+        let lamLayer := if isShell then Layer.shell else Layer.core
+        let allowEff := allowEffectOfLayer lamLayer
+        let paramNameD :=
+          if noDupKeys params then []
+          else [mkDiag .InvalidFuncParamNames declKind declName span "duplicate parameter name in lambda"]
+        let tyD :=
+          if params.all (fun p => checkTy allowEff prog.schemas p.2) &&
+              checkTy allowEff prog.schemas retTy then []
+          else [mkDiag .InvalidFuncTy declKind declName span "invalid parameter or return type in lambda"]
+        let lamProg : Program := if isShell then prog else { schemas := prog.schemas, ffis := [], funcs := prog.funcs }
+        let bodyD := diagnoseExpr declKind declName span lamLayer fullFuncs lamProg (params ++ Γ) body
+        let retD :=
+          match checkExpr lamLayer lamProg (params ++ Γ) body with
+          | some bodyTy =>
+              if subTy bodyTy retTy then []
+              else [mkDiag .TypeMismatch declKind declName span "lambda body type does not match return type"]
+          | none => []
+        layerD ++ paramNameD ++ tyD ++ bodyD ++ retD
+    | .callClosure callee args =>
+        let calD := diagnoseExpr declKind declName span layer fullFuncs prog Γ callee
+        let argsD := diagnoseExprList declKind declName span layer fullFuncs prog Γ args
+        let extraD :=
+          match checkExpr layer prog Γ callee with
+          | some (.fn isShell _ _) =>
+              match layer, isShell with
+              | .core, true =>
+                  [mkDiag .ClosureLayerViolation declKind declName span "pure core cannot call shell closure"]
+              | _, _ => []
+          | some _ => [mkDiag .TypeMismatch declKind declName span "callClosure target is not a function"]
+          | none => []
+        calD ++ argsD ++ extraD
     -- Effect & FFI constructs
     | .effectSucceed val _ =>
         let layerD := match layer with
@@ -272,6 +342,11 @@ mutual
         diagnoseExpr declKind declName span layer fullFuncs prog Γ scrut ++
         diagnoseSwitchCaseBodies declKind declName span layer fullFuncs prog Γ cases ++
         diagnoseExpr declKind declName span layer fullFuncs prog Γ d
+    | .uncheckedSafeIntArith op lhs rhs =>
+        [mkDiag .UncheckedSafeIntArith declKind declName span
+          s!"unguarded 53-bit number arithmetic ('{op}') is forbidden; use safeAdd/safeSub/safeMul/safeDiv53 or bigint"] ++
+        diagnoseExpr declKind declName span layer fullFuncs prog Γ lhs ++
+        diagnoseExpr declKind declName span layer fullFuncs prog Γ rhs
 
   def diagnoseRecordFields (declKind declName : String) (span : Option SourceSpan)
       (layer : Layer) (fullFuncs : List FuncDecl) (prog : Program) (Γ : TyEnv) :
@@ -317,11 +392,11 @@ def diagnoseSchemas : List SchemaDecl → List Diagnostic
   | [] => []
   | s :: rest =>
       let ok := !hasSchemaName rest s.name &&
-                checkTy false rest s.baseTy &&
+                checkDataTy rest s.baseTy &&
                 (checkExpr .core { schemas := rest, ffis := [], funcs := [] } [(s.param, s.baseTy)] s.pred == some .bool)
       let dupD := if !hasSchemaName rest s.name then []
                   else [mkDiag .DuplicateSchema "schema" s.name s.span s!"duplicate schema '{s.name}'"]
-      let baseD := if checkTy false rest s.baseTy then []
+      let baseD := if checkDataTy rest s.baseTy then []
                    else [mkDiag .InvalidSchemaBaseTy "schema" s.name s.span s!"invalid base type in schema '{s.name}'"]
       let bodyD := diagnoseExpr "schema" s.name s.span .core [] { schemas := rest, ffis := [], funcs := [] } [(s.param, s.baseTy)] s.pred
       let fallback := mkDiag .InvalidSchemaPred "schema" s.name s.span s!"schema '{s.name}' predicate must be well-typed boolean"
@@ -332,9 +407,9 @@ def diagnoseFfis (schemas : List SchemaDecl) : List FfiDecl → List Diagnostic
   | d :: rest =>
       let ok := !hasFfiName rest d.name &&
                 noDupKeys d.params &&
-                d.params.all (fun p => checkTy false schemas p.2) &&
-                checkTy false schemas d.okTy &&
-                checkTy false schemas d.errTy
+                d.params.all (fun p => checkDataTy schemas p.2) &&
+                checkDataTy schemas d.okTy &&
+                checkDataTy schemas d.errTy
       let dupD := if !hasFfiName rest d.name then []
                   else [mkDiag .DuplicateFfi "ffi" d.name d.span s!"duplicate FFI declaration '{d.name}'"]
       let paramD := if noDupKeys d.params then []
@@ -351,11 +426,15 @@ def diagnoseFuncs (schemas : List SchemaDecl) (ffis : List FfiDecl) (fullFuncs :
         match f.layer with
         | .core => { schemas := schemas, ffis := [], funcs := rest }
         | .shell => { schemas := schemas, ffis := ffis, funcs := rest }
+      let bodyOk :=
+        match checkExpr f.layer bodyProg f.params f.body with
+        | some bodyTy => subTy bodyTy f.retTy
+        | none => false
       let ok := !hasFuncName rest f.name &&
                 noDupKeys f.params &&
                 f.params.all (fun p => checkTy allowEff schemas p.2) &&
                 checkTy allowEff schemas f.retTy &&
-                (checkExpr f.layer bodyProg f.params f.body == some f.retTy)
+                bodyOk
       let dupD := if !hasFuncName rest f.name then []
                   else [mkDiag .DuplicateFunc "func" f.name f.span s!"duplicate function '{f.name}'"]
       let paramD := if noDupKeys f.params then []

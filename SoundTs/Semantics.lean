@@ -5,12 +5,15 @@ import SoundTs.Syntax
 
 namespace SoundTs
 
-/-- Runtime values of `ts_mini`. -/
+/-- Runtime values of `ts_mini` (including 53-bit `vSafeInt`, `bigint` `vInt`, `Option`, and closures). -/
 inductive Val where
   | vInt (n : Int)
+  | vSafeInt (n : Int)
   | vStr (s : String)
   | vBool (b : Bool)
   | vUnit
+  | vNone
+  | vSome (v : Val)
   | vList (elems : List Val)
   | vRecord (fields : List (String × Val))
   | vAdt (tag : String) (payload : Val)
@@ -19,19 +22,34 @@ inductive Val where
   | vEffOk (v : Val)
   | vEffFail (e : Val)
   | vBrand (name : String) (raw : Val)
+  | vClosure (capturedEnv : List (String × Val)) (params : List (String × Ty)) (body : Expr)
   deriving Repr
+
+def Val.ctorTag : Val → Nat
+  | .vInt _ => 0
+  | .vSafeInt _ => 1
+  | .vStr _ => 2
+  | .vBool _ => 3
+  | .vUnit => 4
+  | .vNone => 5
+  | .vSome _ => 6
+  | .vList _ => 7
+  | .vRecord _ => 8
+  | .vAdt _ _ => 9
+  | .vOk _ => 10
+  | .vErr _ => 11
+  | .vEffOk _ => 12
+  | .vEffFail _ => 13
+  | .vBrand _ _ => 14
+  | .vClosure _ _ _ => 15
 
 mutual
   def Val.size : Val → Nat
-    | .vInt _ | .vStr _ | .vBool _ | .vUnit => 1
+    | .vInt _ | .vSafeInt _ | .vStr _ | .vBool _ | .vUnit | .vNone => 1
+    | .vSome v | .vOk v | .vErr v | .vEffOk v | .vEffFail v | .vBrand _ v | .vAdt _ v => 1 + v.size
     | .vList xs => 1 + Val.listSize xs
     | .vRecord fs => 1 + Val.fieldsSize fs
-    | .vAdt _ p => 1 + p.size
-    | .vOk v => 1 + v.size
-    | .vErr v => 1 + v.size
-    | .vEffOk v => 1 + v.size
-    | .vEffFail e => 1 + e.size
-    | .vBrand _ raw => 1 + raw.size
+    | .vClosure cEnv _ _ => 1 + Val.fieldsSize cEnv
 
   def Val.listSize : List Val → Nat
     | [] => 0
@@ -43,11 +61,15 @@ mutual
 end
 
 mutual
+  /-- Sound first-order equality (`vClosure` is conservative `false`). -/
   def Val.beq : Val → Val → Bool
     | .vInt a, .vInt b => a == b
+    | .vSafeInt a, .vSafeInt b => a == b
     | .vStr a, .vStr b => a == b
     | .vBool a, .vBool b => a == b
     | .vUnit, .vUnit => true
+    | .vNone, .vNone => true
+    | .vSome a, .vSome b => Val.beq a b
     | .vList xs, .vList ys => Val.beqList xs ys
     | .vRecord xs, .vRecord ys => Val.beqFields xs ys
     | .vAdt t1 p1, .vAdt t2 p2 => t1 == t2 && Val.beq p1 p2
@@ -72,178 +94,168 @@ end
 instance : BEq Val where
   beq := Val.beq
 
+private theorem val_eq_of_beq_sz (sz : Nat) :
+    ∀ (a b : Val), a.size ≤ sz → Val.beq a b = true → a = b := by
+  induction sz using Nat.strongRecOn with
+  | ind sz ih =>
+  have hlist : ∀ (xs ys : List Val), 1 + Val.listSize xs ≤ sz → Val.beqList xs ys = true → xs = ys := by
+    intro xs
+    induction xs with
+    | nil =>
+        intro ys _ hb
+        cases ys with
+        | nil => rfl
+        | cons => simp [Val.beqList] at hb
+    | cons x tl ih_l =>
+        intro ys hle hb
+        cases ys with
+        | nil => simp [Val.beqList] at hb
+        | cons y yr =>
+            simp only [Val.beqList, Bool.and_eq_true] at hb
+            have hx := ih x.size (by simp [Val.listSize] at hle; omega) x y (Nat.le_refl _) hb.1
+            have htl := ih_l yr (by simp [Val.listSize] at hle ⊢; omega) hb.2
+            subst hx htl; rfl
+  have hfields : ∀ (xs ys : List (String × Val)), 1 + Val.fieldsSize xs ≤ sz → Val.beqFields xs ys = true → xs = ys := by
+    intro xs
+    induction xs with
+    | nil =>
+        intro ys _ hb
+        cases ys with
+        | nil => rfl
+        | cons => simp [Val.beqFields] at hb
+    | cons hd tl ih_f =>
+        intro ys hle hb
+        rcases hd with ⟨k1, v1⟩
+        cases ys with
+        | nil => simp [Val.beqFields] at hb
+        | cons hd2 yr =>
+            rcases hd2 with ⟨k2, v2⟩
+            simp only [Val.beqFields, Bool.and_eq_true, beq_iff_eq] at hb
+            have hv := ih v1.size (by simp [Val.fieldsSize] at hle; omega) v1 v2 (Nat.le_refl _) hb.1.2
+            have htl := ih_f yr (by simp [Val.fieldsSize] at hle ⊢; omega) hb.2
+            rcases hb with ⟨⟨hk, _⟩, _⟩
+            subst hk hv htl; rfl
+  intro a b hle h
+  cases a <;> cases b <;> simp only [Val.beq, Bool.and_eq_true, beq_iff_eq] at h <;>
+    first
+    | exact absurd h Bool.false_ne_true
+    | rfl
+    | (subst h; rfl)
+    | (have := hlist _ _ hle h; subst this; rfl)
+    | (have := hfields _ _ hle h; subst this; rfl)
+    | (have := ih _ (by simp [Val.size] at hle; omega) _ _ (Nat.le_refl _) h; subst this; rfl)
+    | (rcases h with ⟨ht, hp⟩
+       have := ih _ (by simp [Val.size] at hle; omega) _ _ (Nat.le_refl _) hp
+       subst ht this; rfl)
+
+theorem Val.eq_of_beq (a b : Val) (h : Val.beq a b = true) : a = b :=
+  val_eq_of_beq_sz a.size a b (Nat.le_refl _) h
+
+theorem Val.eq_of_beqList : ∀ (xs ys : List Val), Val.beqList xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+      simp only [Val.beqList, Bool.and_eq_true] at h
+      have hx := Val.eq_of_beq x y h.1
+      have hxs := Val.eq_of_beqList xs ys h.2
+      subst hx hxs; rfl
+  | [], _ :: _, h | _ :: _, [], h => by simp [Val.beqList] at h
+
+theorem Val.eq_of_beqFields :
+    ∀ (xs ys : List (String × Val)), Val.beqFields xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | (k1, v1) :: xs, (k2, v2) :: ys, h => by
+      simp only [Val.beqFields, Bool.and_eq_true, beq_iff_eq] at h
+      rcases h with ⟨⟨hk, hv⟩, hxs⟩
+      have hv' := Val.eq_of_beq v1 v2 hv
+      have hxs' := Val.eq_of_beqFields xs ys hxs
+      subst hk hv' hxs'; rfl
+  | [], _ :: _, h | _ :: _, [], h => by simp [Val.beqFields] at h
+
 mutual
-  theorem Val.beq_refl (a : Val) : Val.beq a a = true := by
-    cases a with
-    | vInt | vStr | vBool | vUnit => simp [Val.beq]
-    | vList xs =>
-        simp [Val.beq]
-        exact Val.beqList_refl xs
-    | vRecord fs =>
-        simp [Val.beq]
-        exact Val.beqFields_refl fs
-    | vAdt _ p =>
-        simp [Val.beq, Val.beq_refl p]
-    | vOk v =>
-        simp [Val.beq, Val.beq_refl v]
-    | vErr v =>
-        simp [Val.beq, Val.beq_refl v]
-    | vEffOk v =>
-        simp [Val.beq, Val.beq_refl v]
-    | vEffFail e =>
-        simp [Val.beq, Val.beq_refl e]
-    | vBrand _ r =>
-        simp [Val.beq, Val.beq_refl r]
-  termination_by a.size
-  decreasing_by
-    all_goals (simp [Val.size] <;> omega)
+  /-- Sound first-order disequality (`vClosure` conservatively returns `false`). -/
+  def Val.definitelyNeq : Val → Val → Bool
+    | .vInt a, .vInt b => a != b
+    | .vSafeInt a, .vSafeInt b => a != b
+    | .vStr a, .vStr b => a != b
+    | .vBool a, .vBool b => a != b
+    | .vSome a, .vSome b => Val.definitelyNeq a b
+    | .vList xs, .vList ys => Val.definitelyNeqList xs ys
+    | .vAdt t1 p1, .vAdt t2 p2 => t1 != t2 || Val.definitelyNeq p1 p2
+    | .vOk a, .vOk b => Val.definitelyNeq a b
+    | .vErr a, .vErr b => Val.definitelyNeq a b
+    | .vEffOk a, .vEffOk b => Val.definitelyNeq a b
+    | .vEffFail a, .vEffFail b => Val.definitelyNeq a b
+    | .vBrand n1 r1, .vBrand n2 r2 => n1 != n2 || Val.definitelyNeq r1 r2
+    | .vClosure _ _ _, .vClosure _ _ _ => false
+    | a, b => a.ctorTag != b.ctorTag
 
-  theorem Val.beqList_refl (xs : List Val) : Val.beqList xs xs = true := by
-    cases xs with
-    | nil => simp [Val.beqList]
-    | cons x rest =>
-        simp [Val.beqList, Val.beq_refl x, Val.beqList_refl rest]
-  termination_by Val.listSize xs
-  decreasing_by
-    all_goals (simp [Val.listSize] <;> omega)
-
-  theorem Val.beqFields_refl (fs : List (String × Val)) : Val.beqFields fs fs = true := by
-    cases fs with
-    | nil => simp [Val.beqFields]
-    | cons hd rest =>
-        rcases hd with ⟨k, v⟩
-        simp [Val.beqFields, Val.beq_refl v, Val.beqFields_refl rest]
-  termination_by Val.fieldsSize fs
-  decreasing_by
-    all_goals (simp [Val.fieldsSize] <;> omega)
+  def Val.definitelyNeqList : List Val → List Val → Bool
+    | [], [] => false
+    | x :: xs, y :: ys => Val.definitelyNeq x y || Val.definitelyNeqList xs ys
+    | _, _ => true
 end
 
-mutual
-  theorem Val.eq_of_beq : ∀ (a b : Val), Val.beq a b = true → a = b
-    | .vInt x, .vInt y, h => by simp [Val.beq] at h; subst h; rfl
-    | .vStr x, .vStr y, h => by simp [Val.beq] at h; subst h; rfl
-    | .vBool x, .vBool y, h => by simp [Val.beq] at h; subst h; rfl
-    | .vUnit, .vUnit, _ => rfl
-    | .vList xs, .vList ys, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beqList xs ys h
-        subst this
-        rfl
-    | .vRecord xs, .vRecord ys, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beqFields xs ys h
-        subst this
-        rfl
-    | .vAdt t1 p1, .vAdt t2 p2, h => by
-        simp [Val.beq] at h
-        rcases h with ⟨ht, hp⟩
-        have hp' := Val.eq_of_beq p1 p2 hp
-        subst ht hp'
-        rfl
-    | .vOk x, .vOk y, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beq x y h
-        subst this
-        rfl
-    | .vErr x, .vErr y, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beq x y h
-        subst this
-        rfl
-    | .vEffOk x, .vEffOk y, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beq x y h
-        subst this
-        rfl
-    | .vEffFail x, .vEffFail y, h => by
-        simp [Val.beq] at h
-        have := Val.eq_of_beq x y h
-        subst this
-        rfl
-    | .vBrand n1 r1, .vBrand n2 r2, h => by
-        simp [Val.beq] at h
-        rcases h with ⟨hn, hr⟩
-        have hr' := Val.eq_of_beq r1 r2 hr
-        subst hn hr'
-        rfl
-    | .vInt _, .vStr _, h | .vInt _, .vBool _, h | .vInt _, .vUnit, h | .vInt _, .vList _, h
-    | .vInt _, .vRecord _, h | .vInt _, .vAdt _ _, h | .vInt _, .vOk _, h | .vInt _, .vErr _, h | .vInt _, .vEffOk _, h | .vInt _, .vEffFail _, h | .vInt _, .vBrand _ _, h
-    | .vStr _, .vInt _, h | .vStr _, .vBool _, h | .vStr _, .vUnit, h | .vStr _, .vList _, h
-    | .vStr _, .vRecord _, h | .vStr _, .vAdt _ _, h | .vStr _, .vOk _, h | .vStr _, .vErr _, h | .vStr _, .vEffOk _, h | .vStr _, .vEffFail _, h | .vStr _, .vBrand _ _, h
-    | .vBool _, .vInt _, h | .vBool _, .vStr _, h | .vBool _, .vUnit, h | .vBool _, .vList _, h
-    | .vBool _, .vRecord _, h | .vBool _, .vAdt _ _, h | .vBool _, .vOk _, h | .vBool _, .vErr _, h | .vBool _, .vEffOk _, h | .vBool _, .vEffFail _, h | .vBool _, .vBrand _ _, h
-    | .vUnit, .vInt _, h | .vUnit, .vStr _, h | .vUnit, .vBool _, h | .vUnit, .vList _, h
-    | .vUnit, .vRecord _, h | .vUnit, .vAdt _ _, h | .vUnit, .vOk _, h | .vUnit, .vErr _, h | .vUnit, .vEffOk _, h | .vUnit, .vEffFail _, h | .vUnit, .vBrand _ _, h
-    | .vList _, .vInt _, h | .vList _, .vStr _, h | .vList _, .vBool _, h | .vList _, .vUnit, h
-    | .vList _, .vRecord _, h | .vList _, .vAdt _ _, h | .vList _, .vOk _, h | .vList _, .vErr _, h | .vList _, .vEffOk _, h | .vList _, .vEffFail _, h | .vList _, .vBrand _ _, h
-    | .vRecord _, .vInt _, h | .vRecord _, .vStr _, h | .vRecord _, .vBool _, h | .vRecord _, .vUnit, h
-    | .vRecord _, .vList _, h | .vRecord _, .vAdt _ _, h | .vRecord _, .vOk _, h | .vRecord _, .vErr _, h | .vRecord _, .vEffOk _, h | .vRecord _, .vEffFail _, h | .vRecord _, .vBrand _ _, h
-    | .vAdt _ _, .vInt _, h | .vAdt _ _, .vStr _, h | .vAdt _ _, .vBool _, h | .vAdt _ _, .vUnit, h
-    | .vAdt _ _, .vList _, h | .vAdt _ _, .vRecord _, h | .vAdt _ _, .vOk _, h | .vAdt _ _, .vErr _, h | .vAdt _ _, .vEffOk _, h | .vAdt _ _, .vEffFail _, h | .vAdt _ _, .vBrand _ _, h
-    | .vOk _, .vInt _, h | .vOk _, .vStr _, h | .vOk _, .vBool _, h | .vOk _, .vUnit, h
-    | .vOk _, .vList _, h | .vOk _, .vRecord _, h | .vOk _, .vAdt _ _, h | .vOk _, .vErr _, h | .vOk _, .vEffOk _, h | .vOk _, .vEffFail _, h | .vOk _, .vBrand _ _, h
-    | .vErr _, .vInt _, h | .vErr _, .vStr _, h | .vErr _, .vBool _, h | .vErr _, .vUnit, h
-    | .vErr _, .vList _, h | .vErr _, .vRecord _, h | .vErr _, .vAdt _ _, h | .vErr _, .vOk _, h | .vErr _, .vEffOk _, h | .vErr _, .vEffFail _, h | .vErr _, .vBrand _ _, h
-    | .vEffOk _, .vInt _, h | .vEffOk _, .vStr _, h | .vEffOk _, .vBool _, h | .vEffOk _, .vUnit, h
-    | .vEffOk _, .vList _, h | .vEffOk _, .vRecord _, h | .vEffOk _, .vAdt _ _, h | .vEffOk _, .vOk _, h | .vEffOk _, .vErr _, h | .vEffOk _, .vEffFail _, h | .vEffOk _, .vBrand _ _, h
-    | .vEffFail _, .vInt _, h | .vEffFail _, .vStr _, h | .vEffFail _, .vBool _, h | .vEffFail _, .vUnit, h
-    | .vEffFail _, .vList _, h | .vEffFail _, .vRecord _, h | .vEffFail _, .vAdt _ _, h | .vEffFail _, .vOk _, h | .vEffFail _, .vErr _, h | .vEffFail _, .vEffOk _, h | .vEffFail _, .vBrand _ _, h
-    | .vBrand _ _, .vInt _, h | .vBrand _ _, .vStr _, h | .vBrand _ _, .vBool _, h | .vBrand _ _, .vUnit, h
-    | .vBrand _ _, .vList _, h | .vBrand _ _, .vRecord _, h | .vBrand _ _, .vAdt _ _, h | .vBrand _ _, .vOk _, h | .vBrand _ _, .vErr _, h | .vBrand _ _, .vEffOk _, h | .vBrand _ _, .vEffFail _, h =>
-        by simp [Val.beq] at h
-  termination_by a _ => a.size
-  decreasing_by
-    all_goals (simp [Val.size] <;> omega)
+private theorem val_ne_of_definitelyNeq_sz (sz : Nat) :
+    ∀ (a b : Val), a.size ≤ sz → Val.definitelyNeq a b = true → a ≠ b := by
+  induction sz using Nat.strongRecOn with
+  | ind sz ih =>
+  have hlist : ∀ (xs ys : List Val), 1 + Val.listSize xs ≤ sz → Val.definitelyNeqList xs ys = true → xs ≠ ys := by
+    intro xs
+    induction xs with
+    | nil =>
+        intro ys _ hb
+        cases ys with
+        | nil => simp [Val.definitelyNeqList] at hb
+        | cons => intro heq; cases heq
+    | cons x tl ih_l =>
+        intro ys hle hb
+        cases ys with
+        | nil => intro heq; cases heq
+        | cons y yr =>
+            simp only [Val.definitelyNeqList, Bool.or_eq_true] at hb
+            intro heq; injection heq with hx htl
+            rcases hb with hne | hne
+            · exact ih x.size (by simp [Val.listSize] at hle; omega) x y (Nat.le_refl _) hne hx
+            · exact ih_l yr (by simp [Val.listSize] at hle ⊢; omega) hne htl
+  intro a b hle h heq
+  cases heq
+  cases a <;> simp only [Val.definitelyNeq, Val.ctorTag, bne_self_eq_false, Bool.or_eq_true] at h <;>
+    first
+    | exact absurd h Bool.false_ne_true
+    | exact hlist _ _ hle h rfl
+    | exact ih _ (by simp [Val.size] at hle; omega) _ _ (Nat.le_refl _) h rfl
+    | (rcases h with hne | hne
+       · exact absurd hne Bool.false_ne_true
+       · exact ih _ (by simp [Val.size] at hle; omega) _ _ (Nat.le_refl _) hne rfl)
 
-  theorem Val.eq_of_beqList : ∀ (xs ys : List Val), Val.beqList xs ys = true → xs = ys
-    | [], [], _ => rfl
-    | x :: xs, y :: ys, h => by
-        simp [Val.beqList] at h
-        have hx := Val.eq_of_beq x y h.1
-        have hxs := Val.eq_of_beqList xs ys h.2
-        subst hx hxs
-        rfl
-    | [], _ :: _, h | _ :: _, [], h => by simp [Val.beqList] at h
-  termination_by xs _ => Val.listSize xs
-  decreasing_by
-    all_goals (simp [Val.listSize] <;> omega)
-
-  theorem Val.eq_of_beqFields :
-      ∀ (xs ys : List (String × Val)), Val.beqFields xs ys = true → xs = ys
-    | [], [], _ => rfl
-    | (k1, v1) :: xs, (k2, v2) :: ys, h => by
-        simp [Val.beqFields] at h
-        rcases h with ⟨⟨hk, hv⟩, hxs⟩
-        have hv' := Val.eq_of_beq v1 v2 hv
-        have hxs' := Val.eq_of_beqFields xs ys hxs
-        subst hk hv' hxs'
-        rfl
-    | [], _ :: _, h | _ :: _, [], h => by simp [Val.beqFields] at h
-  termination_by xs _ => Val.fieldsSize xs
-  decreasing_by
-    all_goals (simp [Val.fieldsSize] <;> omega)
-end
-
-instance : LawfulBEq Val where
-  eq_of_beq h := Val.eq_of_beq _ _ h
-  rfl := Val.beq_refl _
-
-instance : DecidableEq Val := fun a b =>
-  if h : Val.beq a b = true then
-    isTrue (Val.eq_of_beq a b h)
-  else
-    isFalse (fun heq => h (heq ▸ Val.beq_refl a))
+theorem Val.ne_of_definitelyNeq (a b : Val) (h : Val.definitelyNeq a b = true) : a ≠ b :=
+  val_ne_of_definitelyNeq_sz a.size a b (Nat.le_refl _) h
 
 abbrev Env := List (String × Val)
 abbrev Heap := List (String × Val)
 abbrev ExtWorld := String → Val
+
+def heapBeq : Heap → Heap → Bool := Val.beqFields
+
+theorem heap_eq_of_beq {h1 h2 : Heap} (h : heapBeq h1 h2 = true) : h1 = h2 :=
+  Val.eq_of_beqFields h1 h2 h
 
 inductive Outcome where
   | ok (v : Val) (h : Heap)
   | thrown (msg : String) (h : Heap)
   | stuck
   | outOfFuel
-  deriving Repr, DecidableEq, BEq
+  deriving Repr
+
+def Outcome.beq : Outcome → Outcome → Bool
+  | .ok v1 h1, .ok v2 h2 => Val.beq v1 v2 && heapBeq h1 h2
+  | .thrown m1 h1, .thrown m2 h2 => m1 == m2 && heapBeq h1 h2
+  | .stuck, .stuck => true
+  | .outOfFuel, .outOfFuel => true
+  | _, _ => false
+
+instance : BEq Outcome where
+  beq := Outcome.beq
 
 /-- External FFI oracle/handler interface reachable only from `Layer.shell` via `.ffiCall`. -/
 abbrev FfiImpl := String → ExtWorld → Heap → List Val → Outcome
@@ -262,6 +274,8 @@ def bindParams : List (String × Ty) → List Val → Option Env
 def evalUnOp (op : UnOp) (v : Val) : Option Val :=
   match op, v with
   | .negInt, .vInt n => some (.vInt (-n))
+  | .negSafeInt, .vSafeInt n => some (.vSafeInt (-n))
+  | .safeIntToInt, .vSafeInt n => some (.vInt n)
   | .notBool, .vBool b => some (.vBool (!b))
   | .strLen, .vStr s => some (.vInt (Int.ofNat s.length))
   | _, _ => none
@@ -281,6 +295,22 @@ def evalBinOp (op : BinOp) (v1 v2 : Val) : Option Val :=
   | .safeDiv, .vInt a, .vInt b =>
       if b == 0 then some (.vErr (.vStr "division_by_zero"))
       else some (.vOk (.vInt (a / b)))
+  | .safeAdd, .vSafeInt a, .vSafeInt b =>
+      let r := a + b
+      if inSafeIntRange r then some (.vOk (.vSafeInt r)) else some (.vErr (.vStr "safe_int_overflow"))
+  | .safeSub, .vSafeInt a, .vSafeInt b =>
+      let r := a - b
+      if inSafeIntRange r then some (.vOk (.vSafeInt r)) else some (.vErr (.vStr "safe_int_overflow"))
+  | .safeMul, .vSafeInt a, .vSafeInt b =>
+      let r := a * b
+      if inSafeIntRange r then some (.vOk (.vSafeInt r)) else some (.vErr (.vStr "safe_int_overflow"))
+  | .safeDiv53, .vSafeInt a, .vSafeInt b =>
+      if b == 0 then some (.vErr (.vStr "division_by_zero"))
+      else
+        let r := a / b
+        if inSafeIntRange r then some (.vOk (.vSafeInt r)) else some (.vErr (.vStr "safe_int_overflow"))
+  | .eqSafeInt, .vSafeInt a, .vSafeInt b => some (.vBool (a == b))
+  | .ltSafeInt, .vSafeInt a, .vSafeInt b => some (.vBool (decide (a < b)))
   | _, _, _ => none
 
 /-- Step result for structural list evaluation helpers. -/
@@ -364,9 +394,26 @@ def evalFuel (fuel : Nat) (prog : Program) (ffi : FfiImpl) (w : ExtWorld) (h : H
       let go := evalFuel fuel' prog ffi w
       match e with
       | .intLit n => .ok (.vInt n) h
+      | .safeIntLit n =>
+          if inSafeIntRange n then .ok (.vSafeInt n) h else .stuck
       | .strLit s => .ok (.vStr s) h
       | .boolLit b => .ok (.vBool b) h
       | .unitLit => .ok .vUnit h
+      | .optNone _ => .ok .vNone h
+      | .optSome val =>
+          match go h env val with
+          | .ok v h1 => .ok (.vSome v) h1
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .matchOpt scrut someVar someBr noneBr =>
+          match go h env scrut with
+          | .ok (.vSome v) h1 => go h1 ((someVar, v) :: env) someBr
+          | .ok .vNone h1 => go h1 env noneBr
+          | .ok _ _ => .stuck
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
       | .var x =>
           match lookupAssoc env x with
           | some v => .ok v h
@@ -397,6 +444,15 @@ def evalFuel (fuel : Nat) (prog : Program) (ffi : FfiImpl) (w : ExtWorld) (h : H
               | .thrown msg h2 => .thrown msg h2
               | .stuck => .stuck
               | .outOfFuel => .outOfFuel
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
+      | .intToSafeInt arg =>
+          match go h env arg with
+          | .ok (.vInt n) h1 =>
+              if inSafeIntRange n then .ok (.vOk (.vSafeInt n)) h1
+              else .ok (.vErr (.vStr "safe_int_overflow")) h1
+          | .ok _ _ => .stuck
           | .thrown msg h1 => .thrown msg h1
           | .stuck => .stuck
           | .outOfFuel => .outOfFuel
@@ -530,6 +586,21 @@ def evalFuel (fuel : Nat) (prog : Program) (ffi : FfiImpl) (w : ExtWorld) (h : H
                   | none => .stuck
               | none => .stuck
           | .abort out => out
+      | .lam _ params _ body =>
+          .ok (.vClosure env params body) h
+      | .callClosure callee args =>
+          match go h env callee with
+          | .ok (.vClosure cEnv params body) h1 =>
+              match evalExprList go h1 env args with
+              | .done vs h2 =>
+                  match bindParams params vs with
+                  | some callEnv => go h2 (callEnv ++ cEnv) body
+                  | none => .stuck
+              | .abort out => out
+          | .ok _ _ => .stuck
+          | .thrown msg h1 => .thrown msg h1
+          | .stuck => .stuck
+          | .outOfFuel => .outOfFuel
       -- Effect & FFI Shell constructs
       | .effectSucceed val _ =>
           match go h env val with
@@ -607,6 +678,7 @@ def evalFuel (fuel : Nat) (prog : Program) (ffi : FfiImpl) (w : ExtWorld) (h : H
           | .thrown msg h1 => .thrown msg h1
           | .stuck => .stuck
           | .outOfFuel => .outOfFuel
+      | .uncheckedSafeIntArith _ _ _ => .stuck
 
 /-! ## Fuel monotonicity lemmas -/
 
@@ -740,8 +812,7 @@ theorem evalFilterList_mono
                     simp [htl] at hnot
                     exact fun heq => hnot (by cases heq; rfl)
               rw [ih heap1 hnot_tl]
-          | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
-              simp
+          | _ => simp
 
 theorem evalReduceList_mono
     {fn1 fn2 : Heap → Env → Expr → Outcome}
@@ -788,7 +859,8 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
               evalFuel k' prog ffi w h0 env0 e0 = evalFuel k prog ffi w h0 env0 e0 :=
             fun h0 env0 e0 h0not => ih hkk h0not
           cases e with
-          | intLit | strLit | boolLit | unitLit | throwExpr | readHeap | impureGlobal =>
+          | intLit | safeIntLit _ | strLit | boolLit | unitLit | optNone _
+          | lam _ _ _ _ | throwExpr | readHeap | impureGlobal | uncheckedSafeIntArith _ _ _ =>
               simp [evalFuel]
           | var x =>
               simp [evalFuel]
@@ -807,6 +879,28 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
               cases h1 : evalFuel k prog ffi w h env arg with
               | outOfFuel => simp [h1] at hnot
               | thrown | stuck | ok _ _ => rw [ih_fn h env arg (by simp [h1]), h1]
+          | intToSafeInt arg =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env arg with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck | ok _ _ => rw [ih_fn h env arg (by simp [h1]), h1]
+          | optSome val =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env val with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck | ok _ _ => rw [ih_fn h env val (by simp [h1]), h1]
+          | matchOpt scrut someVar someBr noneBr =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env scrut with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck => rw [ih_fn h env scrut (by simp [h1]), h1]
+              | ok vs heap1 =>
+                  rw [ih_fn h env scrut (by simp [h1]), h1]
+                  simp [h1] at hnot
+                  cases vs with
+                  | vSome v => dsimp only; exact ih_fn heap1 ((someVar, v) :: env) someBr hnot
+                  | vNone => dsimp only; exact ih_fn heap1 env noneBr hnot
+                  | _ => simp
           | binOp op lhs rhs =>
               simp only [evalFuel] at hnot ⊢
               cases h1 : evalFuel k prog ffi w h env lhs with
@@ -830,8 +924,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                   cases vc with
                   | vBool b =>
                       cases b <;> dsimp only <;> exact ih_fn heap1 env _ hnot
-                  | vInt _ | vStr _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
-                      simp
+                  | _ => simp
           | recordLit fields =>
               simp only [evalFuel] at hnot ⊢
               have hnot_l : evalRecordFields (evalFuel k prog ffi w) h env fields ≠ .abort .outOfFuel := by
@@ -865,8 +958,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                           simp [hlu] at hnot
                           dsimp only
                           exact ih_fn heap1 ((p.1, payload) :: env) p.2 hnot
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vOk _ | vErr _ | vEffOk _ | vEffFail _ | vBrand _ _ =>
-                      simp
+                  | _ => simp
           | ok val _ =>
               simp only [evalFuel] at hnot ⊢
               cases h1 : evalFuel k prog ffi w h env val with
@@ -888,7 +980,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                   cases vs with
                   | vOk v => dsimp only; exact ih_fn heap1 ((okVar, v) :: env) okBr hnot
                   | vErr ev => dsimp only; exact ih_fn heap1 ((errVar, ev) :: env) errBr hnot
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vEffOk _ | vEffFail _ | vBrand _ _ => simp
+                  | _ => simp
           | schemaDecode schemaName raw =>
               simp only [evalFuel] at hnot ⊢
               cases h1 : evalFuel k prog ffi w h env raw with
@@ -990,6 +1082,32 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                           simp [hb] at hnot
                           dsimp only
                           exact ih_fn heap1 fnEnv f.body hnot
+          | callClosure callee args =>
+              simp only [evalFuel] at hnot ⊢
+              cases h1 : evalFuel k prog ffi w h env callee with
+              | outOfFuel => simp [h1] at hnot
+              | thrown | stuck => rw [ih_fn h env callee (by simp [h1]), h1]
+              | ok vc heap1 =>
+                  rw [ih_fn h env callee (by simp [h1]), h1]
+                  simp [h1] at hnot
+                  cases vc with
+                  | vClosure cEnv params body =>
+                      dsimp only
+                      have hnot_a : evalExprList (evalFuel k prog ffi w) heap1 env args ≠ .abort .outOfFuel := by
+                        intro heq; simp [heq] at hnot
+                      rw [evalExprList_mono ih_fn heap1 env args hnot_a]
+                      cases ha : evalExprList (evalFuel k prog ffi w) heap1 env args with
+                      | abort _ => simp
+                      | done vs heap2 =>
+                          simp [ha] at hnot
+                          dsimp only
+                          cases hb : bindParams params vs with
+                          | none => simp
+                          | some callEnv =>
+                              simp [hb] at hnot
+                              dsimp only
+                              exact ih_fn heap2 (callEnv ++ cEnv) body hnot
+                  | _ => simp
           | effectSucceed val _ =>
               simp only [evalFuel] at hnot ⊢
               cases h1 : evalFuel k prog ffi w h env val with
@@ -1011,7 +1129,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                   cases vs with
                   | vEffOk v => dsimp only; exact ih_fn heap1 ((x, v) :: env) cont hnot
                   | vEffFail _ => rfl
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ => simp
+                  | _ => simp
           | effectCatch eff eVar handler =>
               simp only [evalFuel] at hnot ⊢
               cases h1 : evalFuel k prog ffi w h env eff with
@@ -1023,7 +1141,7 @@ theorem evalFuel_mono {f f' : Nat} {prog : Program} {ffi : FfiImpl} {w : ExtWorl
                   cases vs with
                   | vEffOk _ => rfl
                   | vEffFail ev => dsimp only; exact ih_fn heap1 ((eVar, ev) :: env) handler hnot
-                  | vInt _ | vStr _ | vBool _ | vUnit | vList _ | vRecord _ | vAdt _ _ | vOk _ | vErr _ | vBrand _ _ => simp
+                  | _ => simp
           | ffiCall ffiName args =>
               simp only [evalFuel] at hnot ⊢
               have hnot_a : evalExprList (evalFuel k prog ffi w) h env args ≠ .abort .outOfFuel := by

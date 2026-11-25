@@ -47,11 +47,21 @@ private def kvPairToJson {α : Type} (f : α → Json) (kv : String × α) : Jso
 private def caseTripleToJson {α : Type} (f : α → Json) (c : String × String × α) : Json :=
   Json.arr #[toJson c.1, toJson c.2.1, f c.2.2]
 
+private def parseIntJson (j : Json) : Except String Int :=
+  match j with
+  | .str s =>
+      match s.toInt? with
+      | some n => .ok n
+      | none => .error s!"invalid decimal integer string: {s}"
+  | _ => (fromJson? j : Except String Int)
+
 /-! ## UnOp, BinOp, Layer -/
 
 instance : ToJson UnOp where
   toJson
     | .negInt => Json.str "negInt"
+    | .negSafeInt => Json.str "negSafeInt"
+    | .safeIntToInt => Json.str "safeIntToInt"
     | .notBool => Json.str "notBool"
     | .strLen => Json.str "strLen"
 
@@ -59,6 +69,8 @@ instance : FromJson UnOp where
   fromJson? j := do
     match ← j.getStr? with
     | "negInt" | "neg" => return .negInt
+    | "negSafeInt" => return .negSafeInt
+    | "safeIntToInt" => return .safeIntToInt
     | "notBool" | "not" => return .notBool
     | "strLen" => return .strLen
     | s => throw s!"unknown UnOp: {s}"
@@ -76,6 +88,12 @@ instance : ToJson BinOp where
     | .andBool => Json.str "andBool"
     | .orBool => Json.str "orBool"
     | .safeDiv => Json.str "safeDiv"
+    | .safeAdd => Json.str "safeAdd"
+    | .safeSub => Json.str "safeSub"
+    | .safeMul => Json.str "safeMul"
+    | .safeDiv53 => Json.str "safeDiv53"
+    | .eqSafeInt => Json.str "eqSafeInt"
+    | .ltSafeInt => Json.str "ltSafeInt"
 
 instance : FromJson BinOp where
   fromJson? j := do
@@ -91,6 +109,12 @@ instance : FromJson BinOp where
     | "andBool" => return .andBool
     | "orBool" => return .orBool
     | "safeDiv" => return .safeDiv
+    | "safeAdd" => return .safeAdd
+    | "safeSub" => return .safeSub
+    | "safeMul" => return .safeMul
+    | "safeDiv53" => return .safeDiv53
+    | "eqSafeInt" => return .eqSafeInt
+    | "ltSafeInt" => return .ltSafeInt
     | s => throw s!"unknown BinOp: {s}"
 
 instance : ToJson Layer where
@@ -109,10 +133,12 @@ instance : FromJson Layer where
 
 partial def tyToJson : Ty → Json
   | .int => Json.mkObj [("tag", Json.str "int")]
+  | .safeInt => Json.mkObj [("tag", Json.str "safeInt")]
   | .str => Json.mkObj [("tag", Json.str "str")]
   | .bool => Json.mkObj [("tag", Json.str "bool")]
   | .unit => Json.mkObj [("tag", Json.str "unit")]
   | .list elem => Json.mkObj [("tag", Json.str "list"), ("elem", tyToJson elem)]
+  | .option elem => Json.mkObj [("tag", Json.str "option"), ("elem", tyToJson elem)]
   | .record fields =>
       Json.mkObj [("tag", Json.str "record"), ("fields", Json.arr (fields.map (kvPairToJson tyToJson)).toArray)]
   | .adt variants =>
@@ -121,6 +147,11 @@ partial def tyToJson : Ty → Json
       Json.mkObj [("tag", Json.str "result"), ("ok", tyToJson okTy), ("err", tyToJson errTy)]
   | .effect okTy errTy =>
       Json.mkObj [("tag", Json.str "effect"), ("ok", tyToJson okTy), ("err", tyToJson errTy)]
+  | .fn isShell params retTy =>
+      Json.mkObj [
+        ("tag", Json.str "fn"), ("isShell", toJson isShell),
+        ("params", Json.arr (params.map tyToJson).toArray), ("retTy", tyToJson retTy)
+      ]
   | .brand name =>
       Json.mkObj [("tag", Json.str "brand"), ("name", toJson name)]
 
@@ -128,12 +159,16 @@ partial def tyFromJson (j : Json) : Except String Ty := do
   let tag ← j.getObjValAs? String "tag"
   match tag with
   | "int" => return .int
+  | "safeInt" => return .safeInt
   | "str" => return .str
   | "bool" => return .bool
   | "unit" => return .unit
   | "list" =>
       let elem ← tyFromJson (← j.getObjVal? "elem")
       return .list elem
+  | "option" =>
+      let elem ← tyFromJson (← j.getObjVal? "elem")
+      return .option elem
   | "record" =>
       let fields ← parseArrayMap (← j.getObjVal? "fields") (fun p => parseKvPair p tyFromJson)
       return .record fields
@@ -148,6 +183,11 @@ partial def tyFromJson (j : Json) : Except String Ty := do
       let okTy ← tyFromJson (← j.getObjVal? "ok")
       let errTy ← tyFromJson (← j.getObjVal? "err")
       return .effect okTy errTy
+  | "fn" =>
+      let isShell ← j.getObjValAs? Bool "isShell"
+      let params ← parseArrayMap (← j.getObjVal? "params") tyFromJson
+      let retTy ← tyFromJson (← j.getObjVal? "retTy")
+      return .fn isShell params retTy
   | "brand" =>
       let name ← j.getObjValAs? String "name"
       return .brand name
@@ -159,7 +199,8 @@ instance : FromJson Ty := ⟨tyFromJson⟩
 /-! ## Expr -/
 
 partial def exprToJson : Expr → Json
-  | .intLit n => Json.mkObj [("tag", Json.str "intLit"), ("val", toJson n)]
+  | .intLit n => Json.mkObj [("tag", Json.str "intLit"), ("val", toJson (toString n))]
+  | .safeIntLit n => Json.mkObj [("tag", Json.str "safeIntLit"), ("val", toJson n)]
   | .strLit s => Json.mkObj [("tag", Json.str "strLit"), ("val", toJson s)]
   | .boolLit b => Json.mkObj [("tag", Json.str "boolLit"), ("val", toJson b)]
   | .unitLit => Json.mkObj [("tag", Json.str "unitLit")]
@@ -173,6 +214,8 @@ partial def exprToJson : Expr → Json
       Json.mkObj [("tag", Json.str "unOp"), ("op", toJson op), ("arg", exprToJson arg)]
   | .binOp op lhs rhs =>
       Json.mkObj [("tag", Json.str "binOp"), ("op", toJson op), ("lhs", exprToJson lhs), ("rhs", exprToJson rhs)]
+  | .intToSafeInt arg =>
+      Json.mkObj [("tag", Json.str "intToSafeInt"), ("arg", exprToJson arg)]
   | .ifElse c t e =>
       Json.mkObj [("tag", Json.str "ifElse"), ("cond", exprToJson c), ("thenBr", exprToJson t), ("elseBr", exprToJson e)]
   | .recordLit fields =>
@@ -183,6 +226,15 @@ partial def exprToJson : Expr → Json
       Json.mkObj [("tag", Json.str "adtCtor"), ("ctorTag", toJson tag), ("payload", exprToJson payload), ("adtTy", tyToJson adtTy)]
   | .switch scrut cases =>
       Json.mkObj [("tag", Json.str "switch"), ("scrut", exprToJson scrut), ("cases", Json.arr (cases.map (caseTripleToJson exprToJson)).toArray)]
+  | .optNone elemTy =>
+      Json.mkObj [("tag", Json.str "optNone"), ("elemTy", tyToJson elemTy)]
+  | .optSome val =>
+      Json.mkObj [("tag", Json.str "optSome"), ("val", exprToJson val)]
+  | .matchOpt scrut someVar someBr noneBr =>
+      Json.mkObj [
+        ("tag", Json.str "matchOpt"), ("scrut", exprToJson scrut),
+        ("someVar", toJson someVar), ("someBr", exprToJson someBr), ("noneBr", exprToJson noneBr)
+      ]
   | .ok val errTy =>
       Json.mkObj [("tag", Json.str "ok"), ("val", exprToJson val), ("errTy", tyToJson errTy)]
   | .err val okTy =>
@@ -210,6 +262,14 @@ partial def exprToJson : Expr → Json
       ]
   | .callFunc fnName args =>
       Json.mkObj [("tag", Json.str "callFunc"), ("fnName", toJson fnName), ("args", Json.arr (args.map exprToJson).toArray)]
+  | .lam isShell params retTy body =>
+      Json.mkObj [
+        ("tag", Json.str "lam"), ("isShell", toJson isShell),
+        ("params", Json.arr (params.map (kvPairToJson tyToJson)).toArray),
+        ("retTy", tyToJson retTy), ("body", exprToJson body)
+      ]
+  | .callClosure callee args =>
+      Json.mkObj [("tag", Json.str "callClosure"), ("callee", exprToJson callee), ("args", Json.arr (args.map exprToJson).toArray)]
   | .effectSucceed val errTy =>
       Json.mkObj [("tag", Json.str "effectSucceed"), ("val", exprToJson val), ("errTy", tyToJson errTy)]
   | .effectFail errExpr okTy =>
@@ -240,13 +300,18 @@ partial def exprToJson : Expr → Json
         ("cases", Json.arr (cases.map (caseTripleToJson exprToJson)).toArray),
         ("defaultBr", exprToJson defaultBr)
       ]
+  | .uncheckedSafeIntArith op lhs rhs =>
+      Json.mkObj [("tag", Json.str "uncheckedSafeIntArith"), ("op", toJson op), ("lhs", exprToJson lhs), ("rhs", exprToJson rhs)]
 
 partial def exprFromJson (j : Json) : Except String Expr := do
   let tag ← j.getObjValAs? String "tag"
   match tag with
   | "intLit" =>
-      let n ← j.getObjValAs? Int "val"
+      let n ← parseIntJson (← j.getObjVal? "val")
       return .intLit n
+  | "safeIntLit" =>
+      let n ← parseIntJson (← j.getObjVal? "val")
+      return .safeIntLit n
   | "strLit" =>
       let s ← j.getObjValAs? String "val"
       return .strLit s
@@ -272,6 +337,9 @@ partial def exprFromJson (j : Json) : Except String Expr := do
       let lhs ← exprFromJson (← j.getObjVal? "lhs")
       let rhs ← exprFromJson (← j.getObjVal? "rhs")
       return .binOp op lhs rhs
+  | "intToSafeInt" =>
+      let arg ← exprFromJson (← j.getObjVal? "arg")
+      return .intToSafeInt arg
   | "ifElse" =>
       let c ← exprFromJson (← j.getObjVal? "cond")
       let t ← exprFromJson (← j.getObjVal? "thenBr")
@@ -293,6 +361,18 @@ partial def exprFromJson (j : Json) : Except String Expr := do
       let scrut ← exprFromJson (← j.getObjVal? "scrut")
       let cases ← parseArrayMap (← j.getObjVal? "cases") (fun c => parseCaseTriple c exprFromJson)
       return .switch scrut cases
+  | "optNone" =>
+      let elemTy ← tyFromJson (← j.getObjVal? "elemTy")
+      return .optNone elemTy
+  | "optSome" =>
+      let val ← exprFromJson (← j.getObjVal? "val")
+      return .optSome val
+  | "matchOpt" =>
+      let scrut ← exprFromJson (← j.getObjVal? "scrut")
+      let someVar ← j.getObjValAs? String "someVar"
+      let someBr ← exprFromJson (← j.getObjVal? "someBr")
+      let noneBr ← exprFromJson (← j.getObjVal? "noneBr")
+      return .matchOpt scrut someVar someBr noneBr
   | "ok" =>
       let val ← exprFromJson (← j.getObjVal? "val")
       let errTy ← tyFromJson (← j.getObjVal? "errTy")
@@ -340,6 +420,16 @@ partial def exprFromJson (j : Json) : Except String Expr := do
       let fnName ← j.getObjValAs? String "fnName"
       let args ← parseArrayMap (← j.getObjVal? "args") exprFromJson
       return .callFunc fnName args
+  | "lam" =>
+      let isShell ← j.getObjValAs? Bool "isShell"
+      let params ← parseArrayMap (← j.getObjVal? "params") (fun p => parseKvPair p tyFromJson)
+      let retTy ← tyFromJson (← j.getObjVal? "retTy")
+      let body ← exprFromJson (← j.getObjVal? "body")
+      return .lam isShell params retTy body
+  | "callClosure" =>
+      let callee ← exprFromJson (← j.getObjVal? "callee")
+      let args ← parseArrayMap (← j.getObjVal? "args") exprFromJson
+      return .callClosure callee args
   | "effectSucceed" =>
       let val ← exprFromJson (← j.getObjVal? "val")
       let errTy ← tyFromJson (← j.getObjVal? "errTy")
@@ -392,6 +482,11 @@ partial def exprFromJson (j : Json) : Except String Expr := do
       let cases ← parseArrayMap (← j.getObjVal? "cases") (fun c => parseCaseTriple c exprFromJson)
       let defaultBr ← exprFromJson (← j.getObjVal? "defaultBr")
       return .switchWithDefault scrut cases defaultBr
+  | "uncheckedSafeIntArith" =>
+      let op ← j.getObjValAs? String "op"
+      let lhs ← exprFromJson (← j.getObjVal? "lhs")
+      let rhs ← exprFromJson (← j.getObjVal? "rhs")
+      return .uncheckedSafeIntArith op lhs rhs
   | _ => throw s!"unknown Expr tag: {tag}"
 
 instance : ToJson Expr := ⟨exprToJson⟩
@@ -433,6 +528,7 @@ private def diagCodeToString : DiagCode → String
   | .ForbiddenSwitchDefault => "ForbiddenSwitchDefault"
   | .UncheckedSafeIntArith => "UncheckedSafeIntArith"
   | .SafeIntOutOfRange => "SafeIntOutOfRange"
+  | .ClosureLayerViolation => "ClosureLayerViolation"
   | .CoreUsesEffect => "CoreUsesEffect"
   | .CoreCallsFfi => "CoreCallsFfi"
   | .CoreCallsShell => "CoreCallsShell"
@@ -535,10 +631,13 @@ instance : FromJson Program where
 /-! ## Val & Outcome -/
 
 partial def valToJson : Val → Json
-  | .vInt n => Json.mkObj [("tag", Json.str "vInt"), ("val", toJson n)]
+  | .vInt n => Json.mkObj [("tag", Json.str "vInt"), ("val", toJson (toString n))]
+  | .vSafeInt n => Json.mkObj [("tag", Json.str "vSafeInt"), ("val", toJson n)]
   | .vStr s => Json.mkObj [("tag", Json.str "vStr"), ("val", toJson s)]
   | .vBool b => Json.mkObj [("tag", Json.str "vBool"), ("val", toJson b)]
   | .vUnit => Json.mkObj [("tag", Json.str "vUnit")]
+  | .vNone => Json.mkObj [("tag", Json.str "vNone")]
+  | .vSome v => Json.mkObj [("tag", Json.str "vSome"), ("val", valToJson v)]
   | .vList xs => Json.mkObj [("tag", Json.str "vList"), ("elems", Json.arr (xs.map valToJson).toArray)]
   | .vRecord fs => Json.mkObj [("tag", Json.str "vRecord"), ("fields", Json.arr (fs.map (kvPairToJson valToJson)).toArray)]
   | .vAdt ctorTag p => Json.mkObj [("tag", Json.str "vAdt"), ("ctorTag", toJson ctorTag), ("payload", valToJson p)]
@@ -547,14 +646,18 @@ partial def valToJson : Val → Json
   | .vEffOk v => Json.mkObj [("tag", Json.str "vEffOk"), ("val", valToJson v)]
   | .vEffFail e => Json.mkObj [("tag", Json.str "vEffFail"), ("val", valToJson e)]
   | .vBrand name raw => Json.mkObj [("tag", Json.str "vBrand"), ("name", toJson name), ("raw", valToJson raw)]
+  | .vClosure _ _ _ => Json.mkObj [("tag", Json.str "vClosure")]
 
 partial def valFromJson (j : Json) : Except String Val := do
   let tag ← j.getObjValAs? String "tag"
   match tag with
-  | "vInt" => return .vInt (← j.getObjValAs? Int "val")
+  | "vInt" => return .vInt (← parseIntJson (← j.getObjVal? "val"))
+  | "vSafeInt" => return .vSafeInt (← parseIntJson (← j.getObjVal? "val"))
   | "vStr" => return .vStr (← j.getObjValAs? String "val")
   | "vBool" => return .vBool (← j.getObjValAs? Bool "val")
   | "vUnit" => return .vUnit
+  | "vNone" => return .vNone
+  | "vSome" => return .vSome (← valFromJson (← j.getObjVal? "val"))
   | "vList" => return .vList (← parseArrayMap (← j.getObjVal? "elems") valFromJson)
   | "vRecord" => return .vRecord (← parseArrayMap (← j.getObjVal? "fields") (fun p => parseKvPair p valFromJson))
   | "vAdt" =>
@@ -569,6 +672,7 @@ partial def valFromJson (j : Json) : Except String Val := do
       let name ← j.getObjValAs? String "name"
       let raw ← valFromJson (← j.getObjVal? "raw")
       return .vBrand name raw
+  | "vClosure" => throw "cannot deserialize opaque closure value"
   | _ => throw s!"unknown Val tag: {tag}"
 
 instance : ToJson Val := ⟨valToJson⟩

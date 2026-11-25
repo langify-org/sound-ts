@@ -123,7 +123,7 @@ def killsMutantFuel (fuel : Nat) (prog mutProg : Program) (fnName : String)
     (ffi : FfiImpl) (w : ExtWorld) (h : Heap) (inputs : List (List Val)) : Bool :=
   inputs.any fun args =>
     match evalFuncCall fuel prog ffi w h fnName args, evalFuncCall fuel mutProg ffi w h fnName args with
-    | .ok v1 h1, .ok v2 h2 => (h1 == h) && (h2 == h) && (v1 != v2)
+    | .ok v1 h1, .ok v2 h2 => heapBeq h1 h && heapBeq h2 h && Val.definitelyNeq v1 v2
     | _, _ => false
 
 /--
@@ -167,8 +167,8 @@ theorem killsMutantFuel_sound {fuel : Nat} {prog mutProg : Program} {fnName : St
   simp only [killsMutantFuel, List.any_eq_true] at hrun
   rcases hrun with ⟨vs, hmem, hstep⟩
   rcases hargs vs hmem with ⟨haP, haM⟩
-  rcases bindParams_of_argsHaveType haP with ⟨envP, hbP, _⟩
-  rcases bindParams_of_argsHaveType haM with ⟨envM, hbM, _⟩
+  rcases bindParams_some_of_valListHasTypes ((argsHaveType_iff_valListHasTypes _ _ _ _).mp haP) with ⟨envP, hbP⟩
+  rcases bindParams_some_of_valListHasTypes ((argsHaveType_iff_valListHasTypes _ _ _ _).mp haM) with ⟨envM, hbM⟩
   have hcallP : evalFuncCall fuel prog ffi w h fnName vs = evalFuel fuel prog ffi w h envP f.body := by
     simp [evalFuncCall, hlP, hbP]
   have hcallM : evalFuncCall fuel mutProg ffi w h fnName vs = evalFuel fuel mutProg ffi w h envM fm.body := by
@@ -178,12 +178,11 @@ theorem killsMutantFuel_sound {fuel : Nat} {prog mutProg : Program} {fnName : St
   rename_i v1 h1
   cases ho2 : evalFuel fuel mutProg ffi w h envM fm.body <;> simp [ho2] at hstep
   rename_i v2 h2
-  rcases hstep with ⟨⟨heqh1, heqh2⟩, hne⟩
-  have h1_eq : h1 = h := by simpa using heqh1
-  have h2_eq : h2 = h := by simpa using heqh2
+  have h1_eq : h1 = h := heap_eq_of_beq hstep.1.1
+  have h2_eq : h2 = h := heap_eq_of_beq hstep.1.2
   rw [h1_eq] at ho1
   rw [h2_eq] at ho2
-  have hvne : v1 ≠ v2 := by simpa [bne] using hne
+  have hvne : v1 ≠ v2 := Val.ne_of_definitelyNeq _ _ hstep.2
   have hkill : KillsMutant prog mutProg f fm inputs :=
     ⟨vs, hmem, v1, v2,
       evalFuncTo_of_checked_run hchkP hlP' hcP haP hbP ho1,

@@ -115,12 +115,12 @@ theorem okPbtSuite_valid : checkPbtCoverage okProgram okPbtSuite = true := by de
 
 theorem okProgram_doublePos_ok :
     evalFuncCall 20 okProgram emptyFfi emptyWorld [] "doubleIfPositive" [.vInt 6] = .ok (.vOk (.vInt 12)) [] := by
-  decide
+  rfl
 
 theorem okProgram_doubleNeg_err :
     evalFuncCall 20 okProgram emptyFfi emptyWorld [] "doubleIfPositive" [.vInt (-3)] =
       .ok (.vErr (.vStr "schema_failed:PositiveInt")) [] := by
-  decide
+  rfl
 
 /-! ## 2. All 8 Dirty TS Anti-Patterns + Missing Switch Case + Recursion (Rejected + Unsafe Runtime Proof) -/
 
@@ -135,7 +135,7 @@ def ngThrowProg : Program :=
 
 theorem ngThrow_rejected : checkProgram ngThrowProg = false := by decide
 theorem ngThrow_runtime :
-    evalFuncCall 10 ngThrowProg emptyFfi emptyWorld [] "badThrow" [] = .thrown "boom" [] := by decide
+    evalFuncCall 10 ngThrowProg emptyFfi emptyWorld [] "badThrow" [] = .thrown "boom" [] := by rfl
 
 -- (2) whileLoop (diverges to outOfFuel for ALL ffi and ALL fuel)
 def ngWhileProg : Program :=
@@ -161,7 +161,7 @@ def ngMutateHeapProg : Program :=
 theorem ngMutateHeap_rejected : checkProgram ngMutateHeapProg = false := by decide
 theorem ngMutateHeap_runtime :
     evalFuncCall 10 ngMutateHeapProg emptyFfi emptyWorld [] "badMutate" [] = .ok .vUnit [("counter", .vInt 42)] := by
-  decide
+  rfl
 
 -- (4) readHeap
 def ngReadHeapProg : Program :=
@@ -171,7 +171,9 @@ theorem ngReadHeap_rejected : checkProgram ngReadHeapProg = false := by decide
 theorem ngReadHeap_depends_on_heap :
     evalFuncCall 10 ngReadHeapProg emptyFfi emptyWorld [("secret", .vInt 1)] "badRead" [] ≠
     evalFuncCall 10 ngReadHeapProg emptyFfi emptyWorld [("secret", .vInt 99)] "badRead" [] := by
-  decide
+  intro h
+  simp [evalFuncCall, lookupFunc, lookupFuncWithRest, ngReadHeapProg, mkSingleFuncProg, bindParams,
+    evalFuel, lookupAssoc] at h
 
 -- (5) impureGlobal
 def ngImpureGlobalProg : Program :=
@@ -184,7 +186,9 @@ theorem ngImpureGlobal_rejected : checkProgram ngImpureGlobalProg = false := by 
 theorem ngImpureGlobal_depends_on_world :
     evalFuncCall 10 ngImpureGlobalProg emptyFfi worldA [] "badGlobal" [] ≠
     evalFuncCall 10 ngImpureGlobalProg emptyFfi worldB [] "badGlobal" [] := by
-  decide
+  intro h
+  simp [evalFuncCall, lookupFunc, lookupFuncWithRest, ngImpureGlobalProg, mkSingleFuncProg, bindParams,
+    evalFuel, worldA, worldB] at h
 
 -- (6) unsafeCast leading to runtime stuck
 def ngUnsafeCastProg : Program :=
@@ -193,7 +197,7 @@ def ngUnsafeCastProg : Program :=
 
 theorem ngUnsafeCast_rejected : checkProgram ngUnsafeCastProg = false := by decide
 theorem ngUnsafeCast_stuck :
-    evalFuncCall 10 ngUnsafeCastProg emptyFfi emptyWorld [] "badCast" [] = .stuck := by decide
+    evalFuncCall 10 ngUnsafeCastProg emptyFfi emptyWorld [] "badCast" [] = .stuck := by rfl
 
 -- (7) forgeBrand bypassing schema predicate
 def ngForgeBrandProg : Program :=
@@ -206,7 +210,7 @@ theorem ngForgeBrand_forges_invalid :
       .ok (.vBrand "PositiveInt" (.vInt (-5))) [] ∧
     evalFuel 10 ngForgeBrandProg emptyFfi emptyWorld [] [(posIntSchema.param, .vInt (-5))] posIntSchema.pred =
       .ok (.vBool false) [] := by
-  decide
+  exact ⟨rfl, rfl⟩
 
 -- (8) switchWithDefault
 def ngSwitchDefaultProg : Program :=
@@ -222,7 +226,7 @@ def ngMissingCaseProg : Program :=
 
 theorem ngMissingCase_rejected : checkProgram ngMissingCaseProg = false := by decide
 theorem ngMissingCase_stuck :
-    evalFuncCall 10 ngMissingCaseProg emptyFfi emptyWorld [] "badMissingCase" [] = .stuck := by decide
+    evalFuncCall 10 ngMissingCaseProg emptyFfi emptyWorld [] "badMissingCase" [] = .stuck := by rfl
 
 -- (10) cyclic self-recursion
 def ngRecursionProg : Program :=
@@ -326,17 +330,17 @@ def mockFfi : FfiImpl
 theorem okLayered_syncValid_ok :
     evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveCount" [.vStr "valid"] =
       .ok (.vEffOk (.vInt 10)) [("audit", .vStr "ok")] := by
-  decide
+  rfl
 
 theorem okLayered_syncNeg_fail :
     evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveCount" [.vStr "neg"] =
       .ok (.vEffFail (.vStr "schema_failed:PositiveInt")) [] := by
-  decide
+  rfl
 
 theorem okLayered_syncDown_catch_ok :
     evalFuncCall 30 okLayeredProgram mockFfi emptyWorld [] "syncPositiveSafe" [.vStr "down"] =
       .ok (.vEffOk (.vInt 0)) [] := by
-  decide
+  rfl
 
 -- Layer-violation rejections (v0.2)
 
@@ -399,5 +403,85 @@ def ngShellForgesBrand : Program :=
           body := .forgeBrand "PositiveInt" (.intLit (-5)) } ] }
 
 theorem ngShellForgesBrand_rejected : checkProgram ngShellForgesBrand = false := by decide
+
+/-! ## 5. v0.5 Structural Subtyping, First-Class Closures, Option & 53-bit SafeInt vs BigInt -/
+
+def wideRecordTy : Ty :=
+  .record [("id", .str), ("score", .safeInt), ("extra", .bool)]
+
+def narrowRecordTy : Ty :=
+  .record [("id", .str), ("score", .safeInt)]
+
+def higherOrderSubFn : FuncDecl :=
+  { name := "higherOrderSub"
+    params := [("base", .safeInt), ("optDelta", .option .safeInt)]
+    retTy := .safeInt
+    layer := .core
+    exported := true
+    body :=
+      .letConst "delta" .safeInt
+        (.matchOpt (.var "optDelta") "d" (.var "d") (.safeIntLit 1))
+        (.letConst "fn" (.fn false [narrowRecordTy] .safeInt)
+          (.lam false [("r", narrowRecordTy)] .safeInt (.fieldGet (.var "r") "score"))
+          (.letConst "wide" narrowRecordTy
+            (.recordLit [("extra", .boolLit true), ("score", .var "base"), ("id", .strLit "item")])
+            (.matchResult (.binOp .safeAdd (.callClosure (.var "fn") [.var "wide"]) (.var "delta"))
+              "okV" (.var "okV")
+              "errMsg" (.safeIntLit 0)))) }
+
+def promotionShellFn : FuncDecl :=
+  { name := "promotePureClosure"
+    params := [("x", .safeInt)]
+    retTy := .effect .safeInt .str
+    layer := .shell
+    exported := true
+    body :=
+      .letConst "cb" (.fn true [.safeInt] .safeInt)
+        (.lam false [("n", .safeInt)] .safeInt
+          (.matchResult (.binOp .safeAdd (.var "n") (.safeIntLit 10))
+            "okN" (.var "okN")
+            "e" (.safeIntLit 0)))
+        (.effectSucceed (.callClosure (.var "cb") [.var "x"]) .str) }
+
+def bigIntPowFn : FuncDecl :=
+  { name := "bigIntMul100"
+    params := [("x", .int), ("y", .int)]
+    retTy := .int
+    layer := .core
+    exported := true
+    body := .binOp .mul (.var "x") (.var "y") }
+
+def okSubtypingClosureProgram : Program :=
+  { schemas := [posIntSchema]
+    funcs := [higherOrderSubFn, promotionShellFn, bigIntPowFn] }
+
+theorem okSubtypingClosureProgram_checked : checkProgram okSubtypingClosureProgram = true := by decide
+
+theorem okSubtypingClosure_eval :
+    evalFuncCall 30 okSubtypingClosureProgram emptyFfi emptyWorld [] "higherOrderSub"
+      [.vSafeInt 40, .vSome (.vSafeInt 2)] = .ok (.vSafeInt 42) [] := by
+  rfl
+
+theorem okSubtypingClosure_promoted_eval :
+    evalFuncCall 30 okSubtypingClosureProgram emptyFfi emptyWorld [] "promotePureClosure"
+      [.vSafeInt 32] = .ok (.vEffOk (.vSafeInt 42)) [] := by
+  rfl
+
+def ngSafeIntOverflowLitProg : Program :=
+  mkSingleFuncProg [] "badOverflowLit" [] .safeInt (.safeIntLit (MAX_SAFE_INT + 1))
+
+theorem ngSafeIntOverflowLit_rejected : checkProgram ngSafeIntOverflowLitProg = false := by decide
+
+def ngUncheckedArithProg : Program :=
+  mkSingleFuncProg [] "badUncheckedArith" [("a", .safeInt), ("b", .safeInt)] .safeInt
+    (.uncheckedSafeIntArith "+" (.var "a") (.var "b"))
+
+theorem ngUncheckedArith_rejected : checkProgram ngUncheckedArithProg = false := by decide
+
+def ngCoreCallsShellClosureProg : Program :=
+  mkSingleFuncProg [] "badCoreShellClosure" [("f", .fn true [.int] .int)] .int
+    (.callClosure (.var "f") [.intLit 1])
+
+theorem ngCoreCallsShellClosure_rejected : checkProgram ngCoreCallsShellClosureProg = false := by decide
 
 end SoundTs.Examples

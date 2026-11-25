@@ -60,7 +60,28 @@ def runSelfTest : IO UInt32 := do
     checkAssertion "Diagnostics ngCoreCallsFfi reports CoreCallsFfi"
       ((diagnoseProgram ngCoreCallsFfi).any (fun d => d.code == .CoreCallsFfi)),
     checkAssertion "Diagnostics ngMissingCaseProg reports NonExhaustiveSwitch"
-      ((diagnoseProgram ngMissingCaseProg).any (fun d => d.code == .NonExhaustiveSwitch))
+      ((diagnoseProgram ngMissingCaseProg).any (fun d => d.code == .NonExhaustiveSwitch)),
+    checkAssertion "v0.5 Subtyping + Closures + Option + SafeInt program accepted"
+      (checkProgram okSubtypingClosureProgram && (diagnoseProgram okSubtypingClosureProgram).isEmpty),
+    checkAssertion "v0.5 higherOrderSub(40, some 2) == vSafeInt 42"
+      (evalFuncCall 30 okSubtypingClosureProgram emptyFfi emptyW [] "higherOrderSub" [.vSafeInt 40, .vSome (.vSafeInt 2)] ==
+        .ok (.vSafeInt 42) []),
+    checkAssertion "v0.5 promotePureClosure(32) == vEffOk (vSafeInt 42)"
+      (evalFuncCall 30 okSubtypingClosureProgram emptyFfi emptyW [] "promotePureClosure" [.vSafeInt 32] ==
+        .ok (.vEffOk (.vSafeInt 42)) []),
+    checkAssertion "v0.5 arbitrary-precision 2^100 BigInt preserved identically"
+      (let p100 : Int := (2 : Int) ^ 100
+       evalFuncCall 20 okSubtypingClosureProgram emptyFfi emptyW [] "bigIntMul100" [.vInt p100, .vInt 2] ==
+         .ok (.vInt (p100 * 2)) []),
+    checkAssertion "v0.5 SafeInt overflow literal rejected with SafeIntOutOfRange"
+      (!checkProgram ngSafeIntOverflowLitProg &&
+        (diagnoseProgram ngSafeIntOverflowLitProg).any (fun d => d.code == .SafeIntOutOfRange)),
+    checkAssertion "v0.5 unchecked 53-bit arithmetic rejected with UncheckedSafeIntArith"
+      (!checkProgram ngUncheckedArithProg &&
+        (diagnoseProgram ngUncheckedArithProg).any (fun d => d.code == .UncheckedSafeIntArith)),
+    checkAssertion "v0.5 Core calling shell closure rejected with ClosureLayerViolation"
+      (!checkProgram ngCoreCallsShellClosureProg &&
+        (diagnoseProgram ngCoreCallsShellClosureProg).any (fun d => d.code == .ClosureLayerViolation))
   ].mapM id
 
   if results.all id then

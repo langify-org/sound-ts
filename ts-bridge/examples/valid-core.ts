@@ -6,7 +6,9 @@ import {
   err,
   ok,
   matchResult,
-  safeDiv,
+  safeAdd,
+  safeDiv53,
+  safeMul,
   schemaDecode,
 } from "../src/runtime.ts";
 
@@ -24,7 +26,7 @@ export function parsePositive(raw: number): Result<PositiveInt, string> {
 
 export function unwrapDoublePos(p: PositiveInt): number {
   const raw: number = brandUnwrap(p);
-  return raw * 2;
+  return matchResult(safeMul(raw, 2), (v) => v, (_e) => 0);
 }
 
 export function doubleIfPositive(raw: number): Result<number, string> {
@@ -36,7 +38,7 @@ export function doubleIfPositive(raw: number): Result<number, string> {
 }
 
 export function safeRatio(num: number, den: number): Result<number, string> {
-  return safeDiv(num, den);
+  return safeDiv53(num, den);
 }
 
 export function classifyStatus(st: Status): string {
@@ -54,9 +56,9 @@ export function classifyStatus(st: Status): string {
 
 export function sumPositives(xs: readonly number[]): number {
   return xs
-    .map((n) => n * 1)
+    .map((n) => n)
     .filter((m) => m > 0)
-    .reduce((acc, v) => acc + v, 0);
+    .reduce((acc, v) => matchResult(safeAdd(acc, v), (s) => s, (_e) => acc), 0);
 }
 
 export function summaryRecord(xs: readonly number[]): number {

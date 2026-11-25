@@ -1,4 +1,4 @@
-// TypeScript Compiler API AST & Type Extractor -> SoundTs JSON Program
+// TypeScript Compiler API AST & Type Extractor -> SoundTs JSON Program (v0.5)
 import * as fs from "node:fs";
 import * as path from "node:path";
 import ts from "typescript";
@@ -47,6 +47,7 @@ interface ExtractCtx {
   schemaVarToName: Map<string, string>;
   ffiVarToName: Map<string, string>;
   payloadAliases: Map<string, string>;
+  topLevelFuncs: Set<string>;
 }
 
 function unwrapParens(node: ts.Expression): ts.Expression {
@@ -64,14 +65,36 @@ function getPropertyNameText(name: ts.PropertyName): string {
   return name.getText();
 }
 
+function getLayerFromJsDoc(node: ts.Node): "core" | "shell" {
+  const tags = ts.getJSDocTags(node);
+  for (const tag of tags) {
+    if (tag.tagName.text === "layer") {
+      const comment = typeof tag.comment === "string" ? tag.comment.trim() : "";
+      if (comment.startsWith("shell")) return "shell";
+    }
+  }
+  return "core";
+}
+
+function hasShellJsDocOnType(t: ts.Type): boolean {
+  const decl = t.getCallSignatures()[0]?.declaration;
+  if (decl) {
+    if (getLayerFromJsDoc(decl) === "shell") return true;
+    if (decl.parent && getLayerFromJsDoc(decl.parent) === "shell") return true;
+  }
+  return false;
+}
+
 function typeNodeToSoundTy(ctx: ExtractCtx, tn: ts.TypeNode | undefined): SoundTy | undefined {
   if (!tn) return undefined;
   if (ts.isParenthesizedTypeNode(tn)) {
     return typeNodeToSoundTy(ctx, tn.type);
   }
   switch (tn.kind) {
-    case ts.SyntaxKind.NumberKeyword:
+    case ts.SyntaxKind.BigIntKeyword:
       return { tag: "int" };
+    case ts.SyntaxKind.NumberKeyword:
+      return { tag: "safeInt" };
     case ts.SyntaxKind.StringKeyword:
       return { tag: "str" };
     case ts.SyntaxKind.BooleanKeyword:
@@ -90,36 +113,64 @@ function typeNodeToSoundTy(ctx: ExtractCtx, tn: ts.TypeNode | undefined): SoundT
     const elem = typeNodeToSoundTy(ctx, tn.elementType);
     return elem ? { tag: "list", elem } : undefined;
   }
+  if (ts.isFunctionTypeNode(tn)) {
+    const params: SoundTy[] = tn.parameters.map((p) => {
+      const pt = p.type ? ctx.checker.getTypeFromTypeNode(p.type) : ctx.checker.getTypeAtLocation(p);
+      return tsTypeToSoundTy(ctx, pt, p.type);
+    });
+    const retTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(tn.type), tn.type);
+    const isShell = retTy.tag === "effect" || getLayerFromJsDoc(tn) === "shell" ||
+      (tn.parent ? getLayerFromJsDoc(tn.parent) === "shell" : false) ||
+      (tn.parent?.parent?.parent ? getLayerFromJsDoc(tn.parent.parent.parent) === "shell" : false);
+    return { tag: "fn", isShell, params, retTy };
+  }
   if (ts.isTypeLiteralNode(tn)) {
     const fields: [string, SoundTy][] = [];
     for (const member of tn.members) {
       if (ts.isPropertySignature(member) && member.type) {
         const key = getPropertyNameText(member.name);
-        const fty = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(member.type), member.type);
+        let fty = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(member.type), member.type);
+        if (member.questionToken && fty.tag !== "option") {
+          fty = { tag: "option", elem: fty };
+        }
         fields.push([key, fty]);
       }
     }
     return { tag: "record", fields };
   }
+  if (ts.isUnionTypeNode(tn)) {
+    const hasUndef = tn.types.some((m) => m.kind === ts.SyntaxKind.UndefinedKeyword);
+    if (hasUndef) {
+      const rest = tn.types.filter((m) => m.kind !== ts.SyntaxKind.UndefinedKeyword);
+      if (rest.length === 1 && rest[0]) {
+        const elem = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(rest[0]), rest[0]);
+        return { tag: "option", elem };
+      }
+    }
+  }
   if (ts.isTypeReferenceNode(tn)) {
     const name = ts.isIdentifier(tn.typeName) ? tn.typeName.text : tn.typeName.getText();
     const args = tn.typeArguments ?? [];
     if ((name === "Array" || name === "ReadonlyArray") && args.length === 1) {
-      const elem = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]), args[0]);
+      const elem = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]!), args[0]);
       return { tag: "list", elem };
     }
+    if (name === "Option" && args.length === 1) {
+      const elem = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]!), args[0]);
+      return { tag: "option", elem };
+    }
     if (name === "Result" && args.length === 2) {
-      const okTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]), args[0]);
-      const errTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[1]), args[1]);
+      const okTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]!), args[0]);
+      const errTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[1]!), args[1]);
       return { tag: "result", ok: okTy, err: errTy };
     }
     if (name === "Effect" && args.length === 2) {
-      const okTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]), args[0]);
-      const errTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[1]), args[1]);
+      const okTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[0]!), args[0]);
+      const errTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeFromTypeNode(args[1]!), args[1]);
       return { tag: "effect", ok: okTy, err: errTy };
     }
     if (name === "Brand" && args.length >= 1) {
-      const arg0 = args[0];
+      const arg0 = args[0]!;
       if (ts.isLiteralTypeNode(arg0) && ts.isStringLiteral(arg0.literal)) {
         return { tag: "brand", name: arg0.literal.text };
       }
@@ -138,12 +189,14 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
   const fromNode = typeNodeToSoundTy(ctx, tn);
   if (fromNode) return fromNode;
 
-  // Named alias checks first (Brand, Result, Effect)
   if (t.aliasSymbol) {
     const aliasName = t.aliasSymbol.name;
     const tArgs = t.aliasTypeArguments ?? [];
     if (aliasName === "Brand" && tArgs.length >= 1 && tArgs[0]!.isStringLiteral()) {
       return { tag: "brand", name: tArgs[0]!.value };
+    }
+    if (aliasName === "Option" && tArgs.length === 1) {
+      return { tag: "option", elem: tsTypeToSoundTy(ctx, tArgs[0]!) };
     }
     if (aliasName === "Result" && tArgs.length === 2) {
       return {
@@ -165,7 +218,8 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
   }
 
   // Primitive flags
-  if (t.flags & (ts.TypeFlags.Number | ts.TypeFlags.NumberLike)) return { tag: "int" };
+  if (t.flags & (ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLike)) return { tag: "int" };
+  if (t.flags & (ts.TypeFlags.Number | ts.TypeFlags.NumberLike)) return { tag: "safeInt" };
   if (t.flags & (ts.TypeFlags.String | ts.TypeFlags.StringLike)) return { tag: "str" };
   if (t.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLike)) return { tag: "bool" };
   if (t.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Any | ts.TypeFlags.Never)) {
@@ -195,9 +249,22 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
     return { tag: "list", elem };
   }
 
-  // Union: Result<T, E> or tagged ADT `{ tag: K; value: V }`
+  // Union: Result<T, E>, tagged ADT, or Option (`T | undefined`)
   if (t.isUnion()) {
-    // Result expansion check: two members with tags "ok" ("value") and "err" ("error")
+    const hasUndef = t.types.some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0);
+    if (hasUndef) {
+      const nonUndef = t.types.filter((m) => (m.flags & ts.TypeFlags.Undefined) === 0);
+      if (nonUndef.length > 0 && nonUndef.every((m) => (m.flags & ts.TypeFlags.BooleanLiteral) !== 0)) {
+        return { tag: "option", elem: { tag: "bool" } };
+      }
+      if (nonUndef.length === 1 && nonUndef[0]) {
+        return { tag: "option", elem: tsTypeToSoundTy(ctx, nonUndef[0]) };
+      }
+      if (nonUndef.length > 1) {
+        return { tag: "option", elem: tsTypeToSoundTy(ctx, ctx.checker.getNonNullableType(t)) };
+      }
+    }
+
     if (t.types.length === 2) {
       const mOk = t.types.find((m) => getPropertyType(ctx, m, "tag")?.isStringLiteral() &&
         (getPropertyType(ctx, m, "tag") as ts.StringLiteralType).value === "ok" &&
@@ -213,6 +280,7 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
         };
       }
     }
+
     const variants: [string, SoundTy][] = [];
     let isAdt = true;
     for (const member of t.types) {
@@ -230,13 +298,30 @@ function tsTypeToSoundTy(ctx: ExtractCtx, t: ts.Type, tn?: ts.TypeNode): SoundTy
     }
   }
 
+  // Callable / Function Type -> `Ty.fn`
+  const callSigs = t.getCallSignatures();
+  if (callSigs.length > 0) {
+    const sig = callSigs[0]!;
+    const params: SoundTy[] = sig.parameters.map((p) => {
+      const pt = ctx.checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration ?? sig.declaration!);
+      return tsTypeToSoundTy(ctx, pt);
+    });
+    const retTy = tsTypeToSoundTy(ctx, sig.getReturnType());
+    const isShell = retTy.tag === "effect" || hasShellJsDocOnType(t);
+    return { tag: "fn", isShell, params, retTy };
+  }
+
   // Plain Object / Record
   if (t.flags & ts.TypeFlags.Object) {
     const fields: [string, SoundTy][] = [];
     for (const prop of t.getProperties()) {
       const pt = getPropertyType(ctx, t, prop.name);
       if (pt) {
-        fields.push([prop.name, tsTypeToSoundTy(ctx, pt)]);
+        let fty = tsTypeToSoundTy(ctx, pt);
+        if ((prop.flags & ts.SymbolFlags.Optional) !== 0 && fty.tag !== "option") {
+          fty = { tag: "option", elem: fty };
+        }
+        fields.push([prop.name, fty]);
       }
     }
     return { tag: "record", fields };
@@ -275,6 +360,72 @@ function extractBodyOfCallback(ctx: ExtractCtx, fn: ts.Expression): {
   return { params, expr: extractStatements(ctx, bodyBlock!.statements) };
 }
 
+function isUndefinedExpr(e: ts.Expression): boolean {
+  const u = unwrapParens(e);
+  return ts.isIdentifier(u) && u.text === "undefined";
+}
+
+function detectUndefinedCheck(
+  ctx: ExtractCtx,
+  condExpr: ts.Expression,
+): { varName: string; trueMeansSome: boolean } | undefined {
+  const u = unwrapParens(condExpr);
+  if (!ts.isBinaryExpression(u)) return undefined;
+  const k = u.operatorToken.kind;
+  const isEq = k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken;
+  const isNeq = k === ts.SyntaxKind.ExclamationEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken;
+  if (!isEq && !isNeq) return undefined;
+
+  let identNode: ts.Identifier | undefined;
+  if (ts.isIdentifier(unwrapParens(u.left)) && isUndefinedExpr(u.right)) {
+    identNode = unwrapParens(u.left) as ts.Identifier;
+  } else if (ts.isIdentifier(unwrapParens(u.right)) && isUndefinedExpr(u.left)) {
+    identNode = unwrapParens(u.right) as ts.Identifier;
+  }
+  if (!identNode) return undefined;
+
+  const ty = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(identNode));
+  if (ty.tag !== "option") return undefined;
+  return { varName: identNode.text, trueMeansSome: isNeq };
+}
+
+function maybeWrapOption(
+  expectedTy: SoundTy | undefined,
+  actualExpr: Record<string, unknown>,
+  actualTsTy: ts.Type,
+): Record<string, unknown> {
+  if (!expectedTy || expectedTy.tag !== "option") return actualExpr;
+  if ((actualTsTy.flags & ts.TypeFlags.Undefined) !== 0) {
+    return { tag: "optNone", elemTy: expectedTy.elem };
+  }
+  if (actualTsTy.isUnion() && actualTsTy.types.some((m) => (m.flags & ts.TypeFlags.Undefined) !== 0)) {
+    return actualExpr;
+  }
+  if (actualExpr.tag === "optNone" || actualExpr.tag === "optSome" || actualExpr.tag === "matchOpt") {
+    return actualExpr;
+  }
+  return { tag: "optSome", val: actualExpr };
+}
+
+function exprProducesInt(ctx: ExtractCtx, rawNode: ts.Expression, extracted: Record<string, unknown>): boolean {
+  if (extracted.tag === "intLit") return true;
+  if (extracted.tag === "unOp" && (extracted.op === "strLen" || extracted.op === "safeIntToInt" || extracted.op === "negInt")) {
+    return true;
+  }
+  if (extracted.tag === "binOp" && (extracted.op === "add" || extracted.op === "sub" || extracted.op === "mul")) {
+    return true;
+  }
+  const t = ctx.checker.getTypeAtLocation(rawNode);
+  return (t.flags & (ts.TypeFlags.BigInt | ts.TypeFlags.BigIntLike)) !== 0;
+}
+
+function coerceToIntExpr(extracted: Record<string, unknown>): Record<string, unknown> {
+  if (extracted.tag === "safeIntLit") {
+    return { tag: "intLit", val: String(extracted.val) };
+  }
+  return { tag: "unOp", op: "safeIntToInt", arg: extracted };
+}
+
 function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, unknown> {
   const node = unwrapParens(rawNode);
 
@@ -283,8 +434,20 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
     return { tag: "unsafeCast", target: extractExpr(ctx, node.expression), asTy };
   }
 
+  if (ts.isBigIntLiteral(node)) {
+    const raw = node.text.endsWith("n") ? node.text.slice(0, -1) : node.text;
+    return { tag: "intLit", val: raw.replaceAll("_", "") };
+  }
   if (ts.isNumericLiteral(node)) {
-    return { tag: "intLit", val: Number(node.text) };
+    const clean = node.text.replaceAll("_", "");
+    if (!/^\d+$/.test(clean)) {
+      const n = Number(clean);
+      if (!Number.isInteger(n)) {
+        throw new Error(`Unsupported non-integer numeric literal for SoundTs: ${node.getText()}`);
+      }
+      return { tag: "safeIntLit", val: String(n) };
+    }
+    return { tag: "safeIntLit", val: clean };
   }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     return { tag: "strLit", val: node.text };
@@ -296,59 +459,179 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
     return { tag: "boolLit", val: false };
   }
   if (ts.isIdentifier(node)) {
-    if (node.text === "undefined") return { tag: "unitLit" };
+    if (node.text === "undefined") {
+      const ctxTsTy = ctx.checker.getContextualType(node);
+      if (ctxTsTy) {
+        const st = tsTypeToSoundTy(ctx, ctxTsTy);
+        if (st.tag === "option") {
+          return { tag: "optNone", elemTy: st.elem };
+        }
+      }
+      return { tag: "unitLit" };
+    }
     return { tag: "var", name: node.text };
   }
 
   if (ts.isPrefixUnaryExpression(node)) {
     if (node.operator === ts.SyntaxKind.MinusToken) {
       const inner = unwrapParens(node.operand);
-      if (ts.isNumericLiteral(inner)) {
-        return { tag: "intLit", val: -Number(inner.text) };
+      if (ts.isBigIntLiteral(inner)) {
+        const raw = inner.text.endsWith("n") ? inner.text.slice(0, -1) : inner.text;
+        return { tag: "intLit", val: `-${raw.replaceAll("_", "")}` };
       }
-      return { tag: "unOp", op: "negInt", arg: extractExpr(ctx, inner) };
+      if (ts.isNumericLiteral(inner)) {
+        return { tag: "safeIntLit", val: `-${inner.text.replaceAll("_", "")}` };
+      }
+      const arg = extractExpr(ctx, inner);
+      const innerTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(inner));
+      return { tag: "unOp", op: innerTy.tag === "int" ? "negInt" : "negSafeInt", arg };
     }
     if (node.operator === ts.SyntaxKind.ExclamationToken) {
       return { tag: "unOp", op: "notBool", arg: extractExpr(ctx, node.operand) };
     }
   }
 
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+    const sig = ctx.checker.getSignatureFromDeclaration(node);
+    const params: [string, SoundTy][] = node.parameters.map((p, idx) => {
+      const pName = ts.isIdentifier(p.name) ? p.name.text : p.name.getText();
+      let pTsTy = ctx.checker.getTypeAtLocation(p);
+      if ((pTsTy.flags & ts.TypeFlags.Any) && sig && sig.parameters[idx]) {
+        pTsTy = ctx.checker.getTypeOfSymbolAtLocation(sig.parameters[idx]!, node);
+      }
+      return [pName, tsTypeToSoundTy(ctx, pTsTy, p.type)];
+    });
+    const retTsTy = sig ? ctx.checker.getReturnTypeOfSignature(sig) : undefined;
+    const retTy = node.type
+      ? tsTypeToSoundTy(ctx, retTsTy ?? ctx.checker.getTypeFromTypeNode(node.type), node.type)
+      : tsTypeToSoundTy(ctx, retTsTy!);
+    const isShell = retTy.tag === "effect" || getLayerFromJsDoc(node) === "shell";
+    const body = ts.isBlock(node.body)
+      ? extractStatements(ctx, node.body.statements)
+      : extractExpr(ctx, node.body);
+    return { tag: "lam", isShell, params, retTy, body };
+  }
+
   if (ts.isBinaryExpression(node)) {
     if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       return { tag: "mutateHeap", key: node.left.getText(), val: extractExpr(ctx, node.right) };
     }
-    const lhs = extractExpr(ctx, node.left);
-    const rhs = extractExpr(ctx, node.right);
+    const lhsRaw = extractExpr(ctx, node.left);
+    const rhsRaw = extractExpr(ctx, node.right);
     const lTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node.left));
+    const rTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node.right));
+
     switch (node.operatorToken.kind) {
+      case ts.SyntaxKind.QuestionQuestionToken:
+        return {
+          tag: "matchOpt",
+          scrut: lhsRaw,
+          someVar: "__coalesceVal",
+          someBr: { tag: "var", name: "__coalesceVal" },
+          noneBr: rhsRaw,
+        };
       case ts.SyntaxKind.PlusToken:
-        return { tag: "binOp", op: lTy.tag === "str" ? "strConcat" : "add", lhs, rhs };
+        if (lTy.tag === "str" || rTy.tag === "str") {
+          return { tag: "binOp", op: "strConcat", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        if (lTy.tag === "int" && rTy.tag === "int") {
+          return { tag: "binOp", op: "add", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        return { tag: "uncheckedSafeIntArith", op: "+", lhs: lhsRaw, rhs: rhsRaw };
       case ts.SyntaxKind.MinusToken:
-        return { tag: "binOp", op: "sub", lhs, rhs };
+        if (lTy.tag === "int" && rTy.tag === "int") {
+          return { tag: "binOp", op: "sub", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        return { tag: "uncheckedSafeIntArith", op: "-", lhs: lhsRaw, rhs: rhsRaw };
       case ts.SyntaxKind.AsteriskToken:
-        return { tag: "binOp", op: "mul", lhs, rhs };
+        if (lTy.tag === "int" && rTy.tag === "int") {
+          return { tag: "binOp", op: "mul", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        return { tag: "uncheckedSafeIntArith", op: "*", lhs: lhsRaw, rhs: rhsRaw };
+      case ts.SyntaxKind.SlashToken:
+        return { tag: "uncheckedSafeIntArith", op: "/", lhs: lhsRaw, rhs: rhsRaw };
       case ts.SyntaxKind.LessThanToken:
-        return { tag: "binOp", op: "ltInt", lhs, rhs };
       case ts.SyntaxKind.GreaterThanToken:
-        return { tag: "binOp", op: "ltInt", lhs: rhs, rhs: lhs };
+      case ts.SyntaxKind.LessThanEqualsToken:
+      case ts.SyntaxKind.GreaterThanEqualsToken: {
+        const lhsIsInt = exprProducesInt(ctx, node.left, lhsRaw);
+        const rhsIsInt = exprProducesInt(ctx, node.right, rhsRaw);
+        const useInt = lhsIsInt || rhsIsInt;
+        const lFinal = useInt && !lhsIsInt ? coerceToIntExpr(lhsRaw) : lhsRaw;
+        const rFinal = useInt && !rhsIsInt ? coerceToIntExpr(rhsRaw) : rhsRaw;
+        const ltOp = useInt ? "ltInt" : "ltSafeInt";
+        const k = node.operatorToken.kind;
+        if (k === ts.SyntaxKind.LessThanToken) {
+          return { tag: "binOp", op: ltOp, lhs: lFinal, rhs: rFinal };
+        }
+        if (k === ts.SyntaxKind.GreaterThanToken) {
+          return { tag: "binOp", op: ltOp, lhs: rFinal, rhs: lFinal };
+        }
+        if (k === ts.SyntaxKind.LessThanEqualsToken) {
+          return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: ltOp, lhs: rFinal, rhs: lFinal } };
+        }
+        return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: ltOp, lhs: lFinal, rhs: rFinal } };
+      }
       case ts.SyntaxKind.EqualsEqualsEqualsToken:
       case ts.SyntaxKind.EqualsEqualsToken: {
-        const eqOp = lTy.tag === "str" ? "eqStr" : lTy.tag === "bool" ? "eqBool" : "eqInt";
-        return { tag: "binOp", op: eqOp, lhs, rhs };
+        if (lTy.tag === "str" || rTy.tag === "str") {
+          return { tag: "binOp", op: "eqStr", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        if (lTy.tag === "bool" || rTy.tag === "bool") {
+          return { tag: "binOp", op: "eqBool", lhs: lhsRaw, rhs: rhsRaw };
+        }
+        const lhsIsInt = exprProducesInt(ctx, node.left, lhsRaw);
+        const rhsIsInt = exprProducesInt(ctx, node.right, rhsRaw);
+        const useInt = lhsIsInt || rhsIsInt;
+        return {
+          tag: "binOp",
+          op: useInt ? "eqInt" : "eqSafeInt",
+          lhs: useInt && !lhsIsInt ? coerceToIntExpr(lhsRaw) : lhsRaw,
+          rhs: useInt && !rhsIsInt ? coerceToIntExpr(rhsRaw) : rhsRaw,
+        };
       }
       case ts.SyntaxKind.ExclamationEqualsEqualsToken:
       case ts.SyntaxKind.ExclamationEqualsToken: {
-        const eqOp = lTy.tag === "str" ? "eqStr" : lTy.tag === "bool" ? "eqBool" : "eqInt";
-        return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: eqOp, lhs, rhs } };
+        if (lTy.tag === "str" || rTy.tag === "str") {
+          return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: "eqStr", lhs: lhsRaw, rhs: rhsRaw } };
+        }
+        if (lTy.tag === "bool" || rTy.tag === "bool") {
+          return { tag: "unOp", op: "notBool", arg: { tag: "binOp", op: "eqBool", lhs: lhsRaw, rhs: rhsRaw } };
+        }
+        const lhsIsInt = exprProducesInt(ctx, node.left, lhsRaw);
+        const rhsIsInt = exprProducesInt(ctx, node.right, rhsRaw);
+        const useInt = lhsIsInt || rhsIsInt;
+        return {
+          tag: "unOp",
+          op: "notBool",
+          arg: {
+            tag: "binOp",
+            op: useInt ? "eqInt" : "eqSafeInt",
+            lhs: useInt && !lhsIsInt ? coerceToIntExpr(lhsRaw) : lhsRaw,
+            rhs: useInt && !rhsIsInt ? coerceToIntExpr(rhsRaw) : rhsRaw,
+          },
+        };
       }
       case ts.SyntaxKind.AmpersandAmpersandToken:
-        return { tag: "binOp", op: "andBool", lhs, rhs };
+        return { tag: "binOp", op: "andBool", lhs: lhsRaw, rhs: rhsRaw };
       case ts.SyntaxKind.BarBarToken:
-        return { tag: "binOp", op: "orBool", lhs, rhs };
+        return { tag: "binOp", op: "orBool", lhs: lhsRaw, rhs: rhsRaw };
     }
   }
 
   if (ts.isConditionalExpression(node)) {
+    const undefCheck = detectUndefinedCheck(ctx, node.condition);
+    if (undefCheck) {
+      const someNode = undefCheck.trueMeansSome ? node.whenTrue : node.whenFalse;
+      const noneNode = undefCheck.trueMeansSome ? node.whenFalse : node.whenTrue;
+      return {
+        tag: "matchOpt",
+        scrut: { tag: "var", name: undefCheck.varName },
+        someVar: undefCheck.varName,
+        someBr: extractExpr(ctx, someNode),
+        noneBr: extractExpr(ctx, noneNode),
+      };
+    }
     return {
       tag: "ifElse",
       cond: extractExpr(ctx, node.condition),
@@ -376,11 +659,13 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
   if (ts.isArrayLiteralExpression(node)) {
     const ctxTy = ctx.checker.getContextualType(node) ?? ctx.checker.getTypeAtLocation(node);
     const soundTy = tsTypeToSoundTy(ctx, ctxTy);
-    const elemTy: SoundTy = soundTy.tag === "list" ? soundTy.elem : { tag: "int" };
+    const elemTy: SoundTy = soundTy.tag === "list" ? soundTy.elem : { tag: "safeInt" };
     return {
       tag: "listLit",
       elemTy,
-      elems: node.elements.map((el) => extractExpr(ctx, el)),
+      elems: node.elements.map((el) =>
+        maybeWrapOption(elemTy, extractExpr(ctx, el), ctx.checker.getTypeAtLocation(el)),
+      ),
     };
   }
 
@@ -404,12 +689,16 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       }
       return { tag: "adtCtor", ctorTag, payload: payloadExpr, adtTy: soundTy };
     }
+    const expectedFieldMap = soundTy.tag === "record" ? new Map(soundTy.fields) : undefined;
     const fields: [string, Record<string, unknown>][] = [];
     for (const prop of node.properties) {
       if (ts.isPropertyAssignment(prop)) {
-        fields.push([getPropertyNameText(prop.name), extractExpr(ctx, prop.initializer)]);
+        const k = getPropertyNameText(prop.name);
+        const valExpr = extractExpr(ctx, prop.initializer);
+        fields.push([k, maybeWrapOption(expectedFieldMap?.get(k), valExpr, ctx.checker.getTypeAtLocation(prop.initializer))]);
       } else if (ts.isShorthandPropertyAssignment(prop)) {
-        fields.push([prop.name.text, { tag: "var", name: prop.name.text }]);
+        const valExpr: Record<string, unknown> = { tag: "var", name: prop.name.text };
+        fields.push([prop.name.text, maybeWrapOption(expectedFieldMap?.get(prop.name.text), valExpr, ctx.checker.getTypeAtLocation(prop.name))]);
       }
     }
     return { tag: "recordLit", fields };
@@ -450,8 +739,45 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
     if (ts.isIdentifier(callee)) {
       const fn = callee.text;
       const args = node.arguments;
-      if (fn === "safeDiv" && args.length === 2) {
+      if ((fn === "safeDiv" || fn === "safeDiv53") && args.length === 2) {
+        return { tag: "binOp", op: "safeDiv53", lhs: extractExpr(ctx, args[0]!), rhs: extractExpr(ctx, args[1]!) };
+      }
+      if (fn === "safeDivBig" && args.length === 2) {
         return { tag: "binOp", op: "safeDiv", lhs: extractExpr(ctx, args[0]!), rhs: extractExpr(ctx, args[1]!) };
+      }
+      if (fn === "safeAdd" && args.length === 2) {
+        return { tag: "binOp", op: "safeAdd", lhs: extractExpr(ctx, args[0]!), rhs: extractExpr(ctx, args[1]!) };
+      }
+      if (fn === "safeSub" && args.length === 2) {
+        return { tag: "binOp", op: "safeSub", lhs: extractExpr(ctx, args[0]!), rhs: extractExpr(ctx, args[1]!) };
+      }
+      if (fn === "safeMul" && args.length === 2) {
+        return { tag: "binOp", op: "safeMul", lhs: extractExpr(ctx, args[0]!), rhs: extractExpr(ctx, args[1]!) };
+      }
+      if (fn === "intToSafeInt" && args.length === 1) {
+        return { tag: "intToSafeInt", arg: extractExpr(ctx, args[0]!) };
+      }
+      if (fn === "safeIntToInt" && args.length === 1) {
+        return { tag: "unOp", op: "safeIntToInt", arg: extractExpr(ctx, args[0]!) };
+      }
+      if (fn === "none" && args.length === 0) {
+        const ty = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node));
+        const elemTy: SoundTy = ty.tag === "option" ? ty.elem : { tag: "unit" };
+        return { tag: "optNone", elemTy };
+      }
+      if (fn === "some" && args.length === 1) {
+        return { tag: "optSome", val: extractExpr(ctx, args[0]!) };
+      }
+      if (fn === "matchOption" && args.length === 3) {
+        const someCb = extractBodyOfCallback(ctx, args[1]!);
+        const noneCb = extractBodyOfCallback(ctx, args[2]!);
+        return {
+          tag: "matchOpt",
+          scrut: extractExpr(ctx, args[0]!),
+          someVar: someCb.params[0] ?? "_optVal",
+          someBr: someCb.expr,
+          noneBr: noneCb.expr,
+        };
       }
       if (fn === "ok" && args.length === 1) {
         const resTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node));
@@ -460,7 +786,7 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       }
       if (fn === "err" && args.length === 1) {
         const resTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node));
-        const okTy: SoundTy = resTy.tag === "result" ? resTy.ok : { tag: "int" };
+        const okTy: SoundTy = resTy.tag === "result" ? resTy.ok : { tag: "safeInt" };
         return { tag: "err", val: extractExpr(ctx, args[0]!), okTy };
       }
       if (fn === "matchResult" && args.length === 3) {
@@ -513,7 +839,7 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
       }
       if (fn === "effectFail" && args.length === 1) {
         const effTy = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(node));
-        const okTy: SoundTy = effTy.tag === "effect" ? effTy.ok : { tag: "int" };
+        const okTy: SoundTy = effTy.tag === "effect" ? effTy.ok : { tag: "safeInt" };
         return { tag: "effectFail", err: extractExpr(ctx, args[0]!), okTy };
       }
       if (fn === "effectBind" && args.length === 2) {
@@ -544,12 +870,41 @@ function extractExpr(ctx: ExtractCtx, rawNode: ts.Expression): Record<string, un
         };
       }
 
+      const resolvedSig = ctx.checker.getResolvedSignature(node);
+      const expectedParams: SoundTy[] = resolvedSig
+        ? resolvedSig.parameters.map((p) => {
+            const pt = ctx.checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration ?? node);
+            return tsTypeToSoundTy(ctx, pt);
+          })
+        : [];
+      const extractedArgs = args.map((a, idx) =>
+        maybeWrapOption(expectedParams[idx], extractExpr(ctx, a), ctx.checker.getTypeAtLocation(a)),
+      );
+
+      if (!ctx.topLevelFuncs.has(fn)) {
+        const calleeTsTy = ctx.checker.getTypeAtLocation(callee);
+        if (calleeTsTy.getCallSignatures().length > 0) {
+          return {
+            tag: "callClosure",
+            callee: { tag: "var", name: fn },
+            args: extractedArgs,
+          };
+        }
+      }
+
       return {
         tag: "callFunc",
         fnName: fn,
-        args: args.map((a) => extractExpr(ctx, a)),
+        args: extractedArgs,
       };
     }
+
+    // Immediate/expression closure invocation
+    return {
+      tag: "callClosure",
+      callee: extractExpr(ctx, callee),
+      args: node.arguments.map((a) => extractExpr(ctx, a)),
+    };
   }
 
   throw new Error(`Unsupported TS expression (${ts.SyntaxKind[node.kind]}): ${node.getText()}`);
@@ -586,7 +941,6 @@ function extractSwitchStmt(ctx: ExtractCtx, stmt: ts.SwitchStatement): Record<st
     let binder = `_${caseTag}_val`;
     let startIdx = 0;
 
-    // Detect `const x = <scrut>.value;` leading destructuring statement
     if (clauseStmts.length >= 1 && ts.isVariableStatement(clauseStmts[0]!)) {
       const decl = clauseStmts[0]!.declarationList.declarations[0];
       if (decl && ts.isIdentifier(decl.name) && decl.initializer) {
@@ -652,6 +1006,16 @@ function extractStatements(ctx: ExtractCtx, stmts: readonly ts.Statement[]): Rec
     const elseExpr = head.elseStatement
       ? extractStatements(ctx, [head.elseStatement])
       : extractStatements(ctx, rest);
+    const undefCheck = detectUndefinedCheck(ctx, head.expression);
+    if (undefCheck) {
+      return {
+        tag: "matchOpt",
+        scrut: { tag: "var", name: undefCheck.varName },
+        someVar: undefCheck.varName,
+        someBr: undefCheck.trueMeansSome ? thenExpr : elseExpr,
+        noneBr: undefCheck.trueMeansSome ? elseExpr : thenExpr,
+      };
+    }
     return { tag: "ifElse", cond: extractExpr(ctx, head.expression), thenBr: thenExpr, elseBr: elseExpr };
   }
   if (ts.isSwitchStatement(head)) {
@@ -664,11 +1028,12 @@ function extractStatements(ctx: ExtractCtx, stmts: readonly ts.Statement[]): Rec
       throw new Error(`Unsupported variable declaration: ${head.getText()}`);
     }
     const name = decl.name.text;
-    const rhs = extractExpr(ctx, decl.initializer);
+    const rawRhs = extractExpr(ctx, decl.initializer);
     if (isLet) {
-      return { tag: "mutateHeap", key: name, val: rhs };
+      return { tag: "mutateHeap", key: name, val: rawRhs };
     }
     const ty = tsTypeToSoundTy(ctx, ctx.checker.getTypeAtLocation(decl), decl.type);
+    const rhs = maybeWrapOption(ty, rawRhs, ctx.checker.getTypeAtLocation(decl.initializer));
     const body = extractStatements(ctx, rest);
     return { tag: "letConst", name, ty, rhs, body };
   }
@@ -685,28 +1050,25 @@ function hasExportModifier(node: ts.HasModifiers): boolean {
   return mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false;
 }
 
-function getLayerFromJsDoc(node: ts.Node): "core" | "shell" {
-  const tags = ts.getJSDocTags(node);
-  for (const tag of tags) {
-    if (tag.tagName.text === "layer") {
-      const comment = typeof tag.comment === "string" ? tag.comment.trim() : "";
-      if (comment.startsWith("shell")) return "shell";
-    }
-  }
-  return "core";
-}
-
 function getSourceSpan(sf: ts.SourceFile, node: ts.Node): SoundSourceSpan {
   const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
   return { file: sf.fileName, line: pos.line + 1, col: pos.character + 1 };
 }
 
 function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundProgram {
+  const topLevelFuncs = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      topLevelFuncs.add(stmt.name.text);
+    }
+  }
+
   const ctx: ExtractCtx = {
     checker,
     schemaVarToName: new Map(),
     ffiVarToName: new Map(),
     payloadAliases: new Map(),
+    topLevelFuncs,
   };
 
   const schemas: SoundSchemaDecl[] = [];
@@ -795,7 +1157,6 @@ function extractSourceFile(checker: ts.TypeChecker, sf: ts.SourceFile): SoundPro
     }
   }
 
-  // Reverse top-to-bottom declaration order into Lean's caller-before-callee DAG stack order.
   return {
     schemas: schemas.reverse(),
     ffis,
