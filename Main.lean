@@ -1,12 +1,12 @@
 import SoundTs
 
-open SoundTs SoundTs.Examples
+open SoundTs SoundTs.Examples SoundTs.JsonCodec Lean
 
 def checkAssertion (label : String) (cond : Bool) : IO Bool := do
   IO.println s!"[{if cond then "PASS" else "FAIL"}] {label}"
   return cond
 
-def main : IO UInt32 := do
+def runSelfTest : IO UInt32 := do
   let emptyW := emptyWorld
   let results ← [
     checkAssertion "OK program accepted by checkProgram" (checkProgram okProgram),
@@ -50,3 +50,78 @@ def main : IO UInt32 := do
   else
     IO.eprintln "sound-ts self-verification failed."
     return 1
+
+private def parseJsonFile {α : Type} [FromJson α] (path : String) : IO (Except String α) := do
+  let contents ← IO.FS.readFile path
+  match Json.parse contents with
+  | .error e => return .error s!"JSON parse error in {path}: {e}"
+  | .ok j => return fromJson? j
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | [] | ["self-test"] => runSelfTest
+  | ["check", progPath] =>
+      match ← parseJsonFile (α := Program) progPath with
+      | .error e =>
+          IO.eprintln e
+          return 2
+      | .ok prog =>
+          let ok := checkProgram prog
+          let out := Json.mkObj [
+            ("ok", toJson ok),
+            ("schemas", toJson prog.schemas.length),
+            ("ffis", toJson prog.ffis.length),
+            ("funcs", toJson prog.funcs.length)
+          ]
+          IO.println out.compress
+          return if ok then 0 else 1
+  | ["eval", progPath, fnName, argsPath] =>
+      let fuel := 200
+      match ← parseJsonFile (α := Program) progPath, ← parseJsonFile (α := List Val) argsPath with
+      | .error e, _ | _, .error e =>
+          IO.eprintln e
+          return 2
+      | .ok prog, .ok argVals =>
+          let checked := checkProgram prog
+          let outcome := evalFuncCall fuel prog emptyFfi emptyWorld [] fnName argVals
+          let out := Json.mkObj [
+            ("checked", toJson checked),
+            ("outcome", toJson outcome)
+          ]
+          IO.println out.compress
+          return 0
+  | ["eval", progPath, fnName, argsPath, fuelStr] =>
+      match fuelStr.toNat? with
+      | none =>
+          IO.eprintln s!"invalid fuel: {fuelStr}"
+          return 2
+      | some fuel =>
+          match ← parseJsonFile (α := Program) progPath, ← parseJsonFile (α := List Val) argsPath with
+          | .error e, _ | _, .error e =>
+              IO.eprintln e
+              return 2
+          | .ok prog, .ok argVals =>
+              let checked := checkProgram prog
+              let outcome := evalFuncCall fuel prog emptyFfi emptyWorld [] fnName argVals
+              let out := Json.mkObj [
+                ("checked", toJson checked),
+                ("outcome", toJson outcome)
+              ]
+              IO.println out.compress
+              return 0
+  | ["batch", batchPath] =>
+      match ← parseJsonFile (α := Array BatchReq) batchPath with
+      | .error e =>
+          IO.eprintln e
+          return 2
+      | .ok reqs =>
+          match reqs.mapM runBatchReq with
+          | .error e =>
+              IO.eprintln e
+              return 2
+          | .ok resps =>
+              IO.println (Json.arr resps).compress
+              return 0
+  | _ =>
+      IO.eprintln "Usage: Main.lean [self-test | check <prog.json> | eval <prog.json> <fn> <args.json> [fuel] | batch <batch.json>]"
+      return 2
