@@ -283,7 +283,7 @@ Lean と SoundTS の差分が現れるのは、「実行時の値 `x` に依存�
 - 自動 PBT の役割（反例探索）: 型の構造から境界値やランダムな入力 `x` を自動生成し、条件式や `law` が成り立つかを確かめる。`AuthorizedTask` やソート済み配列のように単純ランダム生成では条件を満たしにくい `Sealed` 型には、構築ベースの生成器を併用してテストの空振りを防ぐ。
 - 自動ミューテーション検証の役割（原子仮定の裏付けと隠し分岐の排除）: ミューテーション検証は全コードに闇雲にかけるのではなく、「原子仮定（`h_T`・`h_E`・`P`）の信頼性を裏付けるゲート」として配置する。
   - 型・`IntRange`・`trySeal`・ライブラリ合成だけで閉じているコード（アプリの大半）は原子仮定 `h_T` を使わないため、ミューテーション検証自体が不要になる。
-  - 基盤側（`sound-ts` 本体や `@sound-ts/sqlite` などの前提 P・E の裏付け）は、コンパイラ本体および各パッケージの CI がミューテーション検証と差分テストで担保するため、アプリ側のユーザーは再検証しなくて済む。
+  - 基盤側（前提 P・E の裏付け）については、Lean 4 で証明する核自体は数学的証明で担保し、Lean の外側にある TypeScript / V8 の橋渡しコード（AST サブセットチェッカー、`*.sig.ts` 生成器、V8 ランタイム核）はコンパイラ開発 CI の差分テスト・敵対的テストで、下位パッケージ（`@sound-ts/sqlite` 等の `law` や `*.raw.ts`）はパッケージ公開前の CI でミューテーション検証する。アプリ側のユーザーはこれらを再検証しなくて済む。
   - アプリ側で独自に無限ドメインの `law` や `.seal` を書いた狭い箇所（後述の `sound-ts axioms` に `[T]` が出る関数）だけ、検証器が `*.sig.ts` の AST から検査ハーネスを生成し、`*.sound.ts` の実装 AST を 1 箇所ずつ書き換えて流す。もし `if (x === 777777)` のような隠し分岐が混ざっていれば、その改変が生き残るため機械的に検出できる。
 
 ### `law` の仮定（前提条件）による空虚なテストの防止
@@ -361,12 +361,19 @@ theorem soundts_compiler_soundness
 $ sound-ts axioms src/task.sound.ts
 Trusted assumptions (axioms) used by src/task.sound.ts:
   [P] Mini-TS + tsc --strict + Node.js (V8)
-  [T] AtomicPBTMutation: AuthorizedTask (1 sealed predicate)
+  [T] AtomicPBTMutation: none (trySeal / types only)
   [E] External: none (pure / DI via TaskRepo)
+  [W] Mutant waivers: none
+
+$ sound-ts axioms src/codec.sound.ts
+Trusted assumptions (axioms) used by src/codec.sound.ts:
+  [P] Mini-TS + tsc --strict + Node.js (V8)
+  [T] AtomicPBTMutation: roundTripLaw, SortedList.seal
+  [E] External: none
   [W] Mutant waivers: none
 ```
 
-純粋な型・ユニオン・ジェネリクス・`IntRange` だけで書かれたモジュールでは `[T]` も `[E]` も `[W]` も空になり、追加仮定ゼロ・ミューテーション対象ゼロであることが一目で分かる。
+冒頭の `task.sound.ts` のように型・ユニオン・`IntRange`・実行時検査つきの `.trySeal` だけで書かれたモジュールでは `[T]` も `[E]` も `[W]` も空になり、追加仮定ゼロ・ミューテーション対象ゼロであることが一目で分かる。独自に無限ドメインの `law` や実行時検査を省く `.seal` を書いた関数（`codec.sound.ts` 等）にだけ `[T]` が現れ、そこだけが `sound-ts verify` のミューテーション対象になる。
 
 
 ## 信頼境界：何を信頼すると何が証明されるか
@@ -389,14 +396,15 @@ Trusted assumptions (axioms) used by src/task.sound.ts:
    - `Sealed` 型の値は定義モジュールの検査を通らずに外部やスプレッド構文から偽造されない。
    - `Effect` を返す関数は、接続先の生 JavaScript（`external`）がどんな例外を投げたり壊れたオブジェクトを返したりしてもプロセスを落とさず、必ず型通りの `Result<Ok, Err>` に収束する。また `race` や `all` の失敗で中断が起きても `bracket` の解放処理を実行し、野良タスクを残さず終了する。
 
-2. 前提 P + S だけで証明されること（型と有限検査で閉じた仕様）
+2. 前提 P + S だけで証明されること（型・実行時検査・有限検査で閉じた仕様）
    テスト仮定（T）を一切使わず、前提 P と S の 2 つだけで次が 100% 証明される。
    - ユニオン型と絞り込みで表された状態遷移や呼び出し条件（例：`OpenTask` 以外をアーカイブ対象に渡せないこと、`repo.save` を通らずに `Saved<ArchivedTask>` を返せないこと）。
+   - `.trySeal` を経由する `Sealed` 条件（例：冒頭の `AuthorizedTask` は実行時に `actor.userId === task.ownerId` を検査して封印するため、テスト仮定 T が入らない）。
    - ジェネリクスのパラメトリシティから導かれる不変性（例：`renameTask<Id, Owner>` が `id` と `ownerId` を別値に書き換えないこと）。
    - パターン数が有限個の型に対する条件や `law`（全入力パターンを網羅実行して確認できるため、サンプリングの仮定が入らない）。
 
 3. 前提 P + S + T で証明されること（無限ドメインの純粋仕様と隠し分岐の不在）
-   任意の文字列・数値範囲・配列など無限通りの入力を持つ `Sealed` 条件（例：`AuthorizedTask` やソート済み条件）や複数関数の `law`（例：`encode` と `decode` の往復一致）については、前提 P・S に前提 T を加えることで、実装がその条件を満たし、かつ `*.sig.ts` に現れない余計な分岐を含まないことが保証される。
+   任意の文字列・数値範囲・配列など無限通りの入力に対して実行時検査を省く `.seal`（例：`sort(xs)` が構築する `SortedList`）や、複数関数の `law`（例：`encode` と `decode` の往復一致）については、前提 P・S に前提 T を加えることで、実装がその条件を満たし、かつ `*.sig.ts` に現れない余計な分岐を含まないことが保証される。
 
 4. 前提 P + S + T + E で証明されること（I/O を含むシステム全体の仕様）
    DB や HTTP など外界とやり取りするワークフロー（冒頭の `archiveTaskById` など）については、下位パッケージの `*.sig.ts` に刻印された `External`（前提 E）とインメモリ検証付きの `law` の上に合成することで、全体の振る舞いが仕様通りであることが保証される。アプリケーション自身の `*.sig.ts` に新たな `External` が現れていなければ、前提 E として信頼すべき対象は下位パッケージの薄いアダプタ層だけに限定される。
