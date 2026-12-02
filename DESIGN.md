@@ -143,11 +143,12 @@ SoundTS は TypeScript の型チェッカーを Lean で丸ごと作り直すこ
 
 さらに、ソースコード上に `any` や `as` を 1 文字も書かなくても、`tsc --strict` には標準ライブラリや部分型規則に由来する型破壊の抜け道が残っている。そこで SoundTS はブラックリストで危険構文を列挙するのではなく、**Lean 側の宣言的ホワイトリスト（`MiniTsSpec.lean` → `Elaborate.lean`）で「受け入れる構文・型・スコープだけを受理し、それ以外はすべて fail-closed で拒否する」方式** を採る。その結果、`*.sound.ts` では次が漏れなく遮断される。
 
-- 明示的・暗黙的な型回避：`any`、`as`、旧式キャスト `<T>x`、非 null アサーション `x!`、ユーザー定義型ガード `x is T`、関数オーバーロード宣言、および許可スコープ外の `lib.d.ts`・アンビエント API（`Array.isArray`、`JSON.parse`、`Function`、`Object.*`、`Math.random`、`Date`、`eval`、`fetch`、`globalThis` 等は明示スコープ外として自動的に拒否される）。
-- 非停止と例外：未捕捉の `throw`、すべての反復構文（`for` / `for...of` / `for...in` / `while` / `do...while` — 反復は `readonly T[]` の許可メソッドと `repeat` のみに限定する）、一般再帰、モジュール間の循環 `import`、および無名不動点コンビネータを作れる反変自己適用型（型定義には厳密正値性を要求する）。
-- 状態変化とリフレクション：`let` / `var` や再代入、`readonly` のないオブジェクト型・配列型（`*.sound.ts` ではすべてのプロパティと配列に `readonly` を必須とし、破壊的変更の大部分を `tsc --strict` で封じる）、`class`・`enum`・`async`/`await`・`new`・`this`・getter/setter・`/g`/`/y` 正規表現・`try`/`catch`/`finally`・実行時リフレクション（`typeof`、`in` 等）。
-- 構造的部分型の抜け道：オブジェクト辞書に対する任意文字列の添字参照（`ReadonlyMap` 相当を使う）、幅部分型を介したオプショナルプロパティや `in` による絞り込み、およびメソッド記法 `{ fn(x: T): void }` の双変性（関数プロパティ記法 `readonly fn: (x: T) => void` に限定する）。
-- 界面抽出の単純化：`*.sig.ts` に残る `Sealed` 述語や `law` は公開スコープ（`export` 済み＋`import` 済み＋引数）のみで名前解決するため、同一モジュール内の非 `export` な型・関数の参照は自動的に拒否される。また `Sealed.withSeal` / `Sealed.opaque` の非公開 `seal` 識別子は直接呼び出し位置でしか構文的に受理しない。
+- 明示的・暗黙的な型回避：`any`、`as`、旧式キャスト `<T>x`、非 null アサーション `x!`、ユーザー定義型ガード `x is T`、関数オーバーロード宣言、許可スコープ外の `lib.d.ts`・アンビエント API（`Array.isArray`、`JSON.parse`、`Function`、`Object.*`、`Math.random`、`Date`、`eval`、`fetch`、`globalThis` 等）、プロトタイプ／リフレクションプロパティ（`.constructor`、`.call`、`__proto__`、`.toString` 等）、および宣言済み `ownProps` にない任意プロパティ参照はすべて fail-closed で拒否される。
+- 厳格な `import` 境界：名前付き `import` のみ許可し、値 `import` は `sound-ts`・`*.sound.ts`・`*.raw.ts`（トップレベル `external({ fn })` 内専用）のみに限定する（`node:fs` や任意 npm パッケージの直 `import`、`*.raw.ts` の直接呼び出しを遮断）。
+- 非停止と例外：未捕捉の `throw`、すべての反復構文（`for` / `for...of` / `for...in` / `while` / `do...while` — 反復は `readonly T[]` の許可メソッドと `repeat` のみに限定する）、一般再帰（直接・相互・括弧呼び出し・`const` アロー・高階参照を含む）、モジュール間の循環 `import`、およびすべての再帰型定義（直接・相互循環を型グラフ DAG 検査で一律禁止し、コレクションは `readonly T[]` を用いる）。
+- 状態変化とリフレクション：`let` / `var` や再代入、`readonly` のないオブジェクト型・配列型（`*.sound.ts` ではすべてのプロパティと配列に `readonly` を必須とし、破壊的変更の大部分を `tsc --strict` で封じる）、`class`・`enum`・`async`/`await`・`new`・`this`・getter/setter・`/g`/`/y` 正規表現・`try`/`catch`/`finally`・実行時リフレクション（`typeof`、`in` 等）、および多相型パラメータに対する `===` / `!==`（パラメトリシティ違反）。
+- 構造的部分型の抜け道：オブジェクト辞書に対する任意文字列の添字参照、オプショナルプロパティ・オプショナル引数 `?` およびデフォルト引数（`T | undefined` に統一し幅部分型経由の別型混入を遮断）、およびメソッド記法 `{ fn(x: T): void }` の双変性（関数プロパティ記法 `readonly fn: (x: T) => void` に限定する）。なお生の `ReadonlyMap` / `ReadonlySet` は任意型キーによる参照等価・パラメトリシティ破壊を避けるため組み込みから除外し、必要時に `@sound-ts/std` で `string` キー限定の不変 `StringMap<V>` として提供する。
+- 界面抽出とブランド保護：`*.sig.ts` に残る公開型・関数シグネチャ・`Sealed` 述語・`law` は公開スコープ（`export` 済み＋`import` 済み＋引数）のみで名前解決し、非 `export` 型の漏洩を遮断する。また `Sealed` / `IntRange` の宣言はモジュールトップレベルかつプロジェクト全体で一意なブランド名に限定し、`Sealed.withSeal`・`Sealed.opaque`・`IntRange.seal` は直接呼び出し位置でしか構文的に受理しない（別名代入・分割代入による回避を禁止）。
 
 これらを塞いだ Mini-TS の上で `tsc --strict` を通すことで、純粋関数が有限ステップで停止し、型通りの値を返す全域関数として振る舞う前提を整える。
 
@@ -211,19 +212,21 @@ export function calcTotal(p: Price, q: Qty, fee: Price): OrderTotal {
 
 言語コアを小さく保つため、`sound-ts` パッケージが直接提供する機能は、コンパイラと検証器が特別扱いしなければならないものだけに絞る。
 
-1. `Sealed(name, predicate)` / `Sealed.opaque<T>(name)` / `Sealed.withSeal(name, predicate)`
-   ユニオン型では列挙できない条件（`n !== 0`、`actor.userId === task.ownerId`、ソート済み配列など）や「特定モジュールを通過した事実」（`AuthenticatedActor`、`Saved<T>`）に偽造できない型名を付ける。スプレッド構文 `{ ...proof, ... }` によるブランド偽造を防ぐ型パラメータなしの `private` マーカーと、複数の `Sealed` を交差しても `never` に潰れないマップ型ブランドを分離して定義する。
+1. `Sealed(name, predicate)` / `Sealed.opaque(name)` / `Sealed.withSeal(name, predicate)`
+   ユニオン型では列挙できない条件（`n !== 0`、`actor.userId === task.ownerId`、ソート済み配列など）や「特定モジュールを通過した事実」（`AuthenticatedActor`、`Saved<T>`）に偽造できない型名を付ける。スプレッド構文 `{ ...proof, ... }` によるブランド偽造を防ぐ非分配の `private` マーカー（`[Extract<T, object>] extends [never]` によりユニオン型でも欠落しない）と、複数の `Sealed` を交差しても `never` に潰れないマップ型ブランドを分離して定義し、実行時にもディープクローン凍結して事後ミューテーション（TOCTOU）を防ぐ。
    外部モジュール（通常の `.ts` を含む）から無検査 `.seal` を偽造できないよう、`trySeal` と `seal` の能力を次の 3 パターンで分離する。
    - `Sealed(name, predicate)`: 公開オブジェクトに実行時検査つきの `.trySeal(x)` のみを持つ（`.seal` 自体が存在しないため `[T]` ゼロ。例：`AuthorizedTask`）。
-   - `Sealed.opaque<T>(name)`: 述語なし・`.trySeal` なしで、モジュール非公開の `seal` 関数だけを返し、型だけを `export` する（「そのモジュールを通過したこと自体が証明」なので `[T]` ゼロ。例：`AuthenticatedActor`、`Saved<T>`）。
+   - `Sealed.opaque(name)`: 述語なし・`.trySeal` なしで、モジュール非公開のジェネリック `seal<T>(value: T): SealedValue<Name, T>` を持つシーラーだけを返し、型だけを `export type Saved<T> = SealedValue<"Saved", T>` のように公開する（単相・ジェネリックの両方を 1 形式で書け、「そのモジュールを通過したこと自体が証明」なので `[T]` ゼロ）。
    - `Sealed.withSeal(name, predicate)`: `{ brand, seal }` を返し、`.trySeal` のみを持つ `brand` を `export`、無検査の `seal` 関数はモジュール非公開のまま保持する（`seal` の `export` や外部への漏洩は静的禁止。例：`sort(xs)` が構築する `SortedList`）。このパターンで無検査 `seal` を使った関数だけが `[T]` として自動 PBT・ミューテーション検証の対象になる。
 2. `IntRange(name, min, max)`
    `Sealed` のうち整数区間を表す組み込みファクトリ。`*.sound.ts` 内の `.seal(expr)` についてはテスト仮定に頼らず、Lean の静的区間解析で範囲内・非オーバーフローを証明する。
-3. `law(fn)`
-   複数の関数にまたがる約束事（`encode` と `decode` の往復一致、DB に `insert` した直後の `get` など）を宣言するプリミティブ。実行時には何もしないが `*.sig.ts` に出力され、自動検証の判定基準になる（有限ドメインなら `[T]` ゼロで網羅検証、無限ドメインなら `[T]` として自動 PBT・ミューテーション検証）。
-4. `external`・`runEffect`・5 基底 `Effect<Ok, Err>`
+3. `Decode`（パラメトリシティ安全な宣言的 `Decoder<out T>`）
+   `*.sound.ts` 内で `typeof` や `unknown` 検査関数を許すと `<T>(x: T)` から `T <: unknown` 経由でパラメトリシティが崩壊する。そのため `Decoder<out T>` を呼び出し可能メソッドを持たない不透明なスキーマ記述データ（`Decode.string` / `number` / `boolean` / `undefined` / `null` / `literal` / `array` / `object` / `union` / `sealed`）として定義し、実行経路を `external({ decode })`・具象 `string` 入力の `Decode.parseJson(decoder, text)`・および外側 `.ts` 専用の `runDecoder(decoder, raw)` の 3 つだけに限定する。
+4. `law(fn)`
+   複数の関数にまたがる約束事（`encode` と `decode` の往復一致、DB に `insert` した直後の `get` など）を宣言するプリミティブ。実行時には何もしないが `*.sig.ts` に出力され、自動検証の判定基準になる（有限ドメイン（要素数 $\le 1024$）なら `[T]` ゼロで網羅検証、それ以外の無限・巨大ドメインなら `[T]` として自動 PBT・ミューテーション検証）。
+5. `external`・`runEffect` / `runEffectWithSignal`・5 基底 `Effect<out Ok, out Err>`
    外界との唯一の入出力境界と構造化並行性の核。
-5. Mini-TS の禁止構文上ユーザーコードでは書けない基盤プリミティブ
+6. Mini-TS の禁止構文上ユーザーコードでは書けない基盤プリミティブ
    構造的等価比較の `deepEqual`、配列確保なしに数値回数を回す有界反復 `repeat(n, init, step)`、および検証時に実時間待機せず仮想時間で動かせるタイマー `sleep` / `timeout`。
 
 これら以外の `Option<T>`（ジェネリクスで `Some(undefined)` と `None` が潰れないようタグ付きユニオン `{ kind: "some", value: T } | { kind: "none" }` とする。具象型の `Task | undefined` 自体は普通に使える）、`Result<Ok, Err>`、`SafeInt` 等のレンジ型、`Effect` コンビネータ（`.map`、`.andThen`、`retry`、`Effect.gen`）、HTTP や DB のパッケージはすべてその上の `@sound-ts/std` およびエコシステム側の通常の `*.sound.ts` として実装する。
@@ -344,49 +347,47 @@ SoundTS は「コンパイラ自身が、最小の原子仮定を除いたすべ
 
 ### 最上位の合成定理（最小の原子仮定だけを引数に取る）
 
-仮定を「`VerifyPassed → プログラム全体が仕様を満たす`」のように大きく書いてしまうと、Mini-TS や `Effect` に穴があっても 1 行で通る飾り定理（ズル）になってしまう。これを防ぐため、仮定はそれ以上小さくできない「最小の原子部品」まで削り、グローバル `axiom` ではなく最上位定理の引数としてだけ渡す。
+仮定を「`VerifyPassed → プログラム全体が仕様を満たす`」のように大きく書いてしまうと飾り定理（ズル）になり、逆に無限ドメインのミューテーション仮定を任意の述語 `P : Val → Bool` に対して普遍量化（`∀ f P S, ...`）すると数学的に矛盾（`→ False`）してしまう。そこで SoundTS では、仮定をグローバル `axiom` ではなく **個別の `[T]` 項目 1 件ごとの局所仮定 `TestingObligationAdequate`** として定義し、対象プログラム `prog` に現れる `[T]` 項目分だけ束ねた `ProgramTestingAdequate prog` を最上位定理の引数に渡す。
 
 ```lean
-/-- 無限ドメインの単一純粋述語 P に対する最小原子仮定（これだけでは合成も封印も並行性も導けない） -/
-def AtomicPBTMutationAssumption : Prop :=
-  ∀ (f : PureExpr) (τ : Ty) (P : Val → Bool) (S : List Val),
-    PureTotalMiniTS f τ →
-    (∀ x ∈ S, P (evalTotal f x) = true) →
-    (∀ f' ∈ singleMutants f,
-      ¬ ContextuallyEquiv f f' →
-      ∃ x ∈ S, P (evalTotal f' x) = false) →
-    ∀ x, ValHasType x τ → P (evalTotal f x) = true
+/-- 無限ドメインの具体的な 1 項目 (f, P, S) に対する局所テスト仮定 [T] -/
+def TestingObligationAdequate
+    (curMod : ModuleId) (τ outTy : Ty) (f : Expr) (P : Val → Bool) (S : List Val) : Prop :=
+  HasType curMod 0 [τ] f outTy →
+  (∀ x ∈ S, ∃ v, EvalTo [x] f v ∧ P v = true) →
+  (∀ f' ∈ singleMutants f, ¬ ObsEquiv1 τ f f' →
+    ∃ x ∈ S, ∃ v', EvalTo [x] f' v' ∧ P v' = false) →
+  ∀ x : Val, ValHasType x τ → ∃ v, EvalTo [x] f v ∧ P v = true
 
-/-- 最上位合成定理：最小原子仮定だけを引数に受け取り、システム全体の仕様充足を Lean が合成証明する -/
+/-- 最上位合成定理：最小のスコープ済み仮定だけを引数に受け取り、システム全体の仕様充足を Lean が合成証明する -/
 theorem soundts_compiler_soundness
-    (h_tsc : TscConformsToMiniTS)         -- Mini-TS 上で tsc --strict が健全であること
-    (h_T   : AtomicPBTMutationAssumption) -- 無限ドメイン単一述語の PBT＋ミューテーション仮定
-    (h_E   : AtomicExternalDriversValid)  -- 個別 *.raw.ts の単体仕様＋AbortSignal 応答性
-    (prog : Program) (sig : Signature)
-    (h_check  : SoundTsStaticCheck prog sig)
+    (h_tsc : TscConformsToMiniTS tsc)         -- Mini-TS 上で tsc --strict が健全であること
+    (h_T   : ProgramTestingAdequate prog)     -- prog 中の具体的 [T] 項目ごとの局所テスト仮定
+    (h_E   : AtomicExternalDriversValid world sig) -- 個別 *.raw.ts の単体仕様＋AbortSignal 応答性
+    (h_check  : SoundTsStaticCheck tsc prog sig)
     (h_verify : SoundTsVerify prog sig) :
-    ProgramSatisfiesSignature prog sig
+    ProgramSatisfiesSignature world prog sig
 ```
 
-この構造には 3 つの利点がある。第 1 に、土台の 5 定理は `h_T` も `h_E` も引数に取らないため、土台側に仮定が紛れ込むのを Lean の型システム自体が防ぐ。第 2 に、`AtomicPBTMutationAssumption` は前提として `PureTotalMiniTS`（停止・純粋）と `¬ ContextuallyEquiv`（等価除外の正当性）を要求するため、土台の証明をサボるとそもそも呼び出せない。第 3 に、同じ形の命題を有限型に絞ったバージョンは `h_T` なしで 5 番目の定理として証明されるため、無限領域に広げた差分だけが本当に仮定として残ることが明確になる。
+この構造には 4 つの利点がある。第 1 に、土台の 5 定理は `h_T` も `h_E` も引数に取らないため、土台側に仮定が紛れ込むのを Lean の型システム自体が防ぐ。第 2 に、`[T]` と `[E]` が空のモジュールでは `soundts_pure_type_closed_zero_T` により `h_T`・`h_E` を一切渡さずに完全健全性が証明される。第 3 に、同じ形の命題を有限型に絞ったバージョンは `testingObligation_holds_for_finite_without_assumption` として仮定ゼロで証明される。第 4 に、具体例 `codecModuleProgram` に対して `ProgramTestingAdequate codecModuleProgram` 自体を無仮定で証明する非矛盾性定理（`codecModule_testingHypotheses_consistent`）により、仮定が `False` に潰れていないことが Lean 上で機械保証される。
 
 ### `sound-ts axioms` による使用仮定の可視化
 
-実際の開発では、Lean の `#print axioms` と同じ体験として `sound-ts axioms` コマンドを提供する。対象モジュールまたはアプリ全体が実際に依存している最小原子仮定の一覧をそのまま出力し、ユーザーに「信じるべき仮定はこれだけであり、それ以外はコンパイラが証明済みである」ことを明示する。
+実際の開発では、Lean の `#print axioms` と同じ体験として `sound-ts axioms` コマンドを提供する。対象モジュールとその import 先（推移閉包）が実際に依存している最小原子仮定の一覧を出力し、ユーザーに「信じるべき仮定はこれだけであり、それ以外はコンパイラが証明済みである」ことを明示する（チェック失敗時は非 0 終了）。
 
 ```text
 $ sound-ts axioms src/task.sound.ts
 Trusted assumptions (axioms) used by src/task.sound.ts:
-  [P] Mini-TS + tsc --strict + Node.js (V8)
-  [T] AtomicPBTMutation: none (trySeal / types only)
-  [E] External: none (pure / DI via TaskRepo)
+  [P] Mini-TS + tsc --strict + Node.js 26 (V8)
+  [T] ScopedPBTMutation: none (trySeal / types only)
+  [E] External: none
   [W] Mutant waivers: none
 
 $ sound-ts axioms src/codec.sound.ts
 Trusted assumptions (axioms) used by src/codec.sound.ts:
-  [P] Mini-TS + tsc --strict + Node.js (V8)
-  [T] AtomicPBTMutation: roundTripLaw, SortedList.seal
-  [E] External: none
+  [P] Mini-TS + tsc --strict + Node.js 26 (V8)
+  [T] ScopedPBTMutation: SortedList.seal, roundTripLaw
+  [E] External: sqlite.insertRow
   [W] Mutant waivers: none
 ```
 
@@ -442,6 +443,6 @@ Trusted assumptions (axioms) used by src/codec.sound.ts:
 実装は次の 4 段階で進める。
 
 1. （完了：`formal/`）Lean 4 で、Mini-TS の定義（構文・モジュール ID 付き型規則・53-bit 区間算術・5 基底 `Effect`）と、土台の 5 定理および最小原子仮定を引数に取る最上位合成定理 `soundts_compiler_soundness`（`sorry` なし・カスタム `axiom` なし）を実装・証明する。
-2. （完了：`formal/SoundTs/Kernel/`・`packages/sound-ts/`）Lean 側のホワイトリスト Elaboration・53-bit 区間検査・`*.sig.ts` 生成・`axioms` 算出・`grammar` 出力・`Effect` 差分オラクルを統合した `sound-ts-kernel` と、TypeScript 側の汎用 AST ダンプブリッジ（`tsc --strict` による `*.sound.ts` ↔ `*.sig.ts` 双方向型一致検証付き）・透明 5 基底 `Effect` AST ランタイムを実装する。
+2. （完了：`formal/SoundTs/Kernel/`・`packages/sound-ts/`）Lean 側のホワイトリスト Elaboration（統一 `CoreExpr` / `CoreType` IR への変換）・53-bit 区間検査・型/値/モジュール DAG 検査・信頼境界ハードニング・`*.sig.ts` 生成・推移的 `axioms` 算出・`grammar` 出力・`Effect` 差分オラクルを統合した `sound-ts-kernel` と、TypeScript 側の極薄汎用 AST ダンプブリッジ（`tsc --strict` による値＋公開型の双方向 `*.sound.ts` ↔ `*.sig.ts` 一致検証付き）・透明 5 基底 `Effect` / `Decode` / `Sealed` 最小ランタイムを実装する。
 3. `axioms` で `[T]` が発生する関数に絞って、Lean の `CoreExpr` 上での有限列挙・ミュータント生成・局所等価判定（`isProvablyEquiv`）と V8 インメモリ実行器を組み合わせた `verify` コマンド（空虚な `law` の禁止、`*.sig.ts` 露出型の免除）を実装する。
 4. `@sound-ts/std`、`@sound-ts/sqlite`（`:memory:` 検証実装付き）、`@sound-ts/http` をこの仕組みの上で実装し、実際の Web サーバを書いて記述量とレビュー体験を確かめる。

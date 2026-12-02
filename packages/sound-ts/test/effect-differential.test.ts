@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { invokeKernel } from "../src/bridge.ts";
-import { Effect, external, runEffect } from "../src/runtime.ts";
+import { Decode, Effect, external, runEffect, runEffectWithSignal } from "../src/runtime.ts";
 
 interface EffectOracleRes {
   readonly effectOracle: {
@@ -53,7 +53,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
       fn: () => {
         throw Object.create(null);
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const res1 = await runEffect(nullThrowExt());
@@ -71,7 +71,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
             },
           },
         ),
-      decode: (v) => (typeof v === "object" && v !== null ? v : undefined),
+      decode: Decode.object({ safe: Decode.string }),
       onError: (e) => e.message,
     });
     const res2 = await runEffect(proxyExt());
@@ -80,7 +80,6 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
   });
 
   it("differential: failed acquire runs release 0 times (matches Lean effectOracle)", async () => {
-    // 1. Query Lean's proved state machine oracle
     const lean = invokeKernel<EffectOracleRes>({
       effectOracle: {
         req: {
@@ -107,7 +106,6 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
     assert.deepEqual(lean.releaseCount, [[42, 0]]);
     assert.equal(lean.balanced, true);
 
-    // 2. Run identical scenario on V8 runtime
     let v8Acquires = 0;
     let v8Releases = 0;
     const dbOpen = external({
@@ -115,7 +113,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
       fn: async () => {
         throw new Error("ECONNREFUSED");
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const v8Res = await runEffect(
@@ -143,7 +141,6 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
   });
 
   it("differential: race cancels bracket mid-use while release runs nested race without deadlock (matches Lean)", async () => {
-    // 1. Lean proved oracle under multiple adversarial schedules
     const scheduleCases: readonly (readonly [readonly number[], string])[] = [
       [[0], "fast_winner"],
       [[1], "slow"],
@@ -189,8 +186,6 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
       assert.equal(lean.balanced, true);
     }
 
-    // 2. Identical scenario on V8 runtime: verifies acquire=1, release=1, exitCase="cancelled",
-    //    AND nested race inside release aborts `close.slowConn` cleanly before `race` returns!
     let v8Acquires = 0;
     let v8Releases = 0;
     let observedExitKind = "";
@@ -202,7 +197,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         await delayWithAbort(25, sig);
         return "fast_winner";
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const dbOpen = external({
@@ -212,7 +207,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         v8Acquires += 1;
         return "conn";
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const dbSlowQuery = external({
@@ -221,7 +216,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         await delayWithAbort(200, sig);
         return "slow";
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const closeTimeout = external({
@@ -230,7 +225,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         await delayWithAbort(10, sig);
         return "timeout_done";
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
     const closeSlowConn = external({
@@ -244,7 +239,7 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
           throw err;
         }
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
 
@@ -254,84 +249,207 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         Effect.bracket(
           dbOpen(),
           () => dbSlowQuery(),
-          (_res, exit) => {
+          (_r, exit) => {
+            v8Releases += 1;
             observedExitKind = exit.kind;
             return Effect.fold(
               Effect.race([closeTimeout(), closeSlowConn()]),
-              () => {
-                v8Releases += 1;
-                return Effect.ok(undefined);
-              },
-              (e) => {
-                v8Releases += 1;
-                return Effect.err(e);
-              },
+              () => Effect.ok(undefined),
+              (e) => Effect.err(e),
             );
           },
         ),
       ]),
     );
 
-    assert.equal(v8Res.ok, true);
-    assert.equal(v8Res.value, "fast_winner");
+    assert.deepEqual(v8Res, { ok: true, value: "fast_winner" });
     assert.equal(v8Acquires, 1);
     assert.equal(v8Releases, 1);
     assert.equal(observedExitKind, "cancelled");
-    assert.equal(slowConnAborted, true, "Nested race inside release must abort losing slowConn");
+    assert.equal(slowConnAborted, true);
   });
 
-  it("differential: Effect.all cancels peers on failure and returns deterministic first error (matches Lean)", async () => {
+  it("differential: bracket cancelled in use with release returning err surfaces release error (exact Effect.lean match)", async () => {
     const lean = invokeKernel<EffectOracleRes>({
       effectOracle: {
         req: {
           prog: {
             kind: "all",
             effs: [
-              { kind: "ext", extId: "e1", arg: "1" },
-              { kind: "ext", extId: "e2", arg: "2" },
+              {
+                kind: "bracket",
+                rid: 7,
+                acquire: { kind: "pureOk", val: "res" },
+                use: { kind: "ext", extId: "slow.use", arg: "u" },
+                release: { kind: "pureErr", err: "release_failed" },
+              },
+              { kind: "ext", extId: "fast.fail", arg: "f" },
             ],
           },
           world: [
-            { extId: "e1", normalLatency: 1, abortLatency: 1, throwsError: true, payload: "err_first", abortMessage: "aborted" },
-            { extId: "e2", normalLatency: 5, abortLatency: 1, throwsError: true, payload: "err_second", abortMessage: "aborted" },
+            { extId: "slow.use", normalLatency: 10, abortLatency: 1, throwsError: false, payload: "ok", abortMessage: "aborted" },
+            { extId: "fast.fail", normalLatency: 2, abortLatency: 1, throwsError: true, payload: "fast_err", abortMessage: "aborted" },
           ],
-          schedule: [0, 1],
-          maxSteps: 100,
+          schedule: [0, 1, 1, 0],
+          maxSteps: 200,
         },
       },
     }).effectOracle.res;
 
     assert.equal(lean.converged, true);
     assert.equal(lean.outcomeKind, "err");
-    assert.equal(lean.outcomeValue, "err_first");
+    // Child 0 (bracket) returns `release_failed`, and `all` returns first error by index (0 < 1)
+    assert.equal(lean.outcomeValue, "release_failed");
+    assert.equal(lean.balanced, true);
 
-    let e2Aborted = false;
-    const e1 = external({
-      name: "e1",
-      fn: async () => {
-        throw new Error("err_first");
-      },
-      decode: (v) => (typeof v === "string" ? v : undefined),
-      onError: (e) => e.message,
-    });
-    const e2 = external({
-      name: "e2",
+    const slowUse = external({
+      name: "slow.use",
       fn: async (sig) => {
-        try {
-          await delayWithAbort(100, sig);
-          return "ok";
-        } catch (err) {
-          if (sig.aborted) e2Aborted = true;
-          throw err;
-        }
+        await delayWithAbort(200, sig);
+        return "ok";
       },
-      decode: (v) => (typeof v === "string" ? v : undefined),
+      decode: Decode.string,
       onError: (e) => e.message,
     });
+    const fastFail = external({
+      name: "fast.fail",
+      fn: async (sig) => {
+        await delayWithAbort(10, sig);
+        throw new Error("fast_err");
+      },
+      decode: Decode.string,
+      onError: (e) => e.message,
+    });
+    const v8Res = await runEffect(
+      Effect.all([
+        Effect.bracket(
+          Effect.ok("res"),
+          () => slowUse(),
+          () => Effect.err("release_failed"),
+        ),
+        fastFail(),
+      ]),
+    );
+    assert.deepEqual(v8Res, { ok: false, error: "release_failed" });
+  });
 
-    const v8Res = await runEffect(Effect.all([e1(), e2()]));
-    assert.equal(v8Res.ok, false);
-    assert.equal(v8Res.error, lean.outcomeValue);
-    assert.equal(e2Aborted, true);
+  it("differential: bracket skips use on abort after acquire & returns cancelled when outer aborted during release", async () => {
+    const ctrl = new AbortController();
+    let useCalled = false;
+    let releaseExit = "";
+    const acquireAndAbort = external({
+      name: "acq.abort",
+      fn: async () => {
+        ctrl.abort();
+        return "res";
+      },
+      decode: Decode.string,
+      onError: (e) => e.message,
+    });
+    const out1 = await runEffectWithSignal(
+      Effect.bracket(
+        acquireAndAbort(),
+        () => {
+          useCalled = true;
+          return Effect.ok("used");
+        },
+        (_r, exit) => {
+          releaseExit = exit.kind;
+          return Effect.ok(undefined);
+        },
+      ),
+      ctrl.signal,
+    );
+    assert.equal(out1.kind, "cancelled");
+    assert.equal(useCalled, false);
+    assert.equal(releaseExit, "");
+
+    // Now test abort flipping AFTER acquire succeeded (during release): must return cancelled!
+    const ctrl2 = new AbortController();
+    let relCalled = false;
+    const out2 = await runEffectWithSignal(
+      Effect.bracket(
+        Effect.ok("res"),
+        () => Effect.ok("used"),
+        () => {
+          relCalled = true;
+          ctrl2.abort();
+          return Effect.ok(undefined);
+        },
+      ),
+      ctrl2.signal,
+    );
+    assert.equal(relCalled, true);
+    assert.equal(out2.kind, "cancelled");
+
+    // Pre-aborted signal into Effect.gen must not execute generator body!
+    let genRan = false;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const out3 = await runEffectWithSignal(
+      Effect.gen(function* () {
+        genRan = true;
+        return yield* Effect.ok("never");
+      }),
+      preAborted.signal,
+    );
+    assert.equal(genRan, false);
+    assert.equal(out3.kind, "cancelled");
+  });
+
+  it("differential: all fails fast, cancels sibling, waits for sibling release, and returns deterministic first error", async () => {
+    let siblingReleased = false;
+    const fastFail = external({
+      name: "job.fail",
+      fn: async (sig) => {
+        await delayWithAbort(10, sig);
+        throw new Error("boom");
+      },
+      decode: Decode.string,
+      onError: (e) => e.message,
+    });
+    const slowWork = external({
+      name: "job.slow",
+      fn: async (sig) => {
+        await delayWithAbort(200, sig);
+        return "done";
+      },
+      decode: Decode.string,
+      onError: (e) => e.message,
+    });
+    const res = await runEffect(
+      Effect.all([
+        fastFail(),
+        Effect.bracket(
+          Effect.ok("handle"),
+          () => slowWork(),
+          () => {
+            siblingReleased = true;
+            return Effect.ok(undefined);
+          },
+        ),
+      ]),
+    );
+    assert.deepEqual(res, { ok: false, error: "boom" });
+    assert.equal(siblingReleased, true);
+  });
+
+  it("Effect.gen executes monadic sequence and short-circuits cleanly on Effect.err", async () => {
+    const okEff = Effect.gen(function* () {
+      const a = yield* Effect.ok(20);
+      const b = yield* Effect.ok(22);
+      return a + b;
+    });
+    assert.deepEqual(await runEffect(okEff), { ok: true, value: 42 });
+
+    let reachedAfterErr = false;
+    const errEff = Effect.gen(function* () {
+      const a = yield* Effect.ok(1);
+      const _b = yield* Effect.err("stop_here" as const);
+      reachedAfterErr = true;
+      return a;
+    });
+    assert.deepEqual(await runEffect(errEff), { ok: false, error: "stop_here" });
+    assert.equal(reachedAfterErr, false);
   });
 });

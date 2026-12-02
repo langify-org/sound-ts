@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // SoundTS CLI (`sound-ts check`, `sound-ts axioms`, `sound-ts grammar`)
-// Thin frontend over Lean `sound-ts-kernel` + `tsc --strict` (including mutual `*.sound.ts` <-> `*.sig.ts` verification).
+// Thin frontend over Lean `sound-ts-kernel` + `tsc --strict` (including mutual `*.sound.ts` <-> `*.sig.ts`
+// value AND exported-type equivalence verification).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -43,7 +44,12 @@ export function collectTsFiles(targets: readonly string[]): string[] {
         if (entry === "node_modules" || entry === ".lake" || entry === "dist") continue;
         visit(path.join(abs, entry));
       }
-    } else if (abs.endsWith(".ts") && !abs.endsWith(".sig.ts") && !abs.endsWith(".d.ts")) {
+    } else if (
+      abs.endsWith(".ts") &&
+      !abs.endsWith(".sig.ts") &&
+      !abs.endsWith(".raw.ts") &&
+      !abs.endsWith(".d.ts")
+    ) {
       out.push(abs);
     }
   }
@@ -63,7 +69,8 @@ function formatTscDiagnostics(diags: readonly ts.Diagnostic[]): string[] {
 }
 
 /** In-memory `tsc --strict` cross-check proving that every generated `*.sig.ts` has the
-    EXACT same exported value surface as its `*.sound.ts` (excluding `__External_*` stamps). */
+    EXACT same exported value surface AND exported type/interface definitions as its `*.sound.ts`
+    (excluding `__External_*` stamps), with direct assignability diagnostics naming mismatched symbols. */
 export function verifySigEquivalenceInMemory(
   sigFiles: readonly GeneratedSigIR[],
   compilerOptions: ts.CompilerOptions,
@@ -81,16 +88,22 @@ export function verifySigEquivalenceInMemory(
     const harnessPath = path.join(path.dirname(sig.sigFilePath), `__soundts_sig_equiv_${i}.ts`);
     const implRel = `./${path.basename(sig.sourceFilePath)}`;
     const sigRel = `./${path.basename(sig.sigFilePath)}`;
-    const harness = [
+    const lines: string[] = [
       `import type * as Impl from ${JSON.stringify(implRel)};`,
       `import type * as Sig from ${JSON.stringify(sigRel)};`,
       `type CleanSig = Omit<typeof Sig, \`__External_\${string}\`>;`,
-      `type CheckImplSubSig = typeof Impl extends CleanSig ? true : false;`,
-      `type CheckSigSubImpl = CleanSig extends typeof Impl ? true : false;`,
-      `export const _ok1: CheckImplSubSig = true;`,
-      `export const _ok2: CheckSigSubImpl = true;`,
-    ].join("\n");
-    virtualFiles.set(harnessPath, harness);
+      `export const _valImplToSig = (x: typeof Impl): CleanSig => x;`,
+      `export const _valSigToImpl = (x: CleanSig): typeof Impl => x;`,
+    ];
+    for (let tIdx = 0; tIdx < sig.exportedTypes.length; tIdx += 1) {
+      const et = sig.exportedTypes[tIdx]!;
+      const decl = et.typeParamDecl;
+      const args = et.typeParamArgs;
+      lines.push(
+        `export const _ty_${tIdx} = ${decl}(a: Impl.${et.name}${args}, b: Sig.${et.name}${args}): readonly [Sig.${et.name}${args}, Impl.${et.name}${args}] => [a, b];`,
+      );
+    }
+    virtualFiles.set(harnessPath, lines.join("\n"));
     rootNames.push(harnessPath);
   }
 
@@ -144,8 +157,16 @@ export function runSoundTsCheck(
   const res = rawResp.check.res;
   const kernelDiagnostics: DiagnosticIR[] = [...res.diagnostics];
 
-  if (res.ok) {
-    for (const sig of res.sigFiles) {
+  const tscDiags = formatTscDiagnostics(ts.getPreEmitDiagnostics(program));
+  if (res.ok && tscDiags.length === 0 && (options.verifySigTypes ?? true)) {
+    const equivDiags = verifySigEquivalenceInMemory(res.sigFiles, compilerOptions);
+    tscDiags.push(...equivDiags);
+  }
+
+  // Write/diff `*.sig.ts` ONLY for requested target files after BOTH Lean kernel AND `tsc` equivalence pass!
+  const targetSigFiles = res.sigFiles.filter((s) => s.isTargetFile);
+  if (res.ok && tscDiags.length === 0) {
+    for (const sig of targetSigFiles) {
       if (options.writeSig) {
         fs.writeFileSync(sig.sigFilePath, sig.content, "utf8");
       } else if (options.checkSigDiff) {
@@ -164,17 +185,11 @@ export function runSoundTsCheck(
     }
   }
 
-  const tscDiags = formatTscDiagnostics(ts.getPreEmitDiagnostics(program));
-  if (res.ok && tscDiags.length === 0 && (options.verifySigTypes ?? true)) {
-    const equivDiags = verifySigEquivalenceInMemory(res.sigFiles, compilerOptions);
-    tscDiags.push(...equivDiags);
-  }
-
   return {
     ok: kernelDiagnostics.length === 0 && tscDiags.length === 0,
     kernelDiagnostics,
     tscDiagnostics: tscDiags,
-    sigFiles: res.sigFiles,
+    sigFiles: targetSigFiles,
     axioms: res.axioms,
   };
 }
@@ -195,7 +210,7 @@ export function formatAxioms(mod: ModuleAxiomsIR, displayPath = mod.filePath): s
   return [
     `Trusted assumptions (axioms) used by ${displayPath}:`,
     `  [P] ${mod.platform}`,
-    `  [T] AtomicPBTMutation: ${tStr}`,
+    `  [T] ScopedPBTMutation: ${tStr}`,
     `  [E] External: ${eStr}`,
     `  [W] Mutant waivers: ${wStr}`,
   ].join("\n");
@@ -218,6 +233,13 @@ function main(argv: readonly string[]): void {
   } else if (cmd === "axioms") {
     const targets = rest.filter((a) => !a.startsWith("--"));
     const result = runSoundTsCheck(targets.length > 0 ? targets : ["."]);
+    if (!result.ok) {
+      for (const d of result.kernelDiagnostics) {
+        console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
+      }
+      for (const d of result.tscDiagnostics) console.error(d);
+      process.exit(1);
+    }
     for (const ax of result.axioms) {
       console.log(formatAxioms(ax, path.relative(process.cwd(), ax.filePath)));
     }

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { IntRange, Sealed, deepEqual, repeat } from "../src/runtime.ts";
+import { Decode, IntRange, Sealed, deepEqual, repeat, runDecoder } from "../src/runtime.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runtimePath = path.resolve(__dirname, "../src/runtime.ts");
@@ -40,7 +40,7 @@ function typecheckVirtualProject(files: Record<string, string>): readonly ts.Dia
   }
 }
 
-describe("TypeScript 5.x Sealed / IntRange / *.sig.ts Type PoC (tsc --strict + erasableSyntaxOnly)", () => {
+describe("TypeScript 5.x Sealed / IntRange / Decode / *.sig.ts Type PoC (tsc --strict + erasableSyntaxOnly)", () => {
   it("accepts DESIGN.md task.sound.ts and generated task.sig.ts cleanly with zero diagnostics", () => {
     const diags = typecheckVirtualProject({
       "auth.sig.ts": `
@@ -146,20 +146,32 @@ describe("TypeScript 5.x Sealed / IntRange / *.sig.ts Type PoC (tsc --strict + e
     assert.deepEqual(msgs, []);
   });
 
-  it("blocks spread forgery `{ ...sealed }` via private nominal marker", () => {
-    const diags = typecheckVirtualProject({
+  it("blocks spread forgery `{ ...sealed }` on both plain objects AND union types (`Obj | undefined`)", () => {
+    const diags1 = typecheckVirtualProject({
       "forge.ts": `
         import { Sealed, type Infer } from "sound-ts";
         const Auth = Sealed("Auth", (x: { readonly id: string; readonly ok: boolean }) => x.ok);
         type Auth = Infer<typeof Auth>;
-        function useAuth(a: Auth): string { return a.id; }
-        export function attempt(a: Auth): string {
-          const forged: Auth = { ...a, ok: false };
-          return useAuth(forged);
+        export function attempt(a: Auth): Auth {
+          return { ...a, ok: false };
         }
       `,
     });
-    assert.ok(diags.length > 0, "Expected spread forgery to fail tsc --strict");
+    assert.ok(diags1.length > 0, "Expected spread forgery to fail tsc --strict");
+
+    // Regression: union distribution MUST NOT strip SealedNominalMarker!
+    const diags2 = typecheckVirtualProject({
+      "forge-union.ts": `
+        import { Sealed, type Infer } from "sound-ts";
+        const OptAuth = Sealed("OptAuth", (x: { readonly id: string; readonly ok: boolean } | undefined) => x === undefined || x.ok);
+        type OptAuth = Infer<typeof OptAuth>;
+        export function attemptUnion(a: OptAuth): OptAuth {
+          if (a === undefined) return a;
+          return { ...a, ok: false };
+        }
+      `,
+    });
+    assert.ok(diags2.length > 0, "Expected spread forgery on union SealedValue to fail tsc --strict");
   });
 
   it("allows intersecting multiple Sealed brands without collapsing to never", () => {
@@ -201,17 +213,17 @@ describe("TypeScript 5.x Sealed / IntRange / *.sig.ts Type PoC (tsc --strict + e
     assert.deepEqual(msgs, []);
   });
 
-  it("supports Sealed.opaque for unforgeable module tokens like Saved<T>", () => {
+  it("supports 1-arg Sealed.opaque for generic `Saved<T>` AND monomorphic opaque tokens", () => {
     const diags = typecheckVirtualProject({
       "opaque.ts": `
-        import { Sealed, type Infer } from "sound-ts";
-        const savedSealer = Sealed.opaque<{ readonly id: string }>()("Saved");
-        export type Saved = Infer<typeof savedSealer>;
-        export function saveIt(id: string): Saved {
-          return savedSealer.seal({ id });
+        import { Sealed, type SealedValue } from "sound-ts";
+        const savedSealer = Sealed.opaque("Saved");
+        export type Saved<T> = SealedValue<"Saved", T>;
+        export function saveIt<T>(item: T): Saved<T> {
+          return savedSealer.seal(item);
         }
-        // @ts-expect-error raw object cannot forge opaque Saved token
-        export const forged: Saved = { id: "fake" };
+        // @ts-expect-error raw object cannot forge opaque Saved<T> token
+        export const forged: Saved<{ readonly id: string }> = { id: "fake" };
       `,
     });
     const msgs = diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
@@ -243,16 +255,40 @@ describe("TypeScript 5.x Sealed / IntRange / *.sig.ts Type PoC (tsc --strict + e
     assert.deepEqual(msgs, []);
   });
 
-  it("runtime sanity: IntRange, Sealed, repeat, and deepEqual (+0 === -0)", () => {
+  it("runtime sanity: IntRange, Sealed deep-freeze TOCTOU defense, Decode, repeat, and deepEqual", () => {
     const Price = IntRange("Price", 0, 1_000_000);
     assert.equal(Price.trySeal(500), 500);
     assert.equal(Price.trySeal(-1), undefined);
     assert.equal(Price.trySeal(1.5), undefined);
     assert.throws(() => Price.seal(1_000_001), RangeError);
 
-    const NonEmpty = Sealed("NonEmpty", (s: string) => s.length > 0);
-    assert.equal(NonEmpty.trySeal("hi"), "hi");
-    assert.equal(NonEmpty.trySeal(""), undefined);
+    // TOCTOU defense: mutating the original object after trySeal MUST NOT corrupt the sealed value
+    const Auth = Sealed("Auth", (x: { readonly id: string; readonly ok: boolean }) => x.ok);
+    const mutable = { id: "u1", ok: true };
+    const sealed = Auth.trySeal(mutable);
+    assert.ok(sealed !== undefined);
+    mutable.ok = false;
+    assert.equal(sealed.ok, true);
+    assert.throws(() => {
+      (sealed as { ok: boolean }).ok = false;
+    }, TypeError);
+
+    // Parametricity-safe declarative Decode combinators + parseJson + runDecoder
+    const OrderDec = Decode.object({
+      kind: Decode.literal("order"),
+      price: Decode.sealed(Price, Decode.number),
+      tags: Decode.array(Decode.string),
+    });
+    const okJson = Decode.parseJson(OrderDec, '{"kind":"order","price":500,"tags":["a","b"]}');
+    assert.equal(okJson.ok, true);
+    if (okJson.ok) {
+      assert.equal(okJson.value.price, 500);
+      assert.deepEqual(okJson.value.tags, ["a", "b"]);
+    }
+    const badRange = Decode.parseJson(OrderDec, '{"kind":"order","price":-10,"tags":[]}');
+    assert.equal(badRange.ok, false);
+    const badNan = runDecoder(Decode.number, Number.NaN);
+    assert.equal(badNan.ok, false);
 
     assert.equal(deepEqual(+0, -0), true);
     assert.equal(deepEqual({ a: [1, -0] }, { a: [1, +0] }), true);

@@ -44,8 +44,9 @@ open SoundTs
 #print axioms SoundTs.finite_domain_exhaustive_sound
 #print axioms SoundTs.finite_law_exhaustive_sound
 
--- Layer 2: Top-Level Composition Theorems
-#print axioms SoundTs.atomicPBTMutation_holds_for_finite_without_assumption
+-- Layer 2: Top-Level Composition & Consistency Theorems
+#print axioms SoundTs.testingObligation_holds_for_finite_without_assumption
+#print axioms SoundTs.codecModule_testingHypotheses_consistent
 #print axioms SoundTs.soundts_compiler_soundness
 #print axioms SoundTs.soundts_pure_type_closed_zero_T
 
@@ -151,11 +152,11 @@ theorem codecOracle_conforms : TscConformsToMiniTS codecOracle := by
   exact .pair (.var rfl) (clampMax10_typed "codec.sound.ts")
 
 /-- End-to-end proof that `codecModuleProgram` satisfies its signature via
-    `soundts_compiler_soundness` (requiring ONLY `h_T` for its scoped `[T]` functions,
-    with Pillar 4 automatically proving the `< → <=` mutant equivalent inside `pairR`)! -/
+    `soundts_compiler_soundness` (requiring ONLY scoped `ProgramTestingAdequate codecModuleProgram`
+    for its `[T]` functions, with Pillar 4 automatically proving the `< → <=` mutant equivalent inside `pairR`)! -/
 theorem codecModule_end_to_end
     (world : ResponsiveAdversarialWorld)
-    (h_T : AtomicPBTMutationAssumption) :
+    (h_T : ProgramTestingAdequate codecModuleProgram) :
     ProgramSatisfiesSignature world codecModuleProgram codecModuleSig := by
   have hE : AtomicExternalDriversValid world codecModuleSig := fun _ h => by cases h
   have hcheck : SoundTsStaticCheck codecOracle codecModuleProgram codecModuleSig := by
@@ -178,6 +179,12 @@ theorem codecModule_end_to_end
     codecModuleProgram codecModuleSig
     codecOracle_conforms h_T hE
     hcheck codecModule_verify_passes
+
+/-- Concrete consistency check: instantiating `codecModule_end_to_end` with the unconditionally
+    proved `codecModule_testingHypotheses_consistent` discharges all hypotheses! -/
+theorem codecModule_end_to_end_concrete (world : ResponsiveAdversarialWorld) :
+    ProgramSatisfiesSignature world codecModuleProgram codecModuleSig :=
+  codecModule_end_to_end world codecModule_testingHypotheses_consistent
 
 /-- Negative test 1: Intermediate 53-bit overflow `(10^9 * 10^9) - (10^9 * 10^9)` is rejected
     statically AND produces `EvalResult.overflow` at runtime! -/

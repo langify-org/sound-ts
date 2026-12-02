@@ -1,10 +1,11 @@
 // SoundTS Minimal V8 Runtime Core (zero dependencies, Node.js 26 erasableSyntaxOnly compatible)
-// `Effect<Ok, Err>` is a transparent 5-primitive AST (mirroring formal/SoundTs/Effect.lean)
-// executed by a single interpreter (`interpretEffect`) so scheduling/virtual-time hooks plug in cleanly.
+// `Effect<out Ok, out Err>` is a transparent 5-primitive AST (mirroring formal/SoundTs/Effect.lean)
+// executed by a single interpreter (`interpretEffect`).
 
 declare const SEALED_BRAND: unique symbol;
 declare const RANGE_META: unique symbol;
 declare const EXTERNAL_STAMP: unique symbol;
+declare const DECODER_TAG: unique symbol;
 
 // Nominal private marker prevents `{ ...sealedObj }` spread forgery on object types.
 // `declare class` emits zero JS so it satisfies `erasableSyntaxOnly`.
@@ -16,8 +17,10 @@ type BrandMap<Name extends string> = {
   readonly [SEALED_BRAND]: { readonly [K in Name]: true };
 };
 
+// Non-distributive `[Extract<T, object>] extends [never]` ensures unions like `{ readonly a: number } | undefined`
+// retain `SealedNominalMarker` and cannot be forged via object spread.
 export type SealedValue<Name extends string, T> = T &
-  (T extends object ? SealedNominalMarker : unknown) &
+  ([Extract<T, object>] extends [never] ? unknown : SealedNominalMarker) &
   BrandMap<Name>;
 
 export type IntRangeValue<
@@ -39,9 +42,9 @@ export interface SealedBrand<Name extends string, T> {
   readonly trySeal: (value: T) => SealedValue<Name, T> | undefined;
 }
 
-export interface Sealer<Name extends string, T> {
+export interface OpaqueSealer<Name extends string> {
   readonly name: Name;
-  readonly seal: (value: T) => SealedValue<Name, T>;
+  readonly seal: <T>(value: T) => SealedValue<Name, T>;
 }
 
 export interface IntRangeBrand<
@@ -61,9 +64,50 @@ export type Infer<S> =
     ? IntRangeValue<Name, Min, Max>
     : S extends SealedBrand<infer Name, infer T>
       ? SealedValue<Name, T>
-      : S extends Sealer<infer Name, infer T>
-        ? SealedValue<Name, T>
-        : never;
+      : never;
+
+// --- Deep Freeze / Sanitize Helpers ---
+
+function freezeSealedValue<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === "number") return (Object.is(value, -0) ? 0 : value) as unknown as T;
+  if (typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) throw new TypeError("Cyclic object cannot be sealed");
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return Object.freeze(value.map((el) => freezeSealedValue(el, seen))) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = freezeSealedValue((value as Record<string, unknown>)[key], seen);
+  }
+  return Object.freeze(out) as T;
+}
+
+function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    typeof value === "string" ||
+    typeof value === "bigint"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (typeof value !== "object") return undefined;
+  if (seen.has(value)) throw new TypeError("Cyclic object crossed external boundary");
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return Object.freeze(value.map((el) => sanitizePlain(el, seen)));
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = sanitizePlain((value as Record<string, unknown>)[key], seen);
+  }
+  return Object.freeze(out);
+}
 
 // --- 1. Sealed (3 capability-separated patterns) ---
 
@@ -75,19 +119,19 @@ function makeTryOnlySealed<const Name extends string, T>(
     name,
     predicate,
     trySeal(value: T): SealedValue<Name, T> | undefined {
-      return predicate(value) ? (value as SealedValue<Name, T>) : undefined;
+      const frozen = freezeSealedValue(value);
+      return predicate(frozen) ? (frozen as SealedValue<Name, T>) : undefined;
     },
   });
 }
 
-function makeOpaqueSealed<T>(): <const Name extends string>(name: Name) => Sealer<Name, T> {
-  return <const Name extends string>(name: Name): Sealer<Name, T> =>
-    Object.freeze({
-      name,
-      seal(value: T): SealedValue<Name, T> {
-        return value as SealedValue<Name, T>;
-      },
-    });
+function makeOpaqueSealed<const Name extends string>(name: Name): OpaqueSealer<Name> {
+  return Object.freeze({
+    name,
+    seal<T>(value: T): SealedValue<Name, T> {
+      return freezeSealedValue(value) as SealedValue<Name, T>;
+    },
+  });
 }
 
 function makeWithSeal<const Name extends string, T>(
@@ -98,13 +142,13 @@ function makeWithSeal<const Name extends string, T>(
   return Object.freeze({
     brand,
     seal(value: T): SealedValue<Name, T> {
-      return value as SealedValue<Name, T>;
+      return freezeSealedValue(value) as SealedValue<Name, T>;
     },
   });
 }
 
 export const Sealed: typeof makeTryOnlySealed & {
-  readonly opaque: <T>() => <const Name extends string>(name: Name) => Sealer<Name, T>;
+  readonly opaque: typeof makeOpaqueSealed;
   readonly withSeal: typeof makeWithSeal;
 } = Object.assign(makeTryOnlySealed, {
   opaque: makeOpaqueSealed,
@@ -152,11 +196,137 @@ export function IntRange<
   });
 }
 
-// --- 3. Result & Transparent 5-Primitive Effect<Ok, Err> AST + Single Interpreter ---
+// --- 3. Result & Parametricity-Safe Declarative Decoder<out T> ---
 
 export type Result<Ok, Err> =
   | { readonly ok: true; readonly value: Ok }
   | { readonly ok: false; readonly error: Err };
+
+// Opaque decoder token: exposes ZERO callable methods on `unknown` inside `*.sound.ts`,
+// preserving relational parametricity (`<T>(x: T)` can never inspect `T` via `unknown`).
+export interface Decoder<out T> {
+  readonly [DECODER_TAG]: T;
+}
+
+type DecoderFn = (raw: unknown) => Result<unknown, string>;
+const decoderRegistry = new WeakMap<Decoder<unknown>, DecoderFn>();
+
+function makeDecoder<T>(fn: (raw: unknown) => Result<T, string>): Decoder<T> {
+  const token = Object.freeze({}) as Decoder<T>;
+  decoderRegistry.set(token, fn as DecoderFn);
+  return token;
+}
+
+function execDecoder<T>(decoder: Decoder<T>, raw: unknown): Result<T, string> {
+  const fn = decoderRegistry.get(decoder as Decoder<unknown>);
+  if (!fn) return { ok: false, error: "invalid decoder token" };
+  return fn(raw) as Result<T, string>;
+}
+
+export const Decode = Object.freeze({
+  string: makeDecoder<string>((raw) =>
+    typeof raw === "string" ? { ok: true, value: raw } : { ok: false, error: "expected string" },
+  ),
+  number: makeDecoder<number>((raw) =>
+    typeof raw === "number" && Number.isFinite(raw)
+      ? { ok: true, value: Object.is(raw, -0) ? 0 : raw }
+      : { ok: false, error: "expected finite number" },
+  ),
+  boolean: makeDecoder<boolean>((raw) =>
+    typeof raw === "boolean" ? { ok: true, value: raw } : { ok: false, error: "expected boolean" },
+  ),
+  undefined: makeDecoder<undefined>((raw) =>
+    raw === undefined ? { ok: true, value: undefined } : { ok: false, error: "expected undefined" },
+  ),
+  null: makeDecoder<null>((raw) =>
+    raw === null ? { ok: true, value: null } : { ok: false, error: "expected null" },
+  ),
+  literal<const V extends string | number | boolean>(expected: V): Decoder<V> {
+    return makeDecoder<V>((raw) =>
+      raw === expected ? { ok: true, value: expected } : { ok: false, error: `expected literal ${JSON.stringify(expected)}` },
+    );
+  },
+  array<T>(elem: Decoder<T>): Decoder<readonly T[]> {
+    return makeDecoder<readonly T[]>((raw) => {
+      if (!Array.isArray(raw)) return { ok: false, error: "expected array" };
+      const out: T[] = [];
+      for (let i = 0; i < raw.length; i += 1) {
+        const res = execDecoder(elem, raw[i]);
+        if (!res.ok) return { ok: false, error: `[${i}]: ${res.error}` };
+        out.push(res.value);
+      }
+      return { ok: true, value: Object.freeze(out) };
+    });
+  },
+  object<const Shape extends Record<string, Decoder<unknown>>>(
+    shape: Shape,
+  ): Decoder<{ readonly [K in keyof Shape]: Shape[K] extends Decoder<infer V> ? V : never }> {
+    const entries = Object.entries(shape);
+    return makeDecoder((raw) => {
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        return { ok: false, error: "expected plain object" };
+      }
+      const rec = raw as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [key, fieldDec] of entries) {
+        const res = execDecoder(fieldDec, Object.prototype.hasOwnProperty.call(rec, key) ? rec[key] : undefined);
+        if (!res.ok) return { ok: false, error: `.${key}: ${res.error}` };
+        out[key] = res.value;
+      }
+      return {
+        ok: true,
+        value: Object.freeze(out) as { readonly [K in keyof Shape]: Shape[K] extends Decoder<infer V> ? V : never },
+      };
+    });
+  },
+  union<const Ds extends readonly [Decoder<unknown>, ...Decoder<unknown>[]]>(
+    ...decoders: Ds
+  ): Decoder<Ds[number] extends Decoder<infer V> ? V : never> {
+    return makeDecoder((raw) => {
+      for (const d of decoders) {
+        const res = execDecoder(d, raw);
+        if (res.ok) return res as Result<Ds[number] extends Decoder<infer V> ? V : never, string>;
+      }
+      return { ok: false, error: "no union decoder branch matched" };
+    });
+  },
+  sealed<In, Out>(
+    brand: { readonly name: string; readonly trySeal: (value: In) => Out | undefined },
+    base: Decoder<In>,
+  ): Decoder<Out> {
+    return makeDecoder<Out>((raw) => {
+      const baseRes = execDecoder(base, raw);
+      if (!baseRes.ok) return baseRes;
+      const sealed = brand.trySeal(baseRes.value);
+      if (sealed === undefined) {
+        return { ok: false, error: `failed ${brand.name} invariant` };
+      }
+      return { ok: true, value: sealed };
+    });
+  },
+  /** Safe JSON parser on concrete `string` (never accepts `unknown`, preserving parametricity). */
+  parseJson<T>(decoder: Decoder<T>, input: string): Result<T, string> {
+    try {
+      const parsed: unknown = JSON.parse(input);
+      const clean = sanitizePlain(parsed);
+      return execDecoder(decoder, clean);
+    } catch (err: unknown) {
+      return { ok: false, error: normalizeError(err).message };
+    }
+  },
+});
+
+/** Outer-`.ts`-only decoder runner (forbidden inside `*.sound.ts` to preserve parametricity). */
+export function runDecoder<T>(decoder: Decoder<T>, raw: unknown): Result<T, string> {
+  try {
+    const clean = sanitizePlain(raw);
+    return execDecoder(decoder, clean);
+  } catch (err: unknown) {
+    return { ok: false, error: normalizeError(err).message };
+  }
+}
+
+// --- 4. Transparent 5-Primitive Effect<out Ok, out Err> AST + Single Interpreter ---
 
 export type ExitCase<Ok, Err> =
   | { readonly kind: "ok"; readonly value: Ok }
@@ -171,7 +341,7 @@ export type EffectAst =
       readonly tag: "external";
       readonly name: string;
       readonly runRaw: (signal: AbortSignal) => unknown | Promise<unknown>;
-      readonly decode: (raw: unknown) => unknown | undefined;
+      readonly decode: Decoder<unknown>;
       readonly onError: (err: { readonly message: string }) => unknown;
     }
   | {
@@ -218,31 +388,6 @@ function normalizeError(err: unknown): { readonly message: string } {
   }
 }
 
-function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (
-    value === null ||
-    value === undefined ||
-    typeof value === "boolean" ||
-    typeof value === "string" ||
-    typeof value === "bigint"
-  ) {
-    return value;
-  }
-  if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
-  if (typeof value !== "object") return undefined;
-  if (seen.has(value)) throw new TypeError("Cyclic object crossed external boundary");
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((el) => sanitizePlain(el, seen)));
-  }
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    out[key] = sanitizePlain((value as Record<string, unknown>)[key], seen);
-  }
-  return Object.freeze(out);
-}
-
 function linkParentAbort(parent: AbortSignal, child: AbortController): () => void {
   if (parent.aborted) {
     child.abort(parent.reason);
@@ -253,7 +398,7 @@ function linkParentAbort(parent: AbortSignal, child: AbortController): () => voi
   return () => parent.removeEventListener("abort", onAbort);
 }
 
-/** Single interpreter for the 5-primitive Effect AST (1-to-1 with formal/SoundTs/Effect.lean). */
+/** Single interpreter for the 5-primitive Effect AST (exact match with formal/SoundTs/Effect.lean). */
 async function interpretEffect(
   eff: Effect<unknown, unknown>,
   signal: AbortSignal,
@@ -272,11 +417,14 @@ async function interpretEffect(
         const raw = await Promise.resolve(ast.runRaw(signal));
         if (signal.aborted) return { kind: "cancelled" };
         const clean = sanitizePlain(raw);
-        const decoded = ast.decode(clean);
-        if (decoded === undefined) {
-          return { kind: "err", error: ast.onError({ message: `decode failed in ${ast.name}` }) };
+        const decoded = execDecoder(ast.decode, clean);
+        if (!decoded.ok) {
+          return {
+            kind: "err",
+            error: ast.onError({ message: `decode failed in ${ast.name}: ${decoded.error}` }),
+          };
         }
-        return { kind: "ok", value: decoded };
+        return { kind: "ok", value: decoded.value };
       } catch (err: unknown) {
         if (signal.aborted) return { kind: "cancelled" };
         return { kind: "err", error: ast.onError(normalizeError(err)) };
@@ -342,24 +490,38 @@ async function interpretEffect(
     case "bracket": {
       const acqOut = await interpretEffect(ast.acquire, signal);
       if (acqOut.kind !== "ok") return acqOut;
-      const useOut = await interpretEffect(ast.use(acqOut.value), signal);
-      // Scoped interruptibility shield (`relFrame` in formal/SoundTs/Effect.lean):
+      // Match formal/SoundTs/Effect.lean:428-432: if outer signal aborted right as
+      // acquire finished, skip `use` and immediately run `release(r, cancelled)`.
+      const useOut: InternalOutcome<unknown, unknown> = signal.aborted
+        ? { kind: "cancelled" }
+        : await interpretEffect(ast.use(acqOut.value), signal);
+      // Scoped interruptibility shield (`relFrame` in formal/SoundTs/Effect.lean:448-456):
       // shields release from outer signal while giving inner race/timeouts a fresh scope.
       const releaseScope = new AbortController();
       const relOut = await interpretEffect(ast.release(acqOut.value, useOut), releaseScope.signal);
-      if (useOut.kind === "ok" && relOut.kind === "err") return relOut;
+      // Exact match to formal/SoundTs/Effect.lean:449-456:
+      //   useOut = err => err
+      //   else relOut = err => relErr
+      //   else outerCancelled => cancelled
+      //   else useOut
+      if (useOut.kind === "err") return useOut;
+      if (relOut.kind === "err") return relOut;
+      if (signal.aborted) return { kind: "cancelled" };
       return useOut;
     }
 
     case "gen": {
+      if (signal.aborted) return { kind: "cancelled" };
       const iter = ast.body();
       let step = iter.next();
       while (!step.done) {
+        if (signal.aborted) return { kind: "cancelled" };
         const out = await interpretEffect(step.value, signal);
         if (out.kind === "cancelled") return out;
         if (out.kind === "err") return { kind: "err", error: out.error };
         step = iter.next(out.value);
       }
+      if (signal.aborted) return { kind: "cancelled" };
       return { kind: "ok", value: step.value };
     }
   }
@@ -373,7 +535,7 @@ export interface ExternalConfig<
 > {
   readonly name: Name;
   readonly fn: (signal: AbortSignal, ...args: Args) => Ok | Promise<Ok>;
-  readonly decode: (raw: unknown) => Ok | undefined;
+  readonly decode: Decoder<Ok>;
   readonly onError: (err: { readonly message: string }) => Err;
 }
 
@@ -388,7 +550,7 @@ export function external<
       tag: "external",
       name: config.name,
       runRaw: (signal) => config.fn(signal, ...args),
-      decode: config.decode,
+      decode: config.decode as Decoder<unknown>,
       onError: config.onError,
     });
 }
@@ -450,7 +612,15 @@ export async function runEffect<Ok, Err>(eff: Effect<Ok, Err>): Promise<Result<O
   throw new Error("Unreachable: top-level Effect returned cancelled without root abort");
 }
 
-// --- 4. Core Pure Primitives ---
+export async function runEffectWithSignal<Ok, Err>(
+  eff: Effect<Ok, Err>,
+  signal: AbortSignal,
+): Promise<ExitCase<Ok, Err>> {
+  const out = await interpretEffect(eff, signal);
+  return out as ExitCase<Ok, Err>;
+}
+
+// --- 5. Core Pure Primitives ---
 
 export function law<Fn extends (...args: never[]) => unknown>(fn: Fn): Fn {
   return fn;

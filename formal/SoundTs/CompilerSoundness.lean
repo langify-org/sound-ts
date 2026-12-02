@@ -17,14 +17,16 @@ This module strictly obeys the 2-layer proof architecture of `DESIGN.md`:
   `finite_domain_exhaustive_sound`) are proved unconditionally in Pillars 1–5 with ZERO
   testing or external-driver hypotheses.
 - Only the top-level theorem `soundts_compiler_soundness` takes the 3 minimal atomic
-  hypotheses (`h_tsc`, `h_T`, `h_E`) as explicit theorem parameters, and genuinely invokes
-  all 5 foundation pillars to establish `ProgramSatisfiesSignature`.
+  hypotheses (`h_tsc`, per-obligation `h_T : ProgramTestingAdequate prog`, `h_E`) as explicit
+  theorem parameters, and genuinely invokes all 5 foundation pillars to establish
+  `ProgramSatisfiesSignature`.
 - Furthermore, `soundts_pure_type_closed_zero_T` proves that modules with empty `[T]` and `[E]`
   in `computeTrustAxioms` (such as `DESIGN.md`'s `task.sound.ts`) satisfy their entire
   signature WITHOUT passing `h_T` or `h_E` at all!
-- Finally, `atomicPBTMutation_holds_for_finite_without_assumption` shows that restricting
-  `AtomicPBTMutationAssumption` to any finite domain yields a theorem with ZERO hypotheses
-  via Pillar 5.
+- Finally, `testingObligation_holds_for_finite_without_assumption` shows that finite domains
+  require ZERO `[T]` hypotheses via Pillar 5, and `codecModule_testingHypotheses_consistent`
+  proves mechanically in Lean that `ProgramTestingAdequate codecModuleProgram` is satisfiable
+  (strictly consistent — NOT equivalent to `False`!).
 -/
 
 namespace SoundTs
@@ -60,6 +62,12 @@ def singleMutants : Expr → List Expr
       .intAdd a b ::
       (singleMutants a).map (fun a' => .intSub a' b) ++
       (singleMutants b).map (fun b' => .intSub a b')
+  | .intMul a b =>
+      .intAdd a b ::
+      (singleMutants a).map (fun a' => .intMul a' b) ++
+      (singleMutants b).map (fun b' => .intMul a b')
+  | .intNeg a =>
+      a :: (singleMutants a).map .intNeg
   | .intLt a b =>
       .intLe a b ::
       (singleMutants a).map (fun a' => .intLt a' b) ++
@@ -68,6 +76,18 @@ def singleMutants : Expr → List Expr
       .intLt a b ::
       (singleMutants a).map (fun a' => .intLe a' b) ++
       (singleMutants b).map (fun b' => .intLe a b')
+  | .intEq a b =>
+      .bNot (.intEq a b) ::
+      (singleMutants a).map (fun a' => .intEq a' b) ++
+      (singleMutants b).map (fun b' => .intEq a b')
+  | .bAnd a b =>
+      .bOr a b ::
+      (singleMutants a).map (fun a' => .bAnd a' b) ++
+      (singleMutants b).map (fun b' => .bAnd a b')
+  | .bOr a b =>
+      .bAnd a b ::
+      (singleMutants a).map (fun a' => .bOr a' b) ++
+      (singleMutants b).map (fun b' => .bOr a b')
   | .bNot (.bAnd a b) =>
       .bOr (.bNot a) (.bNot b) :: .bAnd a b ::
       (singleMutants a).map (fun a' => .bNot (.bAnd a' b)) ++
@@ -99,8 +119,8 @@ def singleMutants : Expr → List Expr
       (singleMutants e₂).map (fun e₂' => .pair e₁ e₂')
   | _ => []
 
-/-- Minimal atomic hypothesis T (`AtomicPBTMutationAssumption`):
-    For a SINGLE pure, terminating Mini-TS function `f` (`[τ] ⊢ outTy`) and a SINGLE pure
+/-- Per-obligation empirical testing hypothesis `[T]` (`TestingObligationAdequate`):
+    For ONE concrete pure, terminating Mini-TS function `f` (`[τ] ⊢ outTy`) and ONE concrete
     Boolean predicate `P : Val → Bool` tested on finite suite `S`:
     1. `f` is well-typed & total in Mini-TS (`HasType curMod 0 [τ] f outTy`),
     2. `P` passes on every `x ∈ S`,
@@ -108,30 +128,35 @@ def singleMutants : Expr → List Expr
        (`¬ ObsEquiv1 τ f f'`) is killed by some `x ∈ S` (`∃ v', EvalTo [x] f' v' ∧ P v' = false`).
     THEN `P` holds on ALL values `x` of type `τ`.
 
+    Why per-obligation (NOT universally quantified over all `f, P, S`)?
+    A universally quantified `∀ f P S, ...` mutation hypothesis is mathematically inconsistent
+    (`→ False`) for arbitrary Lean predicates `P : Val → Bool`, because an adversarial `P` can
+    hide a point-hole at an untested `x₀ ∉ S` while `S` still kills all finitely many mutants.
+    Scoping `[T]` per concrete obligation matches `sound-ts axioms` 1-to-1 AND is provably
+    consistent (see `codecModule_testingHypotheses_consistent`).
+
     Crucially, this hypothesis CANNOT be invoked for skipped equivalent mutants unless the caller
     proves `ObsEquiv1 τ f f'` via Pillar 4 (`equiv_mutant_contextual_sound`), and CANNOT establish
     termination, `Sealed` unforgeability, 53-bit non-overflow, or `Effect` structured concurrency! -/
-def AtomicPBTMutationAssumption : Prop :=
-  ∀ (curMod : ModuleId) (τ outTy : Ty) (f : Expr) (P : Val → Bool) (S : List Val),
-    HasType curMod 0 [τ] f outTy →
-    (∀ x ∈ S, ∃ v, EvalTo [x] f v ∧ P v = true) →
-    (∀ f' ∈ singleMutants f, ¬ ObsEquiv1 τ f f' →
-      ∃ x ∈ S, ∃ v', EvalTo [x] f' v' ∧ P v' = false) →
-    ∀ x : Val, ValHasType x τ → ∃ v, EvalTo [x] f v ∧ P v = true
+def TestingObligationAdequate
+    (curMod : ModuleId) (τ outTy : Ty) (f : Expr) (P : Val → Bool) (S : List Val) : Prop :=
+  HasType curMod 0 [τ] f outTy →
+  (∀ x ∈ S, ∃ v, EvalTo [x] f v ∧ P v = true) →
+  (∀ f' ∈ singleMutants f, ¬ ObsEquiv1 τ f f' →
+    ∃ x ∈ S, ∃ v', EvalTo [x] f' v' ∧ P v' = false) →
+  ∀ x : Val, ValHasType x τ → ∃ v, EvalTo [x] f v ∧ P v = true
 
-/-- Anti-cheating consistency theorem:
-    When `τ` is a FINITE type (`w : FiniteTyWitness τ`) and `S = enumFinite w`, the exact
-    conclusion of `AtomicPBTMutationAssumption` holds with ZERO assumptions (`h_T` NOT needed!),
-    proved directly from Pillar 5 (`finite_domain_exhaustive_sound` / `enumFinite_complete`)!
-    This makes mathematically explicit that `h_T` covers ONLY the gap from finite enumeration
+/-- Anti-cheating theorem:
+    When `τ` is a FINITE type (`w : FiniteTyWitness τ`) and `S = enumFinite w`,
+    `TestingObligationAdequate` holds unconditionally with ZERO assumptions via Pillar 5
+    (`finite_domain_exhaustive_sound` / `enumFinite_complete`)!
+    This makes mathematically explicit that `[T]` covers ONLY the gap from finite enumeration
     to infinite domains. -/
-theorem atomicPBTMutation_holds_for_finite_without_assumption
+theorem testingObligation_holds_for_finite_without_assumption
     {curMod : ModuleId} {τ outTy : Ty} (w : FiniteTyWitness τ)
-    {f : Expr} {P : Val → Bool}
-    (_ht : HasType curMod 0 [τ] f outTy)
-    (hpass : ∀ x ∈ enumFinite w, ∃ v, EvalTo [x] f v ∧ P v = true) :
-    ∀ x : Val, ValHasType x τ → ∃ v, EvalTo [x] f v ∧ P v = true := by
-  intro x hx
+    {f : Expr} {P : Val → Bool} :
+    TestingObligationAdequate curMod τ outTy f P (enumFinite w) := by
+  intro _ht hpass _hmut x hx
   exact hpass x (enumFinite_complete w hx)
 
 /-! ### Multi-Module Program, Signature, and `TrustAxioms` (`sound-ts axioms`) -/
@@ -225,6 +250,16 @@ structure Program where
 /-- The extracted `*.sig.ts` public specification for a SoundTS program. -/
 structure Signature where
   externalDrivers : List ExternalDriverDecl
+
+/-- Scoped per-obligation `[T]` hypothesis bundle (`ProgramTestingAdequate`):
+    Contains ONE `TestingObligationAdequate` assumption per concrete `uncheckedSeals` entry
+    and ONE per concrete `infiniteLaws` entry — matching `(computeTrustAxioms prog sig).testingAxioms`
+    1-to-1! For any module with empty `[T]`, this bundle is trivially provable without axioms. -/
+def ProgramTestingAdequate (prog : Program) : Prop :=
+  (∀ s ∈ prog.uncheckedSeals,
+    TestingObligationAdequate s.owner s.argTy s.innerTy s.builderBody s.invariantPred s.testSuite) ∧
+  (∀ l ∈ prog.infiniteLaws,
+    TestingObligationAdequate l.curMod l.argTy l.outTy l.lawBody l.propPred l.testSuite)
 
 /-- Minimal atomic hypothesis E (`AtomicExternalDriversValid`):
     The runtime execution world implements each declared `External` raw JS driver according
@@ -423,7 +458,7 @@ theorem soundts_compiler_soundness
     {tsc : TscOracle} {world : ResponsiveAdversarialWorld}
     (prog : Program) (sig : Signature)
     (h_tsc    : TscConformsToMiniTS tsc)
-    (h_T      : AtomicPBTMutationAssumption)
+    (h_T      : ProgramTestingAdequate prog)
     (h_E      : AtomicExternalDriversValid world sig)
     (h_check  : SoundTsStaticCheck tsc prog sig)
     (h_verify : SoundTsVerify prog sig) :
@@ -460,13 +495,13 @@ theorem soundts_compiler_soundness
       exact trySeal_runtime_invariant hev
     · intro extMod Γ e ρ hne ht henv
       exact sealed_unforgeability hne ht henv
-  · -- 5. Unchecked `.seal` constructors: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + `h_T` + Pillar 1 (`sealed_unforgeability`)
+  · -- 5. Unchecked `.seal` constructors: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + scoped `h_T.1` + Pillar 1 (`sealed_unforgeability`)
     intro s hs
     rcases h_check.uncheckedSealChecked s hs with ⟨htsc, hobs⟩
     rcases h_verify.uncheckedSealsVerified s hs with ⟨hpbt, hmut⟩
     have ht := h_tsc _ _ _ _ htsc
     refine ⟨?_, ?_⟩
-    · refine h_T s.owner s.argTy s.innerTy s.builderBody s.invariantPred s.testSuite ht hpbt ?_
+    · refine h_T.1 s hs ht hpbt ?_
       intro f' hmem hnotEquiv
       rcases hmut f' hmem with hskip | hkilled
       · exact False.elim (hnotEquiv (mutantAutoSkipped_implies_obsEquiv1 hobs hskip))
@@ -477,12 +512,12 @@ theorem soundts_compiler_soundness
     intro l hl
     have ht := h_tsc _ _ _ _ (h_check.finiteLawChecked l hl)
     exact finite_law_exhaustive_sound l.witness ht (h_verify.finiteLawsExhaustive l hl)
-  · -- 7. Infinite-domain laws: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + `h_T`
+  · -- 7. Infinite-domain laws: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + scoped `h_T.2`
     intro l hl
     rcases h_check.infiniteLawChecked l hl with ⟨htsc, hobs⟩
     rcases h_verify.infiniteLawsVerified l hl with ⟨hpbt, hmut⟩
     have ht := h_tsc _ _ _ _ htsc
-    refine h_T l.curMod l.argTy l.outTy l.lawBody l.propPred l.testSuite ht hpbt ?_
+    refine h_T.2 l hl ht hpbt ?_
     intro f' hmem hnotEquiv
     rcases hmut f' hmem with hskip | hkilled
     · exact False.elim (hnotEquiv (mutantAutoSkipped_implies_obsEquiv1 hobs hskip))
@@ -707,6 +742,49 @@ theorem codecModule_verify_passes : SoundTsVerify codecModuleProgram codecModule
     simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hl
     subst hl
     exact clampSpec_verify_passes "codec.sound.ts"
+
+/-- Machine-checked universal soundness of `clampSpecExpr` (`(x, min(x, 10))`):
+    for EVERY `x ∈ [0, 1_000_000]`, `clampSpecExpr` evaluates cleanly and satisfies `clampSpecPred`. -/
+theorem clampSpec_holds_universally :
+    ∀ x : Val, ValHasType x (.intRange 0 1000000) →
+      ∃ v : Val, EvalTo [x] clampSpecExpr v ∧ clampSpecPred v = true := by
+  intro x hx
+  cases x with
+  | int n =>
+    simp only [ValHasType, ValRel] at hx
+    rcases hx with ⟨_, hlo, hhi, _⟩
+    by_cases hlt : n < 10
+    · refine ⟨.pair (.int n) (.int n), ⟨6, ?_⟩, ?_⟩
+      · have hltB : decide (n < 10) = true := decide_eq_true hlt
+        simp only [clampSpecExpr, clampMax10Expr, litTenInRange, eval,
+                   EvalResult.andThen, checkInt53, isSafeInt53Bool, MIN_SAFE_INT, MAX_SAFE_INT]
+        simp [hltB]
+      · simp only [clampSpecPred, Bool.and_eq_true, decide_eq_true_eq]
+        omega
+    · refine ⟨.pair (.int n) (.int 10), ⟨6, ?_⟩, ?_⟩
+      · have hltB : decide (n < 10) = false := decide_eq_false hlt
+        simp only [clampSpecExpr, clampMax10Expr, litTenInRange, eval,
+                   EvalResult.andThen, checkInt53, isSafeInt53Bool, MIN_SAFE_INT, MAX_SAFE_INT]
+        simp [hltB]
+      · simp only [clampSpecPred, Bool.and_eq_true, decide_eq_true_eq]
+        omega
+  | _ => simp [ValHasType, ValRel] at hx
+
+/-- Machine-checked consistency (satisfiability) theorem for `ProgramTestingAdequate`:
+    `codecModuleProgram`'s scoped `[T]` hypothesis bundle is genuinely PROVABLE in Lean
+    with ZERO assumptions — proving mathematically that our `ProgramTestingAdequate` formulation
+    is non-vacuous and NOT inconsistent (`¬ (ProgramTestingAdequate codecModuleProgram → False)`). -/
+theorem codecModule_testingHypotheses_consistent :
+    ProgramTestingAdequate codecModuleProgram := by
+  refine ⟨?_, ?_⟩
+  · intro s hs _ _ _
+    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hs
+    subst hs
+    exact clampSpec_holds_universally
+  · intro l hl _ _ _
+    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hl
+    subst hl
+    exact clampSpec_holds_universally
 
 /-- Negative counterexample: hidden backdoor `if x === 777777 then 0 else x` produces a mutant
     (`.var 0`) that is NOT provably equivalent AND SURVIVES test suite `[0, 1, 20]`! -/
