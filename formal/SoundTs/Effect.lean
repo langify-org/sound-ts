@@ -702,7 +702,7 @@ theorem stepNthActive_is_stepOne {world : ResponsiveAdversarialWorld}
               exact .here choice hd
           | succ n =>
               have hne : (n + 1 == 0) = false := by simp
-              rw [if_neg (by simp [hne])]
+              simp only [hne, Bool.false_eq_true, ↓reduceIte]
               have hsub : n + 1 - 1 = n := Nat.add_sub_cancel n 1
               rw [hsub]
               have hlt' : n < countActive rest := by
@@ -981,10 +981,10 @@ private theorem allFrame_safe {world : ResponsiveAdversarialWorld} {okTy errTy :
             (choice % countActive xs) (Nat.mod_lt choice hpos)
           have hcs' := allFibersSafe_stepOne hcs hstep
           by_cases herr : hasDoneErr (stepNthActiveFiber world (choice / countActive xs) (choice % countActive xs) xs) = true
-          · rw [if_pos herr]
+          · rw [ite_eq_left herr]
             exact allFrame_cancelled_safe (allFibersSafe_cancel hcs')
               (fun _ => hasDoneErr_cancelMap herr)
-          · rw [if_neg herr]
+          · rw [ite_eq_right herr]
             exact ih _ hstep hcs'
       · simp only [cancelFiber, Bool.false_eq_true, ↓reduceIte]
         exact allFrame_cancelled_safe (allFibersSafe_cancel hcs) (fun h => by cases h)
@@ -1154,9 +1154,9 @@ private theorem raceFrame_safe {world : ResponsiveAdversarialWorld} {okTy errTy 
             | some x => simp [w', hw] at hout; subst hout; exact hwTyped x hw
             | none => simp [w', hw] at hout; exact findFirstWinner_typed hcs hout
           by_cases hws : w'.isSome = true
-          · rw [if_pos hws]
+          · rw [ite_eq_left hws]
             exact raceFrame_cancelled_safe (allFibersSafe_cancel hcs) hw'Typed (fun _ => hws)
-          · rw [if_neg hws]
+          · rw [ite_eq_right hws]
             have hstep := stepNthActiveFiber_is_stepOne (world := world) (choice / countActive xs) xs
               (choice % countActive xs) (Nat.mod_lt choice hpos)
             have hcs' := allFibersSafe_stepOne hcs hstep
@@ -1169,9 +1169,9 @@ private theorem raceFrame_safe {world : ResponsiveAdversarialWorld} {okTy errTy 
               | some x => simp [w'', hw1] at hout; subst hout; exact hw'Typed x hw1
               | none => simp [w'', hw1] at hout; exact findFirstWinner_typed hcs' hout
             by_cases hws2 : w''.isSome = true
-            · rw [if_pos hws2]
+            · rw [ite_eq_left hws2]
               exact raceFrame_cancelled_safe (allFibersSafe_cancel hcs') hw''Typed (fun _ => hws2)
-            · rw [if_neg hws2]
+            · rw [ite_eq_right hws2]
               exact ih _ hstep hcs' hne' hw''Typed
       · simp only [cancelFiber, Bool.false_eq_true, ↓reduceIte]
         exact raceFrame_cancelled_safe (allFibersSafe_cancel hcs) hwTyped (fun h => by cases h)

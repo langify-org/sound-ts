@@ -219,13 +219,11 @@ theorem valRel_shiftTy {vis : ModuleId → Prop} (Δ : RelEnv) (R : Rel) (cutoff
   | tvar i =>
       simp only [shiftTy]
       by_cases h : i ≥ cutoff
-      · rw [if_pos h]
-        simp only [ValRel, insertRel]
+      · simp only [h, ↓reduceIte, ValRel, insertRel]
         have hne : (i + 1 == cutoff) = false := beq_false_of_ne (by omega)
         have hgt : i + 1 > cutoff := by omega
         simp [hne, hgt]
-      · rw [if_neg h]
-        simp only [ValRel, insertRel]
+      · simp only [h, ↓reduceIte, ValRel, insertRel]
         have hne : (i == cutoff) = false := beq_false_of_ne (by omega)
         have hngt : ¬ (i > cutoff) := by omega
         simp [hne, hngt]
@@ -285,8 +283,8 @@ theorem valRel_substTy {vis : ModuleId → Prop} (Δ : RelEnv) (j : Nat) (σ τ 
         rw [hne]
         simp only [Bool.false_eq_true, ↓reduceIte]
         by_cases h2 : i > j
-        · rw [if_pos h2]; simp [ValRel, insertRel, hne, h2]
-        · rw [if_neg h2]; simp [ValRel, insertRel, hne, h2]
+        · simp [ValRel, insertRel, hne, h2]
+        · simp [ValRel, insertRel, hne, h2]
   | unit => cases v₁ <;> cases v₂ <;> simp [substTy, ValRel]
   | bool => cases v₁ <;> cases v₂ <;> simp [substTy, ValRel]
   | str => cases v₁ <;> cases v₂ <;> simp [substTy, ValRel]

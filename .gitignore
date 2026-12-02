@@ -1,4 +1,6 @@
-/.lake
+.lake/
+.direnv/
+.envrc.local
 node_modules/
 dist/
 *.sqlite
