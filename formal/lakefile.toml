@@ -1,5 +1,5 @@
 name = "sound_ts"
-defaultTargets = ["SoundTs", "SoundTsTest"]
+defaultTargets = ["SoundTs", "SoundTsTest", "sound-ts-kernel"]
 
 [[lean_lib]]
 name = "SoundTs"
@@ -10,3 +10,7 @@ name = "SoundTsTest"
 [[lean_exe]]
 name = "sound-ts-test"
 root = "SoundTsTest"
+
+[[lean_exe]]
+name = "sound-ts-kernel"
+root = "SoundTsKernel"

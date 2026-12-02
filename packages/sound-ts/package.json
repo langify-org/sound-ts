@@ -1,0 +1,21 @@
+{
+  "name": "sound-ts",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/runtime.ts"
+  },
+  "bin": {
+    "sound-ts": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "typescript": "^5.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0"
+  }
+}

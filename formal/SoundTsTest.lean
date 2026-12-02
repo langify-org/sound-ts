@@ -49,6 +49,10 @@ open SoundTs
 #print axioms SoundTs.soundts_compiler_soundness
 #print axioms SoundTs.soundts_pure_type_closed_zero_T
 
+-- Phase 2 Kernel Soundness Bridges
+#print axioms SoundTs.Kernel.checkIntervalIR_sound
+#print axioms SoundTs.Kernel.EffectProgIR.toEffectProg_wellFormed
+
 /-! ### 2. Concrete End-to-End Positive & Negative Mechanical Theorems -/
 
 namespace SoundTsTest

@@ -8,3 +8,6 @@ import SoundTs.Effect
 import SoundTs.EquivMutant
 import SoundTs.FiniteExhaustive
 import SoundTs.CompilerSoundness
+import SoundTs.Kernel.IR
+import SoundTs.Kernel.Checker
+import SoundTs.Kernel.EffectOracle
