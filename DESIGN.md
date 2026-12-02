@@ -7,75 +7,97 @@ SoundTS は TypeScript のサブセットの上で、型を命題、実装をそ
 たとえば、次のような `task.sound.ts` を書いたとする。
 
 ```ts
-import { Sealed, type Infer } from "sound-ts";
-import { IntRange } from "@sound-ts/std";
+import { Effect, Sealed, type Infer } from "sound-ts";
+import type { DbError, TaskRepo } from "./repo.sound.ts";
 
-export const Price = IntRange(0, 1_000_000_000);
-export type Price = Infer<typeof Price>;
+export type OpenTask<Id, Owner> = { readonly status: "open"; readonly id: Id; readonly ownerId: Owner };
+export type ArchivedTask<Id, Owner> = { readonly status: "archived"; readonly id: Id; readonly ownerId: Owner };
 
-export const OwnedTask = Sealed(
-  "OwnedTask",
-  (p: { readonly actorId: string; readonly ownerId: string; readonly taskId: string }) =>
-    p.actorId === p.ownerId,
+export const Authorship = Sealed(
+  "Authorship",
+  (p: { readonly actorId: string; readonly ownerId: string }) => p.actorId === p.ownerId,
 );
-export type OwnedTask = Infer<typeof OwnedTask>;
+export type Authorship = Infer<typeof Authorship>;
 
-export type OpenTask<Id, Title> = {
-  readonly status: "open";
-  readonly id: Id;
-  readonly title: Title;
-};
+export type ArchiveError =
+  | DbError
+  | { readonly kind: "not_found" }
+  | { readonly kind: "forbidden" }
+  | { readonly kind: "already_archived" };
 
-export type ArchivedTask<Id, Title> = {
-  readonly status: "archived";
-  readonly id: Id;
-  readonly title: Title;
-};
+function verifyOwner(actorId: string, ownerId: string): Authorship | undefined {
+  if (actorId !== ownerId) return undefined;
+  return Authorship.seal({ actorId, ownerId });
+}
 
-export function archiveTask<Id, Title>(
-  task: OpenTask<Id, Title>,
-): ArchivedTask<Id, Title> {
-  return { status: "archived", id: task.id, title: task.title };
+export function toArchived<Id, Owner>(
+  task: OpenTask<Id, Owner>,
+  _proof: Authorship,
+): ArchivedTask<Id, Owner> {
+  return { status: "archived", id: task.id, ownerId: task.ownerId };
+}
+
+export function archiveTaskById(
+  repo: TaskRepo,
+  actorId: string,
+  taskId: string,
+): Effect<ArchivedTask<string, string>, ArchiveError> {
+  return Effect.gen(function* () {
+    const current = yield* repo.findById(taskId);
+    if (current === undefined) {
+      return yield* Effect.err<ArchiveError>({ kind: "not_found" });
+    }
+    if (current.status === "archived") {
+      return yield* Effect.err<ArchiveError>({ kind: "already_archived" });
+    }
+    const proof = verifyOwner(actorId, current.ownerId);
+    if (proof === undefined) {
+      return yield* Effect.err<ArchiveError>({ kind: "forbidden" });
+    }
+    const next = toArchived(current, proof);
+    yield* repo.save(next);
+    return next;
+  });
 }
 ```
 
-ここから自動生成される `task.sig.ts` は次のようになる。
+ここから自動生成される `task.sig.ts` は次のようになる。内部ヘルパーの `verifyOwner` や `Effect.gen` 内の細かい分岐・DB 手順はすべて消え、公開される型と条件と関数シグネチャだけが残る。
 
 ```ts
 // Auto-generated SoundTS Signature
-import { Sealed, type Infer } from "sound-ts";
-import { IntRange } from "@sound-ts/std";
+import { type Effect, Sealed, type Infer } from "sound-ts";
+import type { DbError, TaskRepo } from "./repo.sound.ts";
 
-export const Price = IntRange(0, 1_000_000_000);
-export type Price = Infer<typeof Price>;
+export type OpenTask<Id, Owner> = { readonly status: "open"; readonly id: Id; readonly ownerId: Owner };
+export type ArchivedTask<Id, Owner> = { readonly status: "archived"; readonly id: Id; readonly ownerId: Owner };
 
-export const OwnedTask = Sealed(
-  "OwnedTask",
-  (p: { readonly actorId: string; readonly ownerId: string; readonly taskId: string }) =>
-    p.actorId === p.ownerId,
+export const Authorship = Sealed(
+  "Authorship",
+  (p: { readonly actorId: string; readonly ownerId: string }) => p.actorId === p.ownerId,
 );
-export type OwnedTask = Infer<typeof OwnedTask>;
+export type Authorship = Infer<typeof Authorship>;
 
-export type OpenTask<Id, Title> = {
-  readonly status: "open";
-  readonly id: Id;
-  readonly title: Title;
-};
+export type ArchiveError =
+  | DbError
+  | { readonly kind: "not_found" }
+  | { readonly kind: "forbidden" }
+  | { readonly kind: "already_archived" };
 
-export type ArchivedTask<Id, Title> = {
-  readonly status: "archived";
-  readonly id: Id;
-  readonly title: Title;
-};
+export declare function toArchived<Id, Owner>(
+  task: OpenTask<Id, Owner>,
+  proof: Authorship,
+): ArchivedTask<Id, Owner>;
 
-export declare function archiveTask<Id, Title>(
-  task: OpenTask<Id, Title>,
-): ArchivedTask<Id, Title>;
+export declare function archiveTaskById(
+  repo: TaskRepo,
+  actorId: string,
+  taskId: string,
+): Effect<ArchivedTask<string, string>, ArchiveError>;
 ```
 
 `*.sound.ts` も `*.sig.ts` も標準の TypeScript であり、`tsc --strict` やエディタの補完がそのまま効き、通常の `.ts` ファイルからそのまま `import` して実行できる。内部実装だけを書き換えるリファクタリングでは `*.sig.ts` に差分が出ないため、CI が通れば人間は実装を読まずにマージできる。仕様が変わるときだけ `*.sig.ts` に差分が出るので、GitHub の `CODEOWNERS` で `*.sig.ts` だけを人間レビュー対象に指定すれば運用が回る。
 
-ちなみに拡張子を `.d.ts` や `.spec.ts` にしていないのは、`.d.ts` にすると `tsc` の制約で `OwnedTask` のような条件式を書けなくなり、`.spec.ts` にすると Jest や Vitest などのテストランナーと衝突するためである。
+ちなみに拡張子を `.d.ts` や `.spec.ts` にしていないのは、`.d.ts` にすると `tsc` の制約で `Authorship` のような条件式を書けなくなり、`.spec.ts` にすると Jest や Vitest などのテストランナーと衝突するためである。
 
 
 ## なぜ普通の TypeScript では型が証明にならないのか
@@ -91,9 +113,9 @@ SoundTS は `*.sound.ts` の中でこれらを禁止する。具体的には、`
 
 有限個の状態や非空のデータ構造は、ユニオン型やタプル型でそのまま定義する。たとえばアーカイブ可能なタスクを `OpenTask | InProgressTask | DoneTask` と定義しておけば、アーカイブ済みのタスクを渡すコードは通常の `if` や `switch` で絞り込まない限り型エラーになる。空でない配列も `readonly [T, ...T[]]` と書くだけで表現できる。
 
-これにジェネリクスを組み合わせると、型シグネチャだけで実装がほぼ一意に定まるケースが増える（パラメトリシティ）。冒頭の `archiveTask<Id, Title>` では、関数内部から型パラメータ `Id` と `Title` の具体的な型を知る手段がなく、新しい値を勝手に作ることができない。そのため、引数 `task.id` と `task.title` をそのまま返す以外の実装が書けなくなり、テストを書かなくても ID やタイトルが改変されないことが型だけで保証される。
+これにジェネリクスを組み合わせると、型シグネチャだけで実装がほぼ一意に定まるケースが増える（パラメトリシティ）。冒頭の `toArchived<Id, Owner>` では、関数内部から型パラメータ `Id` と `Owner` の具体的な型を知る手段がなく、新しい値を勝手に作ることができない。そのため、引数 `task.id` と `task.ownerId` をそのまま返す以外の実装が書けなくなり、テストを書かなくても ID や所有者が改変されないことが型だけで保証される。
 
-数値については、専用ラッパーで包まず純正の `number`（および `bigint`）を使う。冒頭の `Price` のように値の範囲（`0` から `1_000_000_000`）が型に紐づいている場合、Lean 側が区間演算によって `+`、`-`、`*` の結果が 53-bit 安全整数範囲（`±(2^53 - 1)`）を超えず `NaN` にもならないことを静的に確認する。範囲が不明な生の `number` 演算だけをエラーにすることで、`safeAdd` のような関数を介さずに通常の算術演算子を書けるようにする。
+数値については、専用ラッパーで包まず純正の `number`（および `bigint`）を使う。`IntRange(0, 1_000_000_000)` のように値の範囲が型に紐づいている場合、Lean 側が区間演算によって `+`、`-`、`*` の結果が 53-bit 安全整数範囲（`±(2^53 - 1)`）を超えず `NaN` にもならないことを静的に確認する。範囲が不明な生の `number` 演算だけをエラーにすることで、`safeAdd` のような関数を介さずに通常の算術演算子を書けるようにする。
 
 
 ## 本体が提供する最小プリミティブ
