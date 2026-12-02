@@ -9,12 +9,11 @@ The closed-world Mini-TS core IR (`CoreType`, `CoreExpr`, `CoreStmt`, `CoreModul
 produced ONLY by Lean's whitelist elaborator (`Elaborate.lean`), plus the JSON
 request/response envelopes for `sound-ts-kernel`.
 
-Any `*.sound.ts` file that successfully elaborates into a `CoreModule` is guaranteed to
-use ONLY whitelisted syntax, whitelisted immutable types, whitelisted scopes, whitelisted
-imports, and capability-safe `Sealed` / `IntRange` calls. All downstream analyses
-(type-cycle DAG, recursion DAG, 53-bit `SoundTs.inferInterval`, unused-Effect checks,
-global brand uniqueness, transitive `sound-ts axioms`, `*.sig.ts` emission, and Phase 3
-mutation/equivalence checking) run directly on `CoreModule`.
+Every parameter, function, value, `Sealed` predicate, and `law` retains its elaborated
+`CoreType` and source `SpanIR`s so downstream analyses (forward 53-bit `SoundTs.inferInterval`,
+Cartesian-product finiteness on `CoreType`, type-cycle DAG, recursion/TDZ DAG, unused-Effect
+checks, global brand uniqueness, transitive `sound-ts axioms`, `*.sig.ts` emission, and Phase 3
+mutation/equivalence/enumeration) all run directly on `CoreModule`.
 -/
 
 namespace SoundTs.Kernel
@@ -106,50 +105,53 @@ instance : Inhabited CoreType := ⟨.invalid⟩
 inductive CorePattern where
   | ident    (name : String)
   | objDestr (fields : List (String × String)) -- (propName, localName)
-  | arrDestr (names : List String)
+  | tupDestr (names : List String)             -- fixed-length tuple destructuring ONLY
   deriving Repr
 
 def CorePattern.boundNames : CorePattern → List String
   | .ident n      => [n]
   | .objDestr fs  => fs.map (·.2)
-  | .arrDestr ns  => ns
+  | .tupDestr ns  => ns
 
 structure CoreParam where
   name        : String
+  ty          : Option CoreType := none
   rangeBounds : Option (Int × Int) := none
   deriving Repr
 
 mutual
   inductive CoreExpr where
-    | intLit    (val : Int)
-    | numLit    (text : String)
-    | strLit    (text : String)
-    | boolLit   (val : Bool)
-    | nullLit
+    | intLit    (val : Int) (span : SpanIR := {})
+    | numLit    (text : String) (span : SpanIR := {})
+    | strLit    (text : String) (span : SpanIR := {})
+    | boolLit   (val : Bool) (span : SpanIR := {})
+    | nullLit   (span : SpanIR := {})
     | var       (name : String) (span : SpanIR := {})
-    | template  (parts : List CoreExpr)
-    | unary     (op : String) (arg : CoreExpr)
-    | binary    (op : String) (lhs rhs : CoreExpr)
-    | ternary   (cond thn els : CoreExpr)
-    | arrayLit  (elems : List CoreExpr)
-    | objLit    (fields : List (String × CoreExpr))
-    | propGet   (obj : CoreExpr) (prop : String)
-    | indexGet  (obj idx : CoreExpr)
+    | template  (quasis : List String) (parts : List CoreExpr) (span : SpanIR := {})
+    | unary     (op : String) (arg : CoreExpr) (span : SpanIR := {})
+    | binary    (op : String) (lhs rhs : CoreExpr) (span : SpanIR := {})
+    | ternary   (cond thn els : CoreExpr) (span : SpanIR := {})
+    | arrayLit  (elems : List CoreExpr) (span : SpanIR := {})
+    | objLit    (fields : List (String × CoreExpr)) (span : SpanIR := {})
+    | propGet   (obj : CoreExpr) (prop : String) (span : SpanIR := {})
+    | indexGet  (obj idx : CoreExpr) (span : SpanIR := {})
     | call      (callee : CoreExpr) (args : List CoreExpr) (span : SpanIR := {})
-    | sealCall  (sealKind : String) (sealerName : String) (arg : CoreExpr)
+    | methodCall (obj : CoreExpr) (method : String) (args : List CoreExpr) (span : SpanIR := {})
+    | sealCall  (sealKind : String) (sealerName : String) (arg : CoreExpr) (span : SpanIR := {})
     | intSeal   (lo hi : Int) (arg : CoreExpr) (span : SpanIR := {})
-    | arrow     (params : List CoreParam) (body : CoreFnBody)
-    | effectGen (body : List CoreStmt)
-    | yieldStar (eff : CoreExpr)
+    | arrow     (params : List CoreParam) (body : CoreFnBody) (span : SpanIR := {})
+    | effectGen (body : List CoreStmt) (span : SpanIR := {})
+    | yieldStar (eff : CoreExpr) (span : SpanIR := {})
     | invalid
     deriving Repr
 
   inductive CoreStmt where
-    | constDecl  (pat : CorePattern) (init : CoreExpr) (rangeBounds : Option (Int × Int)) (isEffect : Bool) (span : SpanIR := {})
-    | ifStmt     (cond : CoreExpr) (thn : List CoreStmt) (els : List CoreStmt)
-    | switchStmt (scrut : CoreExpr) (cases : List (Option CoreExpr × List CoreStmt))
-    | returnStmt (expr : Option CoreExpr)
-    | yieldStmt  (eff : CoreExpr)
+    | constDecl  (pat : CorePattern) (init : CoreExpr) (ty : Option CoreType)
+                 (rangeBounds : Option (Int × Int)) (isEffect : Bool) (span : SpanIR := {})
+    | ifStmt     (cond : CoreExpr) (thn : List CoreStmt) (els : List CoreStmt) (span : SpanIR := {})
+    | switchStmt (scrut : CoreExpr) (cases : List (Option CoreExpr × List CoreStmt)) (span : SpanIR := {})
+    | returnStmt (expr : Option CoreExpr) (span : SpanIR := {})
+    | yieldStmt  (eff : CoreExpr) (span : SpanIR := {})
     | breakStmt
     | block      (stmts : List CoreStmt)
     deriving Repr
@@ -167,10 +169,9 @@ instance : Inhabited CoreFnBody := ⟨.expr .invalid⟩
 structure CoreImport where
   specifier          : String
   resolvedFile       : String
-  resolvedKind       : String -- "sound-ts" | "sound-file" | "sig-file" | "raw-file" | "other"
+  resolvedKind       : String -- "sound-ts" | "sound-file" | "raw-file" | "other"
   isTypeOnly         : Bool
   clauseText         : String
-  typeOnlyClauseText : String := ""
   importedSoundTsTys : List String := []
   span               : SpanIR := {}
   deriving Repr
@@ -186,7 +187,9 @@ structure CoreSealed where
   name       : String
   brandId    : String
   sealId     : String
+  predParams : List CoreParam := []
   predBody   : Option CoreExpr := none
+  declOrder  : Nat := 0
   isExported : Bool := false
   sigText    : String
   span       : SpanIR := {}
@@ -197,6 +200,7 @@ structure CoreIntRange where
   localName  : String
   lo         : Int
   hi         : Int
+  declOrder  : Nat := 0
   isExported : Bool := false
   sigText    : String
   span       : SpanIR := {}
@@ -206,17 +210,19 @@ structure CoreExternal where
   externalName : String
   localName    : String
   typeText     : String
+  declOrder    : Nat := 0
   isExported   : Bool
   span         : SpanIR := {}
   deriving Repr
 
 structure CoreLaw where
-  name           : String
-  isFiniteDomain : Bool
-  body           : CoreExpr
-  isExported     : Bool := false
-  sigText        : String
-  span           : SpanIR := {}
+  name       : String
+  params     : List CoreParam := []
+  body       : CoreExpr
+  declOrder  : Nat := 0
+  isExported : Bool := false
+  sigText    : String
+  span       : SpanIR := {}
   deriving Repr
 
 structure CoreTypeDecl where
@@ -233,7 +239,9 @@ structure CoreTypeDecl where
 structure CoreFnDecl where
   name       : String
   params     : List CoreParam
+  retTy      : Option CoreType := none
   body       : CoreFnBody
+  declOrder  : Nat := 0
   isExported : Bool
   sigText    : String
   span       : SpanIR := {}
@@ -241,7 +249,9 @@ structure CoreFnDecl where
 
 structure CoreValDecl where
   name       : String
+  ty         : Option CoreType := none
   init       : CoreExpr
+  declOrder  : Nat := 0
   isExported : Bool
   sigText    : String
   span       : SpanIR := {}

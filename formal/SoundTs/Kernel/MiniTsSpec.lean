@@ -33,14 +33,27 @@ def allowedUnaryOps : List (String × String) :=
   , ("ExclamationToken", "!")
   ]
 
-/-- Allowed pure methods on `readonly T[]` / `ReadonlyArray<T>`. -/
-def allowedArrayMethods : List String :=
+/-- Parametricity-safe pure methods on `readonly T[]` / `ReadonlyArray<T>`.
+    Notes:
+    - Methods are ONLY allowed in direct call position `arr.method(...)` (no method tear-off!).
+    - `reduce` / `reduceRight` MUST receive 2 arguments (explicit initial value, never throws on `[]`).
+    - `.with(...)` is excluded (throws `RangeError` on out-of-bounds index). -/
+def parametricArrayMethods : List String :=
   [ "map", "filter", "reduce", "reduceRight", "every", "some", "find"
-  , "findIndex", "includes", "indexOf", "slice", "concat", "flatMap", "flat"
-  , "join", "at", "toSorted", "toReversed", "with"
+  , "findIndex", "slice", "concat", "flatMap", "flat", "at", "toReversed"
   ]
 
-/-- Allowed pure methods on `string`. -/
+/-- Pure array methods that inspect element equality/stringification/ordering:
+    - `includes`, `indexOf`, `join`: allowed ONLY when array element type has NO type parameter!
+    - `toSorted`: allowed ONLY with an explicit comparator `(a, b) => number` (1 argument)! -/
+def valueInspectingArrayMethods : List String :=
+  [ "includes", "indexOf", "join", "toSorted" ]
+
+/-- All allowed array method names (union of parametric and value-inspecting tables). -/
+def allowedArrayMethods : List String :=
+  parametricArrayMethods ++ valueInspectingArrayMethods
+
+/-- Allowed pure methods on `string` (direct call position `str.method(...)` ONLY!). -/
 def allowedStringMethods : List String :=
   [ "slice", "startsWith", "endsWith", "includes", "trim", "split", "toLowerCase", "toUpperCase" ]
 
@@ -63,10 +76,10 @@ def allowedAmbientValues : List String :=
   [ "undefined" ]
 
 /-- Allowed ambient global type identifiers in `*.sound.ts` (immutable types only).
-    `Array<T>`, `Map<K,V>`, `Set<T>`, `ReadonlyMap`, `ReadonlySet`, `Object`, `Function`,
-    `Record<K,V>` are NOT listed and are rejected automatically. -/
+    `AbortSignal` (exposes `reason: any` and `throwIfAborted()`), `Array<T>`, `Map<K,V>`,
+    `Set<T>`, `ReadonlyMap`, `ReadonlySet`, `Object`, `Function`, `Record<K,V>` are all excluded. -/
 def allowedAmbientTypes : List String :=
-  [ "ReadonlyArray", "Readonly", "AbortSignal" ]
+  [ "ReadonlyArray", "Readonly" ]
 
 /-- Allowed `Effect.*` namespace members (5 core primitives + `ok`/`err`/`gen`). -/
 def allowedEffectMembers : List String :=
@@ -80,14 +93,17 @@ def allowedDecodeMembers : List String :=
   ]
 
 /-- Allowed `sound-ts` runtime imports inside `*.sound.ts`.
-    Notice `runEffect`, `runEffectWithSignal`, and `runDecoder` are intentionally EXCLUDED
-    (allowed only in outer `.ts` entrypoints). -/
+    Notice `runEffect`, `runEffectWithSignal`, `runDecoder`, and `inspectEffectTag` are
+    intentionally EXCLUDED (allowed only in outer `.ts` entrypoints/tests). -/
 def allowedSoundTsValueImports : List String :=
   [ "Sealed", "IntRange", "Effect", "Decode", "external", "law", "deepEqual", "repeat" ]
 
 /-- Allowed `sound-ts` type imports inside `*.sound.ts`. -/
 def allowedSoundTsTypeImports : List String :=
   [ "Infer", "Effect", "Result", "ExitCase", "Decoder", "SealedValue", "IntRangeValue", "External" ]
+
+/-- Maximum Cartesian-product cardinality for exhaustive finite-domain `law` verification (zero `[T]`). -/
+def finiteCardinalityLimit : Nat := 1024
 
 /-- Human- and AI-readable Mini-TS grammar report emitted by `sound-ts grammar`. -/
 def renderGrammarReport : String :=
@@ -104,28 +120,28 @@ def renderGrammarReport : String :=
     [ "SoundTS Mini-TS Whitelist Grammar (generated from formal/SoundTs/Kernel/MiniTsSpec.lean):"
     , ""
     , "  Imports (strict boundary whitelist):"
-    , "    value imports: ONLY `sound-ts`, `*.sound.ts`, or `*.raw.ts` (usable ONLY inside `external({ fn })`)"
-    , "    type imports:  `import type { ... }` from `sound-ts`, `*.sound.ts`, `*.sig.ts`, or `*.raw.ts`"
-    , "    (named imports only; arbitrary npm / `node:*` imports are forbidden in `*.sound.ts`)"
+    , "    value imports: ONLY `sound-ts`, `*.sound.ts`, or `*.raw.ts` (usable ONLY as `external({ fn })`)"
+    , "    type imports:  ONLY `sound-ts` or `*.sound.ts` (never `*.raw.ts` or `*.sig.ts`)"
+    , "    (named imports only; `export ... from` re-exports, npm, and `node:*` imports are forbidden)"
     , ""
     , "  Top-level declarations:"
     , "    export type / type (acyclic — no recursive types), export interface / interface (readonly, no `?`),"
     , "    function / export function (no overloads, no recursion, no optional/default params),"
-    , "    const / export const, export { ... },"
+    , "    const / export const (no forward TDZ refs), export { ... },"
     , "    Sealed(name, pred), Sealed.opaque(name), Sealed.withSeal(name, pred) (unique top-level names),"
     , "    IntRange(name, min, max), external({ name, fn, decode, onError }), law(fn)"
     , ""
     , "  Statements (inside functions & Effect.gen):"
-    , "    const x = expr (or simple object/array destructuring, no defaults),"
-    , "    if (...) { ... } else { ... }, switch (...) { case ... }, return expr"
+    , "    const x = expr (flat object destructuring on records, or fixed-tuple destructuring only),"
+    , "    if (bool) { ... } else { ... }, switch (...) { case ... }, return expr"
     , "    (ALL loops, let/var, reassignment, throw, try/catch/finally, unused Effect rejected)"
     , ""
     , "  Expressions:"
-    , "    literals (int/string/bool/template/null/undefined), identifiers (scoped whitelist),"
-    , "    readonly object literals, array literals, declared property access (no prototype/reflection),"
-    , "    tuple/array numeric index, pure calls, arrow functions, ternary ?:, parenthesized expressions,"
+    , "    literals, identifiers (scoped whitelist), template literals (primitive interpolations only),"
+    , "    readonly object/array literals, declared property access (no prototype/reflection or method tear-off),"
+    , "    array numeric index or fixed-tuple literal index, pure calls, arrow functions, ternary (bool ? t : f),"
     , "    yield* (inside Effect.gen only)"
-    , s!"    binary ops: {binOps} (`===`/`!==` forbidden on type parameters & objects)"
+    , s!"    binary ops: {binOps} (`===`/`!==` forbidden on type params & objects; `&&`/`||`/`!` require boolean)"
     , s!"    unary ops:  {unOps}"
     , ""
     , "  Types (fail-closed acyclic whitelist):"
@@ -134,12 +150,12 @@ def renderGrammarReport : String :=
     , "    function types (x: A) => B (no method syntax, no `?`), typeof X, type references"
     , s!"    ambient types: {ambTy}"
     , ""
-    , "  Builtins & pure methods:"
+    , "  Builtins & pure methods (direct call position only for array/string methods):"
     , s!"    sound-ts values: {valImp} (runEffect / runDecoder forbidden in *.sound.ts)"
     , s!"    sound-ts types:  {tyImp}"
     , s!"    Effect members:  {effM}"
     , s!"    Decode members:  {decM}"
-    , s!"    array methods:   {arrM}"
+    , s!"    array methods:   {arrM} (`reduce`/`reduceRight` require 2 args; `toSorted` requires comparator)"
     , s!"    string methods:  {strM}"
     ]
 

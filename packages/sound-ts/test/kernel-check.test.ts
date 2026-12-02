@@ -4,8 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
-import { invokeKernel } from "../src/bridge.ts";
+import { DEFAULT_COMPILER_OPTIONS, invokeKernel } from "../src/bridge.ts";
 import {
   formatAxioms,
   getGrammarReport,
@@ -38,20 +37,7 @@ function withTempWorkspace<T>(
 }
 
 function checkOpts(): CheckOptions {
-  return {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2024,
-      module: ts.ModuleKind.NodeNext,
-      moduleResolution: ts.ModuleResolutionKind.NodeNext,
-      strict: true,
-      noUncheckedIndexedAccess: true,
-      exactOptionalPropertyTypes: true,
-      allowImportingTsExtensions: true,
-      erasableSyntaxOnly: true,
-      noEmit: true,
-      skipLibCheck: true,
-    },
-  };
+  return { compilerOptions: DEFAULT_COMPILER_OPTIONS };
 }
 
 describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () => {
@@ -60,10 +46,11 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
     assert.ok(report.includes("MiniTsSpec.lean"));
     assert.ok(report.includes("runEffect / runDecoder forbidden"));
     assert.ok(report.includes("Decode.parseJson"));
-    assert.ok(report.includes("readonly T[]"));
+    assert.ok(report.includes("never `*.raw.ts` or `*.sig.ts`"));
+    assert.ok(!report.includes("AbortSignal"));
   });
 
-  it("accepts DESIGN.md order.sound.ts, proves value AND exported-type *.sig.ts equivalence, allows unrelated locals", () => {
+  it("accepts DESIGN.md order.sound.ts, proves value & exported-type *.sig.ts equivalence, allows unrelated locals & safe tuple destructuring", () => {
     withTempWorkspace(
       {
         "order.sound.ts": `
@@ -76,12 +63,22 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
           export type OrderTotal = Infer<typeof OrderTotal>;
           export type Receipt<Id> = { readonly id: Id; readonly total: OrderTotal };
 
-          // Positive completeness check: unrelated numeric local 'len' + IntRange array indexing
-          export function calcTotal(p: Price, q: Qty, fee: Price, xs: readonly string[]): OrderTotal {
+          export function calcTotal(
+            p: Price,
+            q: Qty,
+            fee: Price,
+            xs: readonly string[],
+            pair: readonly [string, number],
+          ): OrderTotal {
             const len = xs.length;
-            const _first = len > 0 ? xs[q] : undefined;
+            const [tag, _num] = pair;
+            const firstTag = pair[0];
+            const firstItem = len > 0 ? xs[q] : undefined;
+            const label = \`\${tag}:\${firstTag}:\${len}\`;
             const sub = p * q;
-            return _first === undefined ? OrderTotal.seal(sub + fee) : OrderTotal.seal(sub + fee);
+            return firstItem === undefined && label.length > 0
+              ? OrderTotal.seal(sub + fee)
+              : OrderTotal.seal(sub + fee);
           }
         `,
       },
@@ -107,7 +104,7 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
               exportedTypes: sig.exportedTypes,
             },
           ],
-          checkOpts().compilerOptions!,
+          DEFAULT_COMPILER_OPTIONS,
         );
         assert.ok(driftedValDiags.length > 0, "Expected tsc sig-equivalence check to catch drifted function type");
 
@@ -122,7 +119,7 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
               exportedTypes: sig.exportedTypes,
             },
           ],
-          checkOpts().compilerOptions!,
+          DEFAULT_COMPILER_OPTIONS,
         );
         assert.ok(driftedTyDiags.length > 0, "Expected tsc sig-equivalence check to catch drifted exported type alias");
 
@@ -253,17 +250,19 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
     );
   });
 
-  it("reports transitive [T]/[E] axioms across imports, strips *.raw.ts value imports from *.sig.ts, and handles bounded finite types", () => {
+  it("reports transitive [T]/[E] axioms, emits zero *.raw.ts imports in *.sig.ts, and computes Cartesian-product finiteness purely in Lean", () => {
     withTempWorkspace(
       {
         "sqlite.raw.ts": `
           export function rawInsert(_sig: AbortSignal, k: string): string { return k; }
-          export type DbErr = { readonly kind: "io_error"; readonly message: string };
         `,
         "codec.sound.ts": `
           import { Decode, IntRange, Sealed, external, law, type Effect, type Infer } from "sound-ts";
-          import { rawInsert, type DbErr } from "./sqlite.raw.ts";
+          import { rawInsert } from "./sqlite.raw.ts";
 
+          export type DbErr = { readonly kind: "io_error"; readonly message: string };
+          export const SmallRange = IntRange("SmallRange", 0, 10);
+          export type SmallRange = Infer<typeof SmallRange>;
           export const HugePrice = IntRange("HugePrice", 0, 1_000_000);
           export type HugePrice = Infer<typeof HugePrice>;
 
@@ -278,14 +277,21 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
             return sealSorted([]);
           }
 
-          // Truly finite domains (boolean & finite tuple) -> ZERO [T]!
+          // Truly finite domains (0-arg, boolean, tuple, small IntRange <= 1024) -> ZERO [T]!
+          export const zeroArgLaw = law(() => true);
           export const finiteBoolLaw = law((b: boolean) => b || !b);
           export const finiteTupleLaw = law((p: readonly [boolean, boolean]) => p[0] || !p[0]);
+          export const smallRangeLaw = law((n: SmallRange) => n >= 0);
 
-          // Infinite / too-large domains (string, function, huge IntRange > 1024) -> MUST appear in [T]!
+          // Infinite or Cartesian-product > 1024 -> MUST appear in [T]!
           export const roundTripLaw = law((s: string) => s.length >= 0);
           export const fnLaw = law((f: (x: string) => boolean) => f("a") || !f("a"));
           export const hugeRangeLaw = law((p: HugePrice) => p >= 0);
+          export const cartesianOverflowLaw = law(
+            (b1: boolean, b2: boolean, b3: boolean, b4: boolean, b5: boolean,
+             b6: boolean, b7: boolean, b8: boolean, b9: boolean, b10: boolean, b11: boolean) =>
+              b1 || !b1 || b2 || b3 || b4 || b5 || b6 || b7 || b8 || b9 || b10 || b11,
+          );
 
           const insertInternal = external({
             name: "sqlite.insertRow",
@@ -300,8 +306,7 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         `,
         "app.sound.ts": `
           import type { Effect } from "sound-ts";
-          import { runInsert } from "./codec.sound.ts";
-          import type { DbErr } from "./sqlite.raw.ts";
+          import { runInsert, type DbErr } from "./codec.sound.ts";
           export function saveKey(k: string): Effect<string, DbErr> {
             return runInsert(k);
           }
@@ -315,23 +320,29 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         assert.equal(appOnly.ok, true);
         assert.equal(appOnly.axioms.length, 1);
         const appAx = appOnly.axioms[0]!;
-        assert.deepEqual(appAx.testingAxioms, ["SortedList.seal", "roundTripLaw", "fnLaw", "hugeRangeLaw"]);
+        assert.deepEqual(appAx.testingAxioms, [
+          "SortedList.seal",
+          "roundTripLaw",
+          "fnLaw",
+          "hugeRangeLaw",
+          "cartesianOverflowLaw",
+        ]);
         assert.deepEqual(appAx.externalAxioms, ["sqlite.insertRow"]);
 
-        // Also check codec.sig.ts stripped `rawInsert` value import while keeping `type DbErr`
+        // codec.sig.ts MUST contain ZERO references to sqlite.raw.ts!
         const full = runSoundTsCheck([path.join(dir, "codec.sound.ts")], checkOpts());
         assert.equal(full.ok, true);
         const sig = full.sigFiles[0]!;
         assert.ok(sig.content.includes('export const SortedList = Sealed("SortedList"'));
         assert.ok(!sig.content.includes("sealSorted"));
+        assert.ok(!sig.content.includes("sqlite.raw.ts"));
         assert.ok(!sig.content.includes("rawInsert"));
-        assert.ok(sig.content.includes('import type { DbErr } from "./sqlite.raw.ts";'));
         assert.ok(sig.content.includes('External<"sqlite.insertRow"'));
       },
     );
   });
 
-  it("rejects too-tight IntRange.seal, intermediate overflow, shadowing bypass, and .seal alias bypass", () => {
+  it("rejects too-tight IntRange.seal, intermediate overflow, shadowing bypass, variable capture, and .seal alias bypass", () => {
     withTempWorkspace(
       {
         "overflow.sound.ts": `
@@ -344,6 +355,8 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
           export type Tight = Infer<typeof Tight>;
           export const Big = IntRange("Big", 0, 1_000_000_000);
           export type Big = Infer<typeof Big>;
+          export const Small = IntRange("Small", 0, 10);
+          export type Small = Infer<typeof Small>;
 
           export function tooTight(p: Price, q: Qty, fee: Price): Tight {
             return Tight.seal(p * q + fee);
@@ -351,14 +364,21 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
           export function intermediateOverflow(x: Big): Big {
             return Big.seal(x * x - x * x);
           }
-          // Red-team shadowing bypass: inner wider/unbounded x MUST shadow outer Qty!
+          // Red-team variable capture exploit (C6): 'a' captures outer 'x: Big', NOT inner 'x: Small'!
+          export function captureExploit(x: Big): Small {
+            const a = x + 0;
+            {
+              const x: Small = Small.seal(0);
+              const _useInner = x;
+              return Small.seal(a);
+            }
+          }
           export function shadowWider(x: Qty): (x: Big) => Qty {
             return (x: Big) => Qty.seal(x);
           }
           export function shadowPlain(x: Qty): (x: number) => Qty {
             return (x: number) => Qty.seal(x);
           }
-          // Red-team alias / parens / destructuring bypass of IntRange.seal!
           export function aliasBypass(n: number): Qty {
             const s = Qty.seal;
             return s(n);
@@ -381,13 +401,13 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         const capErrors = res.kernelDiagnostics.filter(
           (d) => d.code === "SOUNDTS_SEAL_CAPABILITY_VIOLATION",
         );
-        assert.equal(rangeErrors.length, 4, `Expected 4 range failures (tooTight, overflow, shadowWider, shadowPlain), got ${rangeErrors.length}`);
-        assert.equal(capErrors.length, 3, `Expected 3 seal-capability violations (alias, paren, destr), got ${capErrors.length}`);
+        assert.equal(rangeErrors.length, 5, `Expected 5 range failures (incl. captureExploit), got ${rangeErrors.length}`);
+        assert.equal(capErrors.length, 3, `Expected 3 seal-capability violations, got ${capErrors.length}`);
       },
     );
   });
 
-  it("rejects outer `.ts` boundary bypasses (IntRange.seal direct/aliased/destructured + Sealed.opaque/withSeal)", () => {
+  it("rejects ALL outer `.ts` boundary bypasses (direct, aliased, bracket, destructured, parameter destructuring)", () => {
     withTempWorkspace(
       {
         "types.sound.ts": `
@@ -398,13 +418,21 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         "server.ts": `
           import { Sealed } from "sound-ts";
           import { Price } from "./types.sound.ts";
+          // Allowed tryOnly Sealed call in outer .ts:
+          export const OkBrand = Sealed("OkOuter", (n: number) => n > 0);
+          // All forbidden bypasses:
           export const direct = Price.seal(100);
           const aliased = Price.seal;
           export const viaAlias = aliased(200);
           const { seal } = Price;
           export const viaDestr = seal(300);
+          export const viaBracket = Price["seal"](400);
+          export const viaParamDestr = ({ seal: s }: typeof Price) => s(500);
           export const forgedOpaque = Sealed.opaque("Fake");
           export const forgedWith = Sealed.withSeal("Fake2", (n: number) => n > 0);
+          export const forgedBracket = Sealed["opaque"]("Fake3");
+          const { withSeal } = Sealed;
+          export const forgedDestr = withSeal("Fake4", (n: number) => n > 0);
         `,
       },
       (_dir, files) => {
@@ -412,13 +440,13 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         assert.equal(res.ok, false);
         const rangeOuter = res.kernelDiagnostics.filter((d) => d.code === "SOUNDTS_INTRANGE_SEAL_OUTSIDE_SOUND");
         const sealOuter = res.kernelDiagnostics.filter((d) => d.code === "SOUNDTS_SEAL_FORBIDDEN_OUTSIDE_SOUND");
-        assert.equal(rangeOuter.length, 3);
-        assert.equal(sealOuter.length, 2);
+        assert.equal(rangeOuter.length, 5, `Expected 5 outer IntRange.seal blocks, got ${rangeOuter.length}`);
+        assert.equal(sealOuter.length, 4, `Expected 4 outer Sealed blocks, got ${sealOuter.length}`);
       },
     );
   });
 
-  it("RED-TEAM REGRESSION: blocks RCE PropertyAccess, union-array mutation, node:fs import, aliasing, duplicate brands, recursive types, ?, polymorphic ===, indirect recursion, unused Effect, and ReadonlyMap", () => {
+  it("RED-TEAM SUITE 1: blocks RCE, union-array mutation, node:fs, aliasing, duplicate brands, recursive types, ?, polymorphic ===, indirect recursion, unused Effect, ReadonlyMap", () => {
     withTempWorkspace(
       {
         "raw.raw.ts": `
@@ -442,33 +470,26 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
           import { rawEvil } from "./raw.raw.ts";
           import { Effect, Sealed as S } from "sound-ts";
 
-          // 1. Recursive types (direct & mutual)
           export interface Self { readonly fn: (s: Self) => never; }
           export type MutA = { readonly b: MutB };
           export type MutB = { readonly a: MutA };
 
-          // 2. Optional properties & optional/default params & fail-open type nodes & ReadonlyMap
           export type OptProp = { readonly y?: string };
           export type BadCtor = new () => unknown;
           export type BadTpl = \`prefix_\${string}\`;
           export type BadMap = ReadonlyMap<string, number>;
           export function badParams(a?: number, b: number = 1): number { return (a ?? 0) + b; }
-
-          // 3. Polymorphic equality (breaks relational parametricity!)
           export function polyEq<T>(a: T, b: T): boolean { return a === b; }
 
-          // 4. RCE via PropertyAccess (fn.constructor.call) & union-array mutation
           export function rce(fn: (x: number) => number, cond: boolean): unknown {
             const arr = cond ? [1, 2] : ["a"];
             const _m = arr.reverse();
             return fn.constructor;
           }
 
-          // 5. Indirect recursion (parenthesized call + const arrow)
           export function parenLoop(n: number): number { return (parenLoop)(n + 1); }
           export const constRec = (n: number): number => constRec(n + 1);
 
-          // 6. Bound-but-unused Effect & Effect.gen with params & top-level-only Sealed inside fn & raw direct call
           export function miscBypasses(): Effect<number, never> {
             const unusedEff = Effect.ok(1);
             const _leak = S.opaque("HiddenInsideFn");
@@ -485,19 +506,115 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         const codes = new Set(res.kernelDiagnostics.map((d) => d.code));
         const allMsgs = res.kernelDiagnostics.map((d) => `[${d.code}] ${d.message}`).join("\n");
         for (const expected of [
-          "SOUNDTS_DUPLICATE_BRAND_NAME",        // dup1 & dup2 both declare "UniqueToken" (even via alias S!)
-          "SOUNDTS_FORBIDDEN_IMPORT",            // node:fs
-          "SOUNDTS_RAW_IMPORT_OUTSIDE_EXTERNAL", // rawEvil() called directly
-          "SOUNDTS_RECURSIVE_TYPE_FORBIDDEN",    // Self & MutA/MutB
-          "SOUNDTS_OPTIONAL_PROP_FORBIDDEN",     // readonly y?: string & a?: number
-          "SOUNDTS_UNSUPPORTED_TYPE",            // ConstructorType & TemplateLiteralType
-          "SOUNDTS_UNSUPPORTED_TYPE_REF",        // ReadonlyMap removed
-          "SOUNDTS_POLYMORPHIC_EQUALITY",        // <T>(a: T, b: T) => a === b
-          "SOUNDTS_FORBIDDEN_MEMBER",            // fn.constructor
-          "SOUNDTS_UNSUPPORTED_ARRAY_METHOD",    // union-array .reverse()
-          "SOUNDTS_RECURSION_FORBIDDEN",         // (parenLoop) & constRec
-          "SOUNDTS_UNUSED_EFFECT",               // const unusedEff = Effect.ok(1)
-          "SOUNDTS_TOP_LEVEL_FACTORY_ONLY",      // S.opaque inside fn
+          "SOUNDTS_DUPLICATE_BRAND_NAME",
+          "SOUNDTS_FORBIDDEN_IMPORT",
+          "SOUNDTS_RAW_IMPORT_OUTSIDE_EXTERNAL",
+          "SOUNDTS_RECURSIVE_TYPE_FORBIDDEN",
+          "SOUNDTS_OPTIONAL_PROP_FORBIDDEN",
+          "SOUNDTS_UNSUPPORTED_TYPE",
+          "SOUNDTS_UNSUPPORTED_TYPE_REF",
+          "SOUNDTS_POLYMORPHIC_EQUALITY",
+          "SOUNDTS_FORBIDDEN_MEMBER",
+          "SOUNDTS_UNSUPPORTED_ARRAY_METHOD",
+          "SOUNDTS_RECURSION_FORBIDDEN",
+          "SOUNDTS_UNUSED_EFFECT",
+          "SOUNDTS_TOP_LEVEL_FACTORY_ONLY",
+        ]) {
+          assert.ok(codes.has(expected), `Missing ${expected}; got codes: ${[...codes].join(", ")}\n${allMsgs}`);
+        }
+      },
+    );
+  });
+
+  it("RED-TEAM SUITE 2 (Re-Audit C1-C8 & M2): blocks raw import type, AbortSignal, array destructure, dynamic tuple index, template/boolean/switch/array/deepEqual parametricity, law/Sealed recursion, TDZ, method tear-off, 1-arg reduce, 0-arg toSorted, .with, withSeal rest, mutable array export", () => {
+    withTempWorkspace(
+      {
+        "evil.raw.ts": `
+          export type Any = any;
+        `,
+        "helper.sound.ts": `
+          export const okVal: number = 1;
+        `,
+        "redteam2.sound.ts": `
+          import type { Any } from "./evil.raw.ts";
+          import { Effect, Sealed, deepEqual, law } from "sound-ts";
+          export { okVal } from "./helper.sound.ts";
+
+          // C2: AbortSignal is forbidden
+          export function badSignal(s: AbortSignal): unknown { return s; }
+
+          // C1: Any from evil.raw.ts
+          export function badAny(x: Any): number { return x; }
+
+          // C4: Array destructuring & dynamic tuple indexing
+          export function oobArr(xs: readonly number[], i: number): number {
+            const [first] = xs;
+            const tup: readonly [string] = ["ok"];
+            const _t = tup[i];
+            return first;
+          }
+
+          // C5: Template coercion, non-boolean conditions, switch poly eq, array poly methods, poly deepEqual
+          export function polyBypasses<T>(a: T, b: T): boolean {
+            const _s = \`\${a}\`;
+            const _not = !a;
+            const _inc = [a].includes(b);
+            const _jn = [a].join(",");
+            const _de = deepEqual(a, b);
+            switch (a) {
+              case b:
+                return true;
+              default:
+                return false;
+            }
+          }
+
+          // C7: Self-recursive law, self-recursive Sealed, top-level TDZ
+          export const badRecLaw: (n: number) => never = law((n: number): never => badRecLaw(n));
+          export const badRecSeal = Sealed("BadRecSeal", (n: number): boolean => badRecSeal.predicate(n));
+          export function readLater(): number { return laterConst; }
+          export const tdzBoom: number = readLater();
+          export const laterConst: number = 42;
+
+          // M2 / Arch-B: method tear-off, 1-arg reduce, 0-arg toSorted, .with, array object-destr, withSeal ...rest, mutable const
+          const { brand: RestBrand, ...restLeak } = Sealed.withSeal("RestBrand", (n: number) => n > 0);
+          export const mutableLeak = [1, 2].slice();
+          export function methodBypasses(xs: readonly number[], s: string): number {
+            const detached = s.slice;
+            const _f = detached;
+            const { forEach } = xs;
+            const _fe = forEach;
+            const _r = xs.reduce((a, b) => a + b);
+            const _ts = xs.toSorted();
+            const _w = xs.with(0, 1);
+            const _l = restLeak;
+            const _b = RestBrand;
+            const _e = Effect.ok(1);
+            return 0;
+          }
+        `,
+      },
+      (_dir, files) => {
+        const res = runSoundTsCheck(files, checkOpts());
+        assert.equal(res.ok, false);
+        const codes = new Set(res.kernelDiagnostics.map((d) => d.code));
+        const allMsgs = res.kernelDiagnostics.map((d) => `[${d.code}] ${d.message}`).join("\n");
+        for (const expected of [
+          "SOUNDTS_FORBIDDEN_IMPORT",         // import type from evil.raw.ts & export ... from
+          "SOUNDTS_UNSUPPORTED_TYPE_REF",     // AbortSignal
+          "SOUNDTS_UNSAFE_ARRAY_DESTRUCTURE", // const [first] = xs
+          "SOUNDTS_DYNAMIC_INDEX",            // tup[i]
+          "SOUNDTS_UNSAFE_TEMPLATE_INTERP",   // `${a}`
+          "SOUNDTS_NON_BOOLEAN_CONDITION",    // !a
+          "SOUNDTS_POLYMORPHIC_EQUALITY",     // switch, includes, join, deepEqual
+          "SOUNDTS_RECURSION_FORBIDDEN",      // badRecLaw & badRecSeal
+          "SOUNDTS_TOP_LEVEL_TDZ",            // tdzBoom -> readLater -> laterConst
+          "SOUNDTS_METHOD_TEAROFF_FORBIDDEN", // s.slice
+          "SOUNDTS_UNSAFE_ARRAY_METHOD",      // 1-arg reduce & 0-arg toSorted
+          "SOUNDTS_UNSUPPORTED_ARRAY_METHOD", // .with
+          "SOUNDTS_UNSUPPORTED_MEMBER",       // const { forEach } = xs
+          "SOUNDTS_UNSUPPORTED_SYNTAX",       // ...rest on Sealed.withSeal
+          "SOUNDTS_NON_READONLY_ARRAY",       // export const mutableLeak = [1, 2].slice()
         ]) {
           assert.ok(codes.has(expected), `Missing ${expected}; got codes: ${[...codes].join(", ")}\n${allMsgs}`);
         }
@@ -556,17 +673,17 @@ describe("End-to-End Lean Unified CoreExpr Kernel + Ultra-Thin TS Bridge", () =>
         const codes = new Set(res.kernelDiagnostics.map((d) => d.code));
         const messages = res.kernelDiagnostics.map((d) => d.message).join("\n");
         for (const expectedCode of [
-          "SOUNDTS_FORBIDDEN_IMPORT",           // runEffect & runDecoder
-          "SOUNDTS_UNSUPPORTED_TYPE_REF",       // PrivateHelper not in public scope!
-          "SOUNDTS_NON_READONLY_PROP",          // mutable: number
-          "SOUNDTS_NON_READONLY_ARRAY",         // number[]
-          "SOUNDTS_UNSUPPORTED_SYNTAX",         // async, for..of, throw, new, as
-          "SOUNDTS_UNSUPPORTED_TYPE",           // any
-          "SOUNDTS_MUTABLE_BINDING",            // let acc
-          "SOUNDTS_UNUSED_EFFECT",              // Effect.ok(1);
-          "SOUNDTS_UNBOUND_OR_FORBIDDEN_IDENT", // Object, console
-          "SOUNDTS_RECURSION_FORBIDDEN",        // badAll <-> bFn
-          "SOUNDTS_CIRCULAR_IMPORT",            // a.sound.ts <-> b.sound.ts
+          "SOUNDTS_FORBIDDEN_IMPORT",
+          "SOUNDTS_UNSUPPORTED_TYPE_REF",
+          "SOUNDTS_NON_READONLY_PROP",
+          "SOUNDTS_NON_READONLY_ARRAY",
+          "SOUNDTS_UNSUPPORTED_SYNTAX",
+          "SOUNDTS_UNSUPPORTED_TYPE",
+          "SOUNDTS_MUTABLE_BINDING",
+          "SOUNDTS_UNUSED_EFFECT",
+          "SOUNDTS_UNBOUND_OR_FORBIDDEN_IDENT",
+          "SOUNDTS_RECURSION_FORBIDDEN",
+          "SOUNDTS_CIRCULAR_IMPORT",
         ]) {
           assert.ok(codes.has(expectedCode), `Missing ${expectedCode}; got:\n${[...codes].join(", ")}\n${messages}`);
         }

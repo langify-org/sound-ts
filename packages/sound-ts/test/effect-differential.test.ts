@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { invokeKernel } from "../src/bridge.ts";
-import { Decode, Effect, external, runEffect, runEffectWithSignal } from "../src/runtime.ts";
+import { Decode, Effect, external, inspectEffectTag, runEffect, runEffectWithSignal } from "../src/runtime.ts";
 
 interface EffectOracleRes {
   readonly effectOracle: {
@@ -36,15 +36,40 @@ function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () => {
-  it("constructs transparent 5-primitive Effect AST data mirroring Lean EffectProg", () => {
-    assert.equal(Effect.ok("hi").ast.tag, "pure");
-    assert.equal(Effect.fold(Effect.ok("hi"), () => Effect.ok("ok"), () => Effect.err("e")).ast.tag, "fold");
-    assert.equal(Effect.all([Effect.ok("a")]).ast.tag, "all");
-    assert.equal(Effect.race([Effect.ok("a")]).ast.tag, "race");
+  it("constructs WeakMap-hidden 5-primitive Effect AST data mirroring Lean EffectProg (zero exposed .ast)", () => {
+    const okEff = Effect.ok("hi");
+    assert.equal("ast" in okEff, false, "Effect token must NOT expose .ast property");
+    assert.equal(inspectEffectTag(okEff), "pure");
+    assert.equal(inspectEffectTag(Effect.fold(Effect.ok("hi"), () => Effect.ok("ok"), () => Effect.err("e"))), "fold");
+    assert.equal(inspectEffectTag(Effect.all([Effect.ok("a")])), "all");
+    assert.equal(inspectEffectTag(Effect.race([Effect.ok("a")])), "race");
     assert.equal(
-      Effect.bracket(Effect.ok("r"), () => Effect.ok("u"), () => Effect.ok(undefined)).ast.tag,
+      inspectEffectTag(Effect.bracket(Effect.ok("r"), () => Effect.ok("u"), () => Effect.ok(undefined))),
       "bracket",
     );
+  });
+
+  it("bracket still runs release even if an outer-JS use callback throws synchronously", async () => {
+    let released = false;
+    let exitKind = "";
+    await assert.rejects(
+      runEffect(
+        Effect.bracket(
+          Effect.ok("handle"),
+          () => {
+            throw new Error("sync use boom");
+          },
+          (_r, exit) => {
+            released = true;
+            exitKind = exit.kind;
+            return Effect.ok(undefined);
+          },
+        ),
+      ),
+      /sync use boom/,
+    );
+    assert.equal(released, true);
+    assert.equal(exitKind, "err");
   });
 
   it("containment: external safely catches Object.create(null) throw and hostile Proxy getter", async () => {

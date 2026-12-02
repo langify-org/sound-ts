@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
+  DEFAULT_COMPILER_OPTIONS,
   dumpFiles,
   invokeKernel,
   type CheckResponseIR,
@@ -70,7 +71,7 @@ function formatTscDiagnostics(diags: readonly ts.Diagnostic[]): string[] {
 
 /** In-memory `tsc --strict` cross-check proving that every generated `*.sig.ts` has the
     EXACT same exported value surface AND exported type/interface definitions as its `*.sound.ts`
-    (excluding `__External_*` stamps), with direct assignability diagnostics naming mismatched symbols. */
+    (excluding `__External_*` stamps), using a proper `CompilerHost.resolveModuleNames` resolver. */
 export function verifySigEquivalenceInMemory(
   sigFiles: readonly GeneratedSigIR[],
   compilerOptions: ts.CompilerOptions,
@@ -81,8 +82,7 @@ export function verifySigEquivalenceInMemory(
 
   for (let i = 0; i < sigFiles.length; i += 1) {
     const sig = sigFiles[i]!;
-    const rewrittenSig = sig.content.replaceAll('"sound-ts"', JSON.stringify(runtimePath));
-    virtualFiles.set(path.resolve(sig.sigFilePath), rewrittenSig);
+    virtualFiles.set(path.resolve(sig.sigFilePath), sig.content);
     rootNames.push(path.resolve(sig.sigFilePath));
 
     const harnessPath = path.join(path.dirname(sig.sigFilePath), `__soundts_sig_equiv_${i}.ts`);
@@ -121,6 +121,20 @@ export function verifySigEquivalenceInMemory(
       if (v !== undefined) return ts.createSourceFile(fileName, v, languageVersion);
       return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     },
+    resolveModuleNameLiterals(moduleLiterals, containingFile, redirectedReference, options) {
+      return moduleLiterals.map((lit) => {
+        if (lit.text === "sound-ts") {
+          return {
+            resolvedModule: {
+              resolvedFileName: runtimePath,
+              extension: ts.Extension.Ts,
+              isExternalLibraryImport: false,
+            },
+          };
+        }
+        return ts.resolveModuleName(lit.text, containingFile, options, host, undefined, redirectedReference);
+      });
+    },
   };
 
   const prog = ts.createProgram(rootNames, compilerOptions, host);
@@ -131,18 +145,7 @@ export function runSoundTsCheck(
   targets: readonly string[],
   options: CheckOptions = {},
 ): CheckRunResult {
-  const compilerOptions: ts.CompilerOptions = options.compilerOptions ?? {
-    target: ts.ScriptTarget.ES2024,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    strict: true,
-    noUncheckedIndexedAccess: true,
-    exactOptionalPropertyTypes: true,
-    allowImportingTsExtensions: true,
-    erasableSyntaxOnly: true,
-    noEmit: true,
-    skipLibCheck: true,
-  };
+  const compilerOptions: ts.CompilerOptions = options.compilerOptions ?? DEFAULT_COMPILER_OPTIONS;
   const filesList = collectTsFiles(targets);
   const { files, program } = dumpFiles(filesList, compilerOptions);
 
@@ -163,7 +166,6 @@ export function runSoundTsCheck(
     tscDiags.push(...equivDiags);
   }
 
-  // Write/diff `*.sig.ts` ONLY for requested target files after BOTH Lean kernel AND `tsc` equivalence pass!
   const targetSigFiles = res.sigFiles.filter((s) => s.isTargetFile);
   if (res.ok && tscDiags.length === 0) {
     for (const sig of targetSigFiles) {

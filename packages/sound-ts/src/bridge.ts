@@ -1,7 +1,7 @@
 // Ultra-thin TypeScript Compiler API bridge to Lean 4's `sound-ts-kernel`.
-// ZERO SoundTS policy or AST classification logic lives here:
-// it mechanically dumps every `ts.Node` via a single `ts.forEachChild` recursion
-// plus exact `TypeChecker` facts into JSON for Lean's whitelist elaborator.
+// ZERO SoundTS policy logic lives here (no finiteness calculation, no forbidden-member
+// lists, no SoundTS AST special cases): it mechanically dumps every `ts.Node` via
+// `ts.forEachChild` plus minimal raw `TypeChecker` facts into JSON for Lean.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,15 +18,19 @@ export interface RawTypeMeta {
   readonly typeText: string;
   readonly isArray: boolean;
   readonly hasArrayLike: boolean;
+  readonly isMutableArray: boolean;
+  readonly isTuple: boolean;
+  readonly tupleLen?: number;
+  readonly elemHasTypeParam: boolean;
   readonly isString: boolean;
   readonly hasStringLike: boolean;
   readonly isNumber: boolean;
+  readonly isBoolean: boolean;
+  readonly isTemplateSafe: boolean;
   readonly isPrimitiveEq: boolean;
   readonly isUndefinedOrNull: boolean;
   readonly hasTypeParam: boolean;
-  readonly isFunction: boolean;
   readonly isEffect: boolean;
-  readonly isFinite: boolean;
   readonly ownProps: readonly string[];
   readonly rangeBounds?: readonly [number, number];
   readonly brandBounds?: readonly [number, number];
@@ -91,24 +95,22 @@ export interface CheckResponseIR {
   readonly axioms: readonly ModuleAxiomsIR[];
 }
 
+export const DEFAULT_COMPILER_OPTIONS: ts.CompilerOptions = {
+  target: ts.ScriptTarget.ES2024,
+  module: ts.ModuleKind.NodeNext,
+  moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  strict: true,
+  noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true,
+  allowImportingTsExtensions: true,
+  erasableSyntaxOnly: true,
+  noEmit: true,
+  skipLibCheck: true,
+};
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultKernelPath = path.resolve(__dirname, "../../../formal/.lake/build/bin/sound-ts-kernel");
 const runtimeNormPath = safeRealPath(path.resolve(__dirname, "./runtime.ts"));
-
-const FINITE_CARDINALITY_LIMIT = 1024;
-const FORBIDDEN_PROTO_PROPS = new Set([
-  "constructor",
-  "prototype",
-  "__proto__",
-  "call",
-  "apply",
-  "bind",
-  "toString",
-  "valueOf",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-]);
 
 function safeRealPath(p: string): string {
   try {
@@ -135,25 +137,6 @@ export function invokeKernel<TRes>(request: unknown): TRes {
   return JSON.parse(stdout) as TRes;
 }
 
-function isInternalPropName(name: string): boolean {
-  return name.startsWith("__") || name.startsWith("__@");
-}
-
-function isBrandOrMarkerType(t: ts.Type): boolean {
-  const symName = t.getSymbol()?.getName();
-  if (symName === "SealedNominalMarker") return true;
-  if (t.flags & ts.TypeFlags.Object) {
-    const props = t.getProperties();
-    if (
-      props.length > 0 &&
-      props.every((p) => p.name.includes("SEALED_BRAND") || p.name.includes("RANGE_META") || p.name === "__soundts_nominal")
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isSingleArrayOrTuple(checker: ts.TypeChecker, type: ts.Type): boolean {
   if (checker.isArrayType(type) || checker.isTupleType(type) || type.getSymbol()?.getName() === "ReadonlyArray") {
     return true;
@@ -170,6 +153,31 @@ function isAllArrayLike(checker: ts.TypeChecker, type: ts.Type): boolean {
 function hasAnyArrayLike(checker: ts.TypeChecker, type: ts.Type): boolean {
   if (type.isUnion()) return type.types.some((m) => hasAnyArrayLike(checker, m));
   return isSingleArrayOrTuple(checker, type);
+}
+
+function isMutableArrayType(checker: ts.TypeChecker, type: ts.Type): boolean {
+  if (checker.isArrayType(type)) return true;
+  if (type.isUnion()) return type.types.some((m) => isMutableArrayType(checker, m));
+  return false;
+}
+
+function readFixedTupleLen(checker: ts.TypeChecker, type: ts.Type): number | undefined {
+  if (checker.isTupleType(type)) {
+    const ref = type as ts.TypeReference;
+    const target = ref.target as ts.TupleType;
+    if (target.hasRestElement) return undefined;
+    if (target.elementFlags.some((f) => Boolean(f & (ts.ElementFlags.Optional | ts.ElementFlags.Rest | ts.ElementFlags.Variadic)))) {
+      return undefined;
+    }
+    return checker.getTypeArguments(ref).length;
+  }
+  if (type.isIntersection()) {
+    for (const m of type.types) {
+      const len = readFixedTupleLen(checker, m);
+      if (len !== undefined) return len;
+    }
+  }
+  return undefined;
 }
 
 function isStringType(type: ts.Type): boolean {
@@ -190,6 +198,29 @@ function isNumberType(type: ts.Type): boolean {
   if (type.flags & ts.TypeFlags.NumberLike) return true;
   if (type.isIntersection()) return type.types.some(isNumberType);
   if (type.isUnion()) return type.types.length > 0 && type.types.every(isNumberType);
+  return false;
+}
+
+function isBooleanType(type: ts.Type): boolean {
+  if (type.flags & ts.TypeFlags.BooleanLike) return true;
+  if (type.isIntersection()) return type.types.some(isBooleanType);
+  if (type.isUnion()) return type.types.length > 0 && type.types.every(isBooleanType);
+  return false;
+}
+
+function isBigIntType(type: ts.Type): boolean {
+  if (type.flags & ts.TypeFlags.BigIntLike) return true;
+  if (type.isIntersection()) return type.types.some(isBigIntType);
+  if (type.isUnion()) return type.types.length > 0 && type.types.every(isBigIntType);
+  return false;
+}
+
+function isTemplateSafeType(type: ts.Type): boolean {
+  if (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike)) {
+    return true;
+  }
+  if (type.isIntersection()) return type.types.some(isTemplateSafeType);
+  if (type.isUnion()) return type.types.length > 0 && type.types.every(isTemplateSafeType);
   return false;
 }
 
@@ -218,8 +249,8 @@ function isPrimitiveEqType(type: ts.Type): boolean {
   return false;
 }
 
-function containsTypeParam(type: ts.Type, seen = new Set<ts.Type>()): boolean {
-  if (seen.has(type)) return false;
+function containsTypeParam(checker: ts.TypeChecker, type: ts.Type, depth = 0, seen = new Set<ts.Type>()): boolean {
+  if (depth > 5 || seen.has(type)) return false;
   seen.add(type);
   if (
     type.flags &
@@ -231,8 +262,34 @@ function containsTypeParam(type: ts.Type, seen = new Set<ts.Type>()): boolean {
   ) {
     return true;
   }
-  if (type.isUnionOrIntersection()) return type.types.some((m) => containsTypeParam(m, seen));
+  if (type.isUnionOrIntersection()) {
+    return type.types.some((m) => containsTypeParam(checker, m, depth + 1, seen));
+  }
+  if (type.flags & ts.TypeFlags.Object) {
+    const objFlags = (type as ts.ObjectType).objectFlags;
+    if (objFlags & ts.ObjectFlags.Reference) {
+      for (const arg of checker.getTypeArguments(type as ts.TypeReference)) {
+        if (containsTypeParam(checker, arg, depth + 1, seen)) return true;
+      }
+    }
+    if (!isSingleArrayOrTuple(checker, type) && type.getCallSignatures().length === 0) {
+      for (const p of type.getProperties()) {
+        if (p.name.startsWith("__")) continue;
+        if (containsTypeParam(checker, checker.getTypeOfSymbol(p), depth + 1, seen)) return true;
+      }
+    }
+  }
   return false;
+}
+
+function arrayElemHasTypeParam(checker: ts.TypeChecker, type: ts.Type): boolean {
+  if (type.isUnion()) return type.types.some((m) => arrayElemHasTypeParam(checker, m));
+  if (type.isIntersection()) return type.types.some((m) => arrayElemHasTypeParam(checker, m));
+  if (checker.isTupleType(type)) {
+    return checker.getTypeArguments(type as ts.TypeReference).some((el) => containsTypeParam(checker, el));
+  }
+  const idxTy = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+  return idxTy !== undefined && containsTypeParam(checker, idxTy);
 }
 
 function readRangeMeta(checker: ts.TypeChecker, type: ts.Type): readonly [number, number] | undefined {
@@ -258,90 +315,31 @@ function readBrandBounds(checker: ts.TypeChecker, type: ts.Type): readonly [numb
   return undefined;
 }
 
+function isRuntimeSymbol(sym: ts.Symbol | undefined, expectedName: string): boolean {
+  if (!sym || sym.getName() !== expectedName) return false;
+  return (sym.getDeclarations() ?? []).some((d) => safeRealPath(d.getSourceFile().fileName) === runtimeNormPath);
+}
+
 function isEffectType(checker: ts.TypeChecker, type: ts.Type): boolean {
-  if (type.getSymbol()?.getName() === "Effect") return true;
+  if (isRuntimeSymbol(type.getSymbol(), "Effect")) return true;
   return type.isUnion() && type.types.some((t) => isEffectType(checker, t));
 }
 
-function finiteCardinality(checker: ts.TypeChecker, type: ts.Type, depth = 0): number | undefined {
-  if (depth > 8) return undefined;
-  if (type.flags & ts.TypeFlags.Never) return 0;
-  if (
-    type.flags &
-    (ts.TypeFlags.Undefined |
-      ts.TypeFlags.Null |
-      ts.TypeFlags.Void |
-      ts.TypeFlags.BooleanLiteral |
-      ts.TypeFlags.StringLiteral |
-      ts.TypeFlags.NumberLiteral |
-      ts.TypeFlags.BigIntLiteral)
-  ) {
-    return 1;
-  }
-  if (type.flags & ts.TypeFlags.Boolean) return 2;
-  const range = readRangeMeta(checker, type);
-  if (range !== undefined) {
-    const size = range[1] - range[0] + 1;
-    return size >= 1 && size <= FINITE_CARDINALITY_LIMIT ? size : undefined;
-  }
-  if (type.isUnion()) {
-    let total = 0;
-    for (const m of type.types) {
-      const c = finiteCardinality(checker, m, depth + 1);
-      if (c === undefined) return undefined;
-      total += c;
-      if (total > FINITE_CARDINALITY_LIMIT) return undefined;
-    }
-    return total;
-  }
-  if (type.isIntersection()) {
-    const nonBrand = type.types.filter((m) => !isBrandOrMarkerType(m));
-    if (nonBrand.length === 1) return finiteCardinality(checker, nonBrand[0]!, depth + 1);
-    return undefined;
-  }
-  if (type.flags & ts.TypeFlags.Object) {
-    if (type.getCallSignatures().length > 0 || type.getConstructSignatures().length > 0) return undefined;
-    if (checker.isTupleType(type)) {
-      const ref = type as ts.TypeReference;
-      const target = ref.target as ts.TupleType;
-      if (target.hasRestElement) return undefined;
-      let prod = 1;
-      for (const el of checker.getTypeArguments(ref)) {
-        const c = finiteCardinality(checker, el, depth + 1);
-        if (c === undefined) return undefined;
-        prod *= c;
-        if (prod > FINITE_CARDINALITY_LIMIT) return undefined;
-      }
-      return prod;
-    }
-    if (
-      checker.getIndexInfoOfType(type, ts.IndexKind.String) ||
-      checker.getIndexInfoOfType(type, ts.IndexKind.Number)
-    ) {
-      return undefined;
-    }
-    if (isSingleArrayOrTuple(checker, type)) return undefined;
-    const props = type.getProperties().filter((p) => !isInternalPropName(p.name));
-    if (props.length === 0) return undefined;
-    let prod = 1;
-    for (const p of props) {
-      const c = finiteCardinality(checker, checker.getTypeOfSymbol(p), depth + 1);
-      if (c === undefined) return undefined;
-      prod *= c;
-      if (prod > FINITE_CARDINALITY_LIMIT) return undefined;
-    }
-    return prod;
-  }
-  return undefined;
-}
-
 function extractOwnProps(checker: ts.TypeChecker, type: ts.Type): string[] {
-  if (isSingleArrayOrTuple(checker, type) || isStringType(type) || isNumberType(type)) return [];
-  if (type.getCallSignatures().length > 0 && type.getProperties().length === 0) return [];
+  if (
+    isSingleArrayOrTuple(checker, type) ||
+    isStringType(type) ||
+    isNumberType(type) ||
+    isBooleanType(type) ||
+    isBigIntType(type) ||
+    type.getCallSignatures().length > 0
+  ) {
+    return [];
+  }
   return type
     .getProperties()
     .map((p) => p.name)
-    .filter((name) => !isInternalPropName(name) && !FORBIDDEN_PROTO_PROPS.has(name));
+    .filter((name) => !name.startsWith("__") && !name.startsWith("__@"));
 }
 
 function resolveSoundTsSymbol(node: ts.Node, checker: ts.TypeChecker): string {
@@ -428,19 +426,25 @@ function computeTypeMeta(node: ts.Node, checker: ts.TypeChecker): RawTypeMeta | 
     const t = checker.getTypeAtLocation(node);
     const rangeBounds = readRangeMeta(checker, t);
     const brandBounds = readBrandBounds(checker, t);
+    const tupleLen = readFixedTupleLen(checker, t);
+    const hasTp = containsTypeParam(checker, t);
     return {
       typeText: checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation),
       isArray: isAllArrayLike(checker, t),
       hasArrayLike: hasAnyArrayLike(checker, t),
+      isMutableArray: isMutableArrayType(checker, t),
+      isTuple: tupleLen !== undefined,
+      ...(tupleLen !== undefined ? { tupleLen } : {}),
+      elemHasTypeParam: hasAnyArrayLike(checker, t) ? arrayElemHasTypeParam(checker, t) : false,
       isString: isStringType(t),
       hasStringLike: hasStringLikeType(t),
       isNumber: isNumberType(t),
+      isBoolean: isBooleanType(t),
+      isTemplateSafe: !hasTp && isTemplateSafeType(t),
       isPrimitiveEq: isPrimitiveEqType(t),
       isUndefinedOrNull: isUndefinedOrNullType(t),
-      hasTypeParam: containsTypeParam(t),
-      isFunction: t.getCallSignatures().length > 0,
+      hasTypeParam: hasTp,
       isEffect: isEffectType(checker, t),
-      isFinite: finiteCardinality(checker, t) !== undefined,
       ownProps: extractOwnProps(checker, t),
       ...(rangeBounds ? { rangeBounds } : {}),
       ...(brandBounds ? { brandBounds } : {}),
@@ -462,12 +466,12 @@ function resolveImportInfo(
   let resolved = "";
   const modRes = ts.resolveModuleName(spec, filePath, compilerOptions, ts.sys);
   if (modRes.resolvedModule?.resolvedFileName) {
-    resolved = path.resolve(modRes.resolvedModule.resolvedFileName);
+    resolved = safeRealPath(modRes.resolvedModule.resolvedFileName);
   } else if (spec.startsWith(".")) {
     const cand = path.resolve(path.dirname(filePath), spec);
-    if (program.getSourceFile(cand) || fs.existsSync(cand)) resolved = cand;
+    if (program.getSourceFile(cand) || fs.existsSync(cand)) resolved = safeRealPath(cand);
   }
-  if (spec === "sound-ts" || (resolved !== "" && safeRealPath(resolved) === runtimeNormPath)) {
+  if (spec === "sound-ts" || (resolved !== "" && resolved === runtimeNormPath)) {
     return [resolved, "sound-ts"];
   }
   if (resolved.endsWith(".sound.ts")) return [resolved, "sound-file"];
@@ -483,31 +487,13 @@ function extractCompactText(node: ts.Node, sf: ts.SourceFile, isLeaf: boolean): 
       ? sf.text.slice(node.getStart(sf), node.body.getStart(sf)).trim()
       : node.getText(sf);
   }
-  if (
-    ts.isImportClause(node) ||
-    ts.isTypeParameterDeclaration(node) ||
-    ts.isPropertySignature(node)
-  ) {
+  if (ts.isImportClause(node) || ts.isTypeParameterDeclaration(node) || ts.isPropertySignature(node)) {
     return node.getText(sf);
   }
-  const parent = node.parent;
   if (
-    parent &&
-    ts.isSourceFile(parent) &&
+    node.parent &&
+    ts.isSourceFile(node.parent) &&
     (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isVariableStatement(node))
-  ) {
-    return node.getText(sf);
-  }
-  // Keep predicate source text for top-level `Sealed.withSeal(name, pred)` `*.sig.ts` projection
-  if (
-    ts.isArrowFunction(node) &&
-    parent &&
-    ts.isCallExpression(parent) &&
-    parent.parent &&
-    ts.isVariableDeclaration(parent.parent) &&
-    parent.parent.parent?.parent &&
-    ts.isVariableStatement(parent.parent.parent.parent) &&
-    ts.isSourceFile(parent.parent.parent.parent.parent)
   ) {
     return node.getText(sf);
   }
@@ -549,28 +535,17 @@ export function dumpFiles(
   filePaths: readonly string[],
   compilerOptions?: ts.CompilerOptions,
 ): { readonly files: readonly RawTsFile[]; readonly program: ts.Program } {
-  const absPaths = filePaths.map((p) => path.resolve(p));
-  const options: ts.CompilerOptions = compilerOptions ?? {
-    target: ts.ScriptTarget.ES2024,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    strict: true,
-    noUncheckedIndexedAccess: true,
-    exactOptionalPropertyTypes: true,
-    allowImportingTsExtensions: true,
-    erasableSyntaxOnly: true,
-    noEmit: true,
-    skipLibCheck: true,
-  };
+  const absPaths = filePaths.map((p) => safeRealPath(p));
+  const options: ts.CompilerOptions = compilerOptions ?? DEFAULT_COMPILER_OPTIONS;
   const program = ts.createProgram(absPaths, options);
   const checker = program.getTypeChecker();
   const targetSet = new Set(absPaths);
   const files: RawTsFile[] = [];
 
   for (const sf of program.getSourceFiles()) {
-    const resolvedPath = path.resolve(sf.fileName);
+    const resolvedPath = safeRealPath(sf.fileName);
     if (sf.isDeclarationFile) continue;
-    if (safeRealPath(resolvedPath) === runtimeNormPath) continue;
+    if (resolvedPath === runtimeNormPath) continue;
     if (resolvedPath.includes(`${path.sep}node_modules${path.sep}`)) continue;
     if (resolvedPath.endsWith(".sig.ts") || resolvedPath.endsWith(".raw.ts")) continue;
     const isSoundFile = resolvedPath.endsWith(".sound.ts");

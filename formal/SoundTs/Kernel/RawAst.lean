@@ -3,42 +3,46 @@ import Lean.Data.Json
 /-!
 # SoundTs.Kernel.RawAst
 
-Generic, SoundTS-agnostic TypeScript AST + TypeChecker summary JSON schema dumped by
-the ultra-thin `packages/sound-ts/src/bridge.ts` adapter.
+Generic, SoundTS-agnostic TypeScript AST + minimal `TypeChecker` fact JSON schema dumped by
+the thin `packages/sound-ts/src/bridge.ts` adapter.
 
-The TypeScript bridge performs ZERO SoundTS policy decisions: it walks every `ts.Node`
-uniformly with `ts.forEachChild` and emits `RawTsNode` plus exact `TypeChecker` facts
-(resolved symbol origins, union/intersection type properties, declared own properties,
-finite cardinality bounds). All syntax whitelisting, `RawTsNode → CoreExpr / CoreType`
-elaboration, scope resolution, `Sealed`/`IntRange`/`law`/`external` checks, `*.sig.ts`
-emission, and transitive `axioms` computation happen in Lean.
+The TypeScript bridge performs ZERO SoundTS policy decisions (NO finiteness calculation,
+NO forbidden-property lists, NO SoundTS brand-stripping): it walks every `ts.Node`
+uniformly with `ts.forEachChild` and attaches raw TypeScript `TypeChecker` facts.
+All syntax/type whitelisting, `RawTsNode → CoreExpr / CoreType` lowering, scope resolution,
+Cartesian-product finiteness, 53-bit forward interval proofs, `*.sig.ts` emission, and
+transitive `axioms` computation happen in Lean.
 -/
 
 namespace SoundTs.Kernel
 
 open Lean (Json ToJson FromJson toJson fromJson?)
 
-/-- Source location for diagnostics. -/
+/-- Source location for diagnostics and Phase 3 mutant span targeting. -/
 structure SpanIR where
   line : Nat := 1
   col  : Nat := 1
   deriving Repr, DecidableEq, ToJson, FromJson
 
-/-- Exact TypeChecker facts attached mechanically by `bridge.ts`. -/
+/-- Minimal TypeScript `TypeChecker` facts attached mechanically by `bridge.ts`. -/
 structure RawTypeMeta where
   typeText          : String := ""
   isArray           : Bool := false       -- ALL union branches are array/tuple
   hasArrayLike      : Bool := false       -- ANY union branch is array/tuple
+  isMutableArray    : Bool := false       -- inferred mutable `T[]` (not `ReadonlyArray`)
+  isTuple           : Bool := false       -- fixed-length non-rest tuple
+  tupleLen          : Option Nat := none  -- exact length when `isTuple` is true
+  elemHasTypeParam  : Bool := false       -- array element type contains a type parameter
   isString          : Bool := false       -- ALL union branches are string-like
   hasStringLike     : Bool := false       -- ANY union branch is string-like
   isNumber          : Bool := false       -- ALL union branches are number-like
+  isBoolean         : Bool := false       -- ALL union branches are boolean-like
+  isTemplateSafe    : Bool := false       -- ALL union branches are string | number | boolean (no type params)
   isPrimitiveEq     : Bool := false       -- safe primitive for `===`/`!==`
   isUndefinedOrNull : Bool := false       -- literal `undefined` or `null` type
-  hasTypeParam      : Bool := false       -- contains an unconstrained type parameter
-  isFunction        : Bool := false       -- has call signatures
-  isEffect          : Bool := false       -- is or contains `Effect`
-  isFinite          : Bool := false       -- bounded finite domain (<= 1024 values)
-  ownProps          : List String := []   -- declared own properties (never prototype/reflection)
+  hasTypeParam      : Bool := false       -- contains a type parameter (recursive through arrays/tuples/objects)
+  isEffect          : Bool := false       -- is or contains `sound-ts` `Effect` (verified against runtime path)
+  ownProps          : List String := []   -- declared own properties on record/interface/union/intersection types
   rangeBounds       : Option (Int × Int) := none   -- from `IntRangeValue` `[RANGE_META]`
   brandBounds       : Option (Int × Int) := none   -- from `IntRangeBrand` `{ min, max }`
   soundTsSymbol     : String := ""        -- canonical symbol name if originating from `sound-ts`

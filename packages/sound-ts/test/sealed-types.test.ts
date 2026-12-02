@@ -273,7 +273,26 @@ describe("TypeScript 5.x Sealed / IntRange / Decode / *.sig.ts Type PoC (tsc --s
       (sealed as { ok: boolean }).ok = false;
     }, TypeError);
 
-    // Parametricity-safe declarative Decode combinators + parseJson + runDecoder
+    // Valid DAG shared references MUST succeed (not falsely rejected as cyclic), while true cycles throw!
+    const shared = { n: 1 };
+    const Dag = Sealed(
+      "Dag",
+      (_: { readonly a: { readonly n: number }; readonly b: { readonly n: number } }) => true,
+    );
+    const dagSealed = Dag.trySeal({ a: shared, b: shared });
+    assert.ok(dagSealed !== undefined);
+    assert.equal(dagSealed.a.n, 1);
+    assert.equal(dagSealed.b.n, 1);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic["self"] = cyclic;
+    assert.throws(() => Dag.trySeal(cyclic as never), TypeError);
+    assert.equal(deepEqual(cyclic, cyclic), true);
+    const cyclic2: Record<string, unknown> = {};
+    cyclic2["self"] = cyclic2;
+    assert.equal(deepEqual(cyclic, cyclic2), false);
+
+    // Parametricity-safe declarative Decode combinators + parseJson + runDecoder (incl. plain "constructor" key)
     const OrderDec = Decode.object({
       kind: Decode.literal("order"),
       price: Decode.sealed(Price, Decode.number),
@@ -285,6 +304,10 @@ describe("TypeScript 5.x Sealed / IntRange / Decode / *.sig.ts Type PoC (tsc --s
       assert.equal(okJson.value.price, 500);
       assert.deepEqual(okJson.value.tags, ["a", "b"]);
     }
+    const ctorDec = Decode.object({ constructor: Decode.string });
+    const okCtor = Decode.parseJson(ctorDec, '{"constructor":"plain"}');
+    assert.equal(okCtor.ok, true);
+    if (okCtor.ok) assert.equal(okCtor.value.constructor, "plain");
     const badRange = Decode.parseJson(OrderDec, '{"kind":"order","price":-10,"tags":[]}');
     assert.equal(badRange.ok, false);
     const badNan = runDecoder(Decode.number, Number.NaN);

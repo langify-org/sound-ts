@@ -13,16 +13,17 @@ computation running strictly on unified `CoreModule` IR (`CoreType`, `CoreExpr`,
 
 Passes:
 1. Certified 53-bit interval verification calling Phase 1's proved `SoundTs.inferInterval`,
-   backed by `checkIntervalIR_sound` (zero `sorry`), extracted directly from `CoreExpr` with
-   head-first lexical shadowing and free-variable-filtered local `let`s.
+   backed by `checkIntervalIR_sound` (zero `sorry`), using **1-pass forward interval evaluation**
+   (making variable capture impossible by construction and avoiding unrelated-local poisoning!).
 2. Acyclic type-definition DAG check on `CoreType` (forbids direct & mutual recursive types).
-3. Acyclic intra-module value/call DAG check on `CoreExpr` (forbids direct, mutual,
-   parenthesized, aliased, const-arrow, and higher-order recursion).
-4. Bound-but-unused `Effect` variable detection on `CoreStmt`.
-5. Project-wide unique `Sealed` / `IntRange` brand name enforcement.
-6. Acyclic cross-module import DAG check.
-7. Transitive `sound-ts axioms` closure across imported `*.sound.ts` modules.
-8. Deterministic `*.sig.ts` emission + exported type metadata for `tsc` equivalence verification.
+3. Acyclic intra-module recursion DAG check on `CoreExpr` across `fnDecls`, `valDecls`,
+   `sealedDecls`, AND `lawDecls` (forbids direct, mutual, indirect, and law/Sealed recursion).
+4. Top-level TDZ forward-reference check (prevents module-load `ReferenceError`).
+5. Bound-but-unused `Effect` variable detection on `CoreStmt`.
+6. Pure-Lean Cartesian-product finiteness on `CoreType` (`≤ finiteCardinalityLimit = 1024`)
+   for `law` `[T]` scoping — ZERO finiteness logic in TypeScript!
+7. Project-wide unique `Sealed` / `IntRange` brand names & acyclic cross-module import DAG.
+8. Transitive `sound-ts axioms` closure & deterministic `*.sig.ts` emission.
 -/
 
 namespace SoundTs.Kernel
@@ -115,157 +116,132 @@ theorem checkIntervalIR_sound {chk : CoreIntRangeCheck} {iv : SoundTs.Interval}
               subst hiv; subst hctx; subst hexpr
               exact SoundTs.inferInterval_sound h3 henv
 
-/-! ### 2. Shadowing-Safe & Free-Var-Filtered Interval Extraction on `CoreExpr` -/
+/-! ### 2. Capture-Free 1-Pass Forward Interval Extraction on `CoreExpr` -/
 
 private def coreExprToIntervalExpr : CoreExpr → IntervalExprIR
-  | .intLit v => .intLit v
+  | .intLit v _ => .intLit v
   | .var nm _ => .var nm
-  | .unary "MinusToken" arg => .neg (coreExprToIntervalExpr arg)
-  | .binary "PlusToken" l r => .add (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
-  | .binary "MinusToken" l r => .sub (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
-  | .binary "AsteriskToken" l r => .mul (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
+  | .unary "MinusToken" arg _ => .neg (coreExprToIntervalExpr arg)
+  | .binary "PlusToken" l r _ => .add (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
+  | .binary "MinusToken" l r _ => .sub (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
+  | .binary "AsteriskToken" l r _ => .mul (coreExprToIntervalExpr l) (coreExprToIntervalExpr r)
   | .intSeal lo hi arg _ => .seal lo hi (coreExprToIntervalExpr arg)
-  | .numLit t => .unsupported s!"non-integer literal `{t}`"
-  | .binary op _ _ => .unsupported s!"operator {op}"
-  | .unary op _ => .unsupported s!"unary operator {op}"
+  | .numLit t _ => .unsupported s!"non-integer literal `{t}`"
+  | .binary op _ _ _ => .unsupported s!"operator {op}"
+  | .unary op _ _ => .unsupported s!"unary operator {op}"
   | _ => .unsupported "non-arithmetic expression"
 
-private def intervalFreeVars : IntervalExprIR → List String
-  | .var nm => [nm]
-  | .intLit _ | .unsupported _ => []
-  | .neg a | .seal _ _ a => intervalFreeVars a
-  | .add a b | .sub a b | .mul a b => (intervalFreeVars a ++ intervalFreeVars b).eraseDups
-  | .letE nm bound body =>
-      let bfvs := (intervalFreeVars body).filter (· != nm)
-      (intervalFreeVars bound ++ bfvs).eraseDups
+private abbrev ShadowEnv := List (String × Option (Int × Int))
 
-/-- Wrap ONLY the local `const` bindings (stored innermost-first) actually referenced
-    (transitively) by `body`, preventing unrelated numeric locals like `const len = arr.length`
-    from poisoning `IntRange.seal(...)`! -/
-private def wrapRelevantLets (letsInnerFirst : List (String × IntervalExprIR))
-    (body : IntervalExprIR) : IntervalExprIR :=
-  letsInnerFirst.foldl (fun cur (nm, boundExpr) =>
-    if (intervalFreeVars cur).any (· == nm) then
-      .letE nm boundExpr cur
-    else cur) body
-
-/-- Convert head-first shadowing-aware env `(name, Option (lo, hi))` into deduplicated `IntervalVarIR`.
-    If an inner binding shadows `name` with `none` (non-IntRange), the outer IntRange is HIDDEN! -/
-private def flattenShadowedEnv (envInnerFirst : List (String × Option (Int × Int))) : List IntervalVarIR :=
-  let rec go (seen : List String) : List (String × Option (Int × Int)) → List IntervalVarIR
+private def flattenShadowedEnv (envInnerFirst : ShadowEnv) : List IntervalVarIR :=
+  let rec go (seen : List String) : ShadowEnv → List IntervalVarIR
     | [] => []
     | (nm, rb) :: rest =>
-        if seen.any (· == nm) then
-          go seen rest
+        if seen.any (· == nm) then go seen rest
         else
           match rb with
           | some (lo, hi) => { name := nm, lo, hi } :: go (nm :: seen) rest
           | none          => go (nm :: seen) rest
   go [] envInnerFirst
 
-private abbrev ShadowEnv := List (String × Option (Int × Int))
-private abbrev LocalLetEnv := List (String × IntervalExprIR)
+/-- Evaluate a `const` initializer's 53-bit interval IMMEDIATELY in the declaration-site
+    lexical environment (eliminating variable capture completely!). -/
+private def evalIntervalForward (env : ShadowEnv) (e : CoreExpr) : Option (Int × Int) :=
+  let chk : CoreIntRangeCheck :=
+    { fnName := "<local>", env := flattenShadowedEnv env, expr := coreExprToIntervalExpr e }
+  match checkIntervalIR chk with
+  | .ok (iv, _, _) => some (iv.lo, iv.hi)
+  | .error _       => none
 
-private def pushParamBindings (params : List CoreParam) (env : ShadowEnv) (lets : LocalLetEnv) :
-    ShadowEnv × LocalLetEnv :=
-  params.foldl (fun (e, ls) p =>
-    let e' := (p.name, p.rangeBounds) :: e
-    let ls' := ls.filter (fun kv => kv.1 != p.name)
-    (e', ls')) (env, lets)
+private def pushParamBindings (params : List CoreParam) (env : ShadowEnv) : ShadowEnv :=
+  params.foldl (fun e p => (p.name, p.rangeBounds) :: e) env
 
 mutual
-  private partial def collectExprIntervals (fnName : String) (env : ShadowEnv) (lets : LocalLetEnv)
+  private partial def collectExprIntervals (fnName : String) (env : ShadowEnv)
       (e : CoreExpr) : List CoreIntRangeCheck :=
     match e with
     | .intSeal lo hi arg sp =>
-        let inner := wrapRelevantLets lets (coreExprToIntervalExpr arg)
         let chk : CoreIntRangeCheck :=
           { fnName := fnName
             env := flattenShadowedEnv env
-            expr := .seal lo hi inner
+            expr := .seal lo hi (coreExprToIntervalExpr arg)
             span := sp }
-        chk :: collectExprIntervals fnName env lets arg
-    | .template ps => ps.flatMap (collectExprIntervals fnName env lets)
-    | .unary _ a => collectExprIntervals fnName env lets a
-    | .binary _ l r => collectExprIntervals fnName env lets l ++ collectExprIntervals fnName env lets r
-    | .ternary c t f =>
-        collectExprIntervals fnName env lets c ++
-        collectExprIntervals fnName env lets t ++
-        collectExprIntervals fnName env lets f
-    | .arrayLit es => es.flatMap (collectExprIntervals fnName env lets)
-    | .objLit fs => fs.flatMap (fun kv => collectExprIntervals fnName env lets kv.2)
-    | .propGet o _ => collectExprIntervals fnName env lets o
-    | .indexGet o i => collectExprIntervals fnName env lets o ++ collectExprIntervals fnName env lets i
+        chk :: collectExprIntervals fnName env arg
+    | .template _ ps _ => ps.flatMap (collectExprIntervals fnName env)
+    | .unary _ a _ => collectExprIntervals fnName env a
+    | .binary _ l r _ => collectExprIntervals fnName env l ++ collectExprIntervals fnName env r
+    | .ternary c t f _ =>
+        collectExprIntervals fnName env c ++
+        collectExprIntervals fnName env t ++
+        collectExprIntervals fnName env f
+    | .arrayLit es _ => es.flatMap (collectExprIntervals fnName env)
+    | .objLit fs _ => fs.flatMap (fun kv => collectExprIntervals fnName env kv.2)
+    | .propGet o _ _ => collectExprIntervals fnName env o
+    | .indexGet o i _ => collectExprIntervals fnName env o ++ collectExprIntervals fnName env i
     | .call c args _ =>
-        collectExprIntervals fnName env lets c ++ args.flatMap (collectExprIntervals fnName env lets)
-    | .sealCall _ _ a => collectExprIntervals fnName env lets a
-    | .arrow ps body =>
-        let (env', lets') := pushParamBindings ps env lets
-        collectBodyIntervals fnName env' lets' body
-    | .effectGen stmts => collectStmtsIntervals fnName env lets stmts
-    | .yieldStar eff => collectExprIntervals fnName env lets eff
+        collectExprIntervals fnName env c ++ args.flatMap (collectExprIntervals fnName env)
+    | .methodCall o _ args _ =>
+        collectExprIntervals fnName env o ++ args.flatMap (collectExprIntervals fnName env)
+    | .sealCall _ _ a _ => collectExprIntervals fnName env a
+    | .arrow ps body _ =>
+        collectBodyIntervals fnName (pushParamBindings ps env) body
+    | .effectGen stmts _ => collectStmtsIntervals fnName env stmts
+    | .yieldStar eff _ => collectExprIntervals fnName env eff
     | _ => []
 
-  private partial def collectBodyIntervals (fnName : String) (env : ShadowEnv) (lets : LocalLetEnv)
+  private partial def collectBodyIntervals (fnName : String) (env : ShadowEnv)
       : CoreFnBody → List CoreIntRangeCheck
-    | .expr e => collectExprIntervals fnName env lets e
-    | .block stmts => collectStmtsIntervals fnName env lets stmts
+    | .expr e => collectExprIntervals fnName env e
+    | .block stmts => collectStmtsIntervals fnName env stmts
 
-  private partial def collectStmtsIntervals (fnName : String) (env : ShadowEnv) (lets : LocalLetEnv)
+  private partial def collectStmtsIntervals (fnName : String) (env : ShadowEnv)
       : List CoreStmt → List CoreIntRangeCheck
     | [] => []
     | st :: rest =>
         match st with
-        | .constDecl pat init rb _ _ =>
-            let here := collectExprIntervals fnName env lets init
-            let (env', lets') :=
+        | .constDecl pat init _ rb _ _ =>
+            let here := collectExprIntervals fnName env init
+            let env' :=
               match pat with
               | .ident nm =>
-                  match rb with
-                  | some bounds =>
-                      ((nm, some bounds) :: env, lets.filter (fun kv => kv.1 != nm))
-                  | none =>
-                      ((nm, none) :: env, (nm, coreExprToIntervalExpr init) :: (lets.filter (fun kv => kv.1 != nm)))
+                  let bounds := match rb with
+                    | some b => some b
+                    | none   => evalIntervalForward env init
+                  (nm, bounds) :: env
               | _ =>
-                  let bns := pat.boundNames
-                  let e' := bns.foldl (fun acc n => (n, none) :: acc) env
-                  let ls' := lets.filter (fun kv => !bns.any (· == kv.1))
-                  (e', ls')
-            here ++ collectStmtsIntervals fnName env' lets' rest
-        | .ifStmt c t e =>
-            collectExprIntervals fnName env lets c ++
-            collectStmtsIntervals fnName env lets t ++
-            collectStmtsIntervals fnName env lets e ++
-            collectStmtsIntervals fnName env lets rest
-        | .switchStmt scr cs =>
-            let sChks := collectExprIntervals fnName env lets scr
+                  pat.boundNames.foldl (fun acc n => (n, none) :: acc) env
+            here ++ collectStmtsIntervals fnName env' rest
+        | .ifStmt c t e _ =>
+            collectExprIntervals fnName env c ++
+            collectStmtsIntervals fnName env t ++
+            collectStmtsIntervals fnName env e ++
+            collectStmtsIntervals fnName env rest
+        | .switchStmt scr cs _ =>
+            let sChks := collectExprIntervals fnName env scr
             let cChks := cs.flatMap fun (patOpt, bStmts) =>
-              (match patOpt with | some p => collectExprIntervals fnName env lets p | none => []) ++
-              collectStmtsIntervals fnName env lets bStmts
-            sChks ++ cChks ++ collectStmtsIntervals fnName env lets rest
-        | .returnStmt (some e) =>
-            collectExprIntervals fnName env lets e ++ collectStmtsIntervals fnName env lets rest
-        | .returnStmt none =>
-            collectStmtsIntervals fnName env lets rest
-        | .yieldStmt e =>
-            collectExprIntervals fnName env lets e ++ collectStmtsIntervals fnName env lets rest
-        | .breakStmt =>
-            collectStmtsIntervals fnName env lets rest
+              (match patOpt with | some p => collectExprIntervals fnName env p | none => []) ++
+              collectStmtsIntervals fnName env bStmts
+            sChks ++ cChks ++ collectStmtsIntervals fnName env rest
+        | .returnStmt (some e) _ =>
+            collectExprIntervals fnName env e ++ collectStmtsIntervals fnName env rest
+        | .returnStmt none _ => collectStmtsIntervals fnName env rest
+        | .yieldStmt e _ =>
+            collectExprIntervals fnName env e ++ collectStmtsIntervals fnName env rest
+        | .breakStmt => collectStmtsIntervals fnName env rest
         | .block bs =>
-            collectStmtsIntervals fnName env lets bs ++ collectStmtsIntervals fnName env lets rest
+            collectStmtsIntervals fnName env bs ++ collectStmtsIntervals fnName env rest
 end
 
 private def extractModuleIntRangeChecks (m : CoreModule) : List CoreIntRangeCheck :=
   let fnChks := m.fnDecls.flatMap fun fn =>
-    let (env, lets) := pushParamBindings fn.params [] []
-    collectBodyIntervals fn.name env lets fn.body
+    collectBodyIntervals fn.name (pushParamBindings fn.params []) fn.body
   let valChks := m.valDecls.flatMap fun vd =>
-    collectExprIntervals vd.name [] [] vd.init
+    collectExprIntervals vd.name [] vd.init
   let lawChks := m.lawDecls.flatMap fun lw =>
-    collectExprIntervals lw.name [] [] lw.body
+    collectExprIntervals lw.name [] lw.body
   let sealChks := m.sealedDecls.flatMap fun sl =>
     match sl.predBody with
-    | some pb => collectExprIntervals sl.name [] [] pb
+    | some pb => collectExprIntervals sl.name [] pb
     | none    => []
   fnChks ++ valChks ++ lawChks ++ sealChks
 
@@ -276,8 +252,7 @@ def canReach (edges : List (String × String)) (target : String) :
   | 0, _, _ => false
   | fuel + 1, visited, curr =>
       let neighbors := (edges.filter (fun e => e.1 == curr)).map (·.2)
-      if neighbors.any (· == target) then
-        true
+      if neighbors.any (· == target) then true
       else
         neighbors.any fun nxt =>
           if visited.any (· == nxt) then false
@@ -318,68 +293,96 @@ private def checkCoreTypeCycles (m : CoreModule) : List DiagnosticIR :=
       message := s!"Recursive type definition detected involving `{tyName}`; cyclic types are forbidden in Mini-TS (use `readonly T[]`)."
       span := sp }
 
-/-! ### 5. General & Indirect Recursion Check on `CoreExpr` -/
+/-! ### 5. Complete Recursion & Top-Level TDZ Check on `CoreExpr` -/
 
 mutual
-  private partial def collectExprVarRefs (shadowed : List String) : CoreExpr → List (String × SpanIR)
+  private partial def collectExprVarRefs (eagerOnly : Bool) (shadowed : List String) :
+      CoreExpr → List (String × SpanIR)
     | .var nm sp => if shadowed.any (· == nm) then [] else [(nm, sp)]
-    | .template ps => ps.flatMap (collectExprVarRefs shadowed)
-    | .unary _ a => collectExprVarRefs shadowed a
-    | .binary _ l r => collectExprVarRefs shadowed l ++ collectExprVarRefs shadowed r
-    | .ternary c t f =>
-        collectExprVarRefs shadowed c ++ collectExprVarRefs shadowed t ++ collectExprVarRefs shadowed f
-    | .arrayLit es => es.flatMap (collectExprVarRefs shadowed)
-    | .objLit fs => fs.flatMap (fun kv => collectExprVarRefs shadowed kv.2)
-    | .propGet o _ => collectExprVarRefs shadowed o
-    | .indexGet o i => collectExprVarRefs shadowed o ++ collectExprVarRefs shadowed i
-    | .call c args _ => collectExprVarRefs shadowed c ++ args.flatMap (collectExprVarRefs shadowed)
-    | .sealCall _ _ a => collectExprVarRefs shadowed a
-    | .intSeal _ _ a _ => collectExprVarRefs shadowed a
-    | .arrow ps body => collectBodyVarRefs ((ps.map (·.name)) ++ shadowed) body
-    | .effectGen stmts => collectStmtsVarRefs shadowed stmts
-    | .yieldStar eff => collectExprVarRefs shadowed eff
+    | .template _ ps _ => ps.flatMap (collectExprVarRefs eagerOnly shadowed)
+    | .unary _ a _ => collectExprVarRefs eagerOnly shadowed a
+    | .binary _ l r _ => collectExprVarRefs eagerOnly shadowed l ++ collectExprVarRefs eagerOnly shadowed r
+    | .ternary c t f _ =>
+        collectExprVarRefs eagerOnly shadowed c ++
+        collectExprVarRefs eagerOnly shadowed t ++
+        collectExprVarRefs eagerOnly shadowed f
+    | .arrayLit es _ => es.flatMap (collectExprVarRefs eagerOnly shadowed)
+    | .objLit fs _ => fs.flatMap (fun kv => collectExprVarRefs eagerOnly shadowed kv.2)
+    | .propGet o _ _ => collectExprVarRefs eagerOnly shadowed o
+    | .indexGet o i _ => collectExprVarRefs eagerOnly shadowed o ++ collectExprVarRefs eagerOnly shadowed i
+    | .call c args _ =>
+        collectExprVarRefs eagerOnly shadowed c ++ args.flatMap (collectExprVarRefs eagerOnly shadowed)
+    | .methodCall o _ args _ =>
+        collectExprVarRefs eagerOnly shadowed o ++ args.flatMap (collectExprVarRefs eagerOnly shadowed)
+    | .sealCall _ _ a _ => collectExprVarRefs eagerOnly shadowed a
+    | .intSeal _ _ a _ => collectExprVarRefs eagerOnly shadowed a
+    | .arrow ps body _ =>
+        if eagerOnly then []
+        else collectBodyVarRefs false ((ps.map (·.name)) ++ shadowed) body
+    | .effectGen stmts _ =>
+        if eagerOnly then []
+        else collectStmtsVarRefs false shadowed stmts
+    | .yieldStar eff _ => collectExprVarRefs eagerOnly shadowed eff
     | _ => []
 
-  private partial def collectBodyVarRefs (shadowed : List String) : CoreFnBody → List (String × SpanIR)
-    | .expr e => collectExprVarRefs shadowed e
-    | .block stmts => collectStmtsVarRefs shadowed stmts
+  private partial def collectBodyVarRefs (eagerOnly : Bool) (shadowed : List String) :
+      CoreFnBody → List (String × SpanIR)
+    | .expr e => collectExprVarRefs eagerOnly shadowed e
+    | .block stmts => collectStmtsVarRefs eagerOnly shadowed stmts
 
-  private partial def collectStmtsVarRefs (shadowed : List String) : List CoreStmt → List (String × SpanIR)
+  private partial def collectStmtsVarRefs (eagerOnly : Bool) (shadowed : List String) :
+      List CoreStmt → List (String × SpanIR)
     | [] => []
     | st :: rest =>
         match st with
-        | .constDecl pat init _ _ _ =>
-            collectExprVarRefs shadowed init ++ collectStmtsVarRefs (pat.boundNames ++ shadowed) rest
-        | .ifStmt c t e =>
-            collectExprVarRefs shadowed c ++
-            collectStmtsVarRefs shadowed t ++
-            collectStmtsVarRefs shadowed e ++
-            collectStmtsVarRefs shadowed rest
-        | .switchStmt scr cs =>
-            let sRefs := collectExprVarRefs shadowed scr
+        | .constDecl pat init _ _ _ _ =>
+            collectExprVarRefs eagerOnly shadowed init ++
+            collectStmtsVarRefs eagerOnly (pat.boundNames ++ shadowed) rest
+        | .ifStmt c t e _ =>
+            collectExprVarRefs eagerOnly shadowed c ++
+            collectStmtsVarRefs eagerOnly shadowed t ++
+            collectStmtsVarRefs eagerOnly shadowed e ++
+            collectStmtsVarRefs eagerOnly shadowed rest
+        | .switchStmt scr cs _ =>
+            let sRefs := collectExprVarRefs eagerOnly shadowed scr
             let cRefs := cs.flatMap fun (patOpt, bStmts) =>
-              (match patOpt with | some p => collectExprVarRefs shadowed p | none => []) ++
-              collectStmtsVarRefs shadowed bStmts
-            sRefs ++ cRefs ++ collectStmtsVarRefs shadowed rest
-        | .returnStmt (some e) => collectExprVarRefs shadowed e ++ collectStmtsVarRefs shadowed rest
-        | .returnStmt none => collectStmtsVarRefs shadowed rest
-        | .yieldStmt e => collectExprVarRefs shadowed e ++ collectStmtsVarRefs shadowed rest
-        | .breakStmt => collectStmtsVarRefs shadowed rest
-        | .block bs => collectStmtsVarRefs shadowed bs ++ collectStmtsVarRefs shadowed rest
+              (match patOpt with | some p => collectExprVarRefs eagerOnly shadowed p | none => []) ++
+              collectStmtsVarRefs eagerOnly shadowed bStmts
+            sRefs ++ cRefs ++ collectStmtsVarRefs eagerOnly shadowed rest
+        | .returnStmt (some e) _ =>
+            collectExprVarRefs eagerOnly shadowed e ++ collectStmtsVarRefs eagerOnly shadowed rest
+        | .returnStmt none _ => collectStmtsVarRefs eagerOnly shadowed rest
+        | .yieldStmt e _ =>
+            collectExprVarRefs eagerOnly shadowed e ++ collectStmtsVarRefs eagerOnly shadowed rest
+        | .breakStmt => collectStmtsVarRefs eagerOnly shadowed rest
+        | .block bs =>
+            collectStmtsVarRefs eagerOnly shadowed bs ++ collectStmtsVarRefs eagerOnly shadowed rest
 end
 
 private def checkCoreRecursion (m : CoreModule) : List DiagnosticIR :=
-  let topNames := (m.fnDecls.map (·.name)) ++ (m.valDecls.map (·.name))
+  let sealedTopNames := (m.sealedDecls.map (·.brandId)).filter (fun s => !s.isEmpty)
+  let topNames :=
+    (m.fnDecls.map (·.name)) ++
+    (m.valDecls.map (·.name)) ++
+    sealedTopNames ++
+    (m.lawDecls.map (·.name))
   let fnEdges := m.fnDecls.flatMap fun fn =>
-    let pNames := fn.params.map (·.name)
-    let refs := collectBodyVarRefs pNames fn.body
-    refs.filterMap fun (nm, sp) =>
+    (collectBodyVarRefs false (fn.params.map (·.name)) fn.body).filterMap fun (nm, sp) =>
       if topNames.any (· == nm) then some (fn.name, nm, sp) else none
   let valEdges := m.valDecls.flatMap fun vd =>
-    let refs := collectExprVarRefs [] vd.init
-    refs.filterMap fun (nm, sp) =>
+    (collectExprVarRefs false [] vd.init).filterMap fun (nm, sp) =>
       if topNames.any (· == nm) then some (vd.name, nm, sp) else none
-  let allEdges := fnEdges ++ valEdges
+  let sealEdges := m.sealedDecls.flatMap fun sl =>
+    match sl.predBody with
+    | some pb =>
+        if sl.brandId.isEmpty then []
+        else (collectExprVarRefs false [] pb).filterMap fun (nm, sp) =>
+          if topNames.any (· == nm) then some (sl.brandId, nm, sp) else none
+    | none => []
+  let lawEdges := m.lawDecls.flatMap fun lw =>
+    (collectExprVarRefs false [] lw.body).filterMap fun (nm, sp) =>
+      if topNames.any (· == nm) then some (lw.name, nm, sp) else none
+  let allEdges := fnEdges ++ valEdges ++ sealEdges ++ lawEdges
   let pairs := allEdges.map fun (a, b, _) => (a, b)
   let cyclic := findCycleNodes pairs
   cyclic.map fun fnName =>
@@ -391,25 +394,63 @@ private def checkCoreRecursion (m : CoreModule) : List DiagnosticIR :=
       message := s!"Direct, mutual, or indirect recursion detected involving `{fnName}`; general recursion is forbidden in Mini-TS."
       span := sp }
 
+/-- Top-level TDZ forward-reference check:
+    A top-level `const` initializer cannot eagerly reference (directly or through a called
+    top-level function) another `const` declared AFTER it, preventing module-load `ReferenceError`. -/
+private def checkCoreTopLevelTdz (m : CoreModule) : List DiagnosticIR :=
+  let constOrders : List (String × Nat) :=
+    (m.valDecls.map fun v => (v.name, v.declOrder)) ++
+    (m.sealedDecls.filterMap fun s => if s.brandId.isEmpty then none else some (s.brandId, s.declOrder)) ++
+    (m.intRangeDecls.map fun r => (r.localName, r.declOrder)) ++
+    (m.externalDecls.map fun e => (e.localName, e.declOrder)) ++
+    (m.lawDecls.map fun l => (l.name, l.declOrder))
+  let fnEagerRefs : List (String × List String) :=
+    m.fnDecls.map fun fn =>
+      (fn.name, ((collectBodyVarRefs true (fn.params.map (·.name)) fn.body).map (·.1)).eraseDups)
+  -- Transitively expand eager references through module functions (bounded by fnDecls.length + 1)
+  let rec expandFns (fuel : Nat) (visited : List String) (pending : List String) (acc : List String) : List String :=
+    match fuel, pending with
+    | 0, _ | _, [] => acc
+    | fuel + 1, curr :: rest =>
+        if visited.any (· == curr) then expandFns fuel visited rest acc
+        else
+          match fnEagerRefs.find? (fun p => p.1 == curr) with
+          | some (_, refs) => expandFns fuel (curr :: visited) (rest ++ refs) (acc ++ refs)
+          | none           => expandFns fuel (curr :: visited) rest (curr :: acc)
+  m.valDecls.flatMap fun vd =>
+    let directEager := (collectExprVarRefs true [] vd.init).map (·.1)
+    let allEager := (expandFns (m.fnDecls.length + 1) [] directEager directEager).eraseDups
+    allEager.filterMap fun refNm =>
+      match constOrders.find? (fun p => p.1 == refNm) with
+      | some (_, refOrd) =>
+          if refOrd > vd.declOrder then
+            some { filePath := m.filePath
+                   code := "SOUNDTS_TOP_LEVEL_TDZ"
+                   message := s!"Top-level `const {vd.name}` eagerly references `{refNm}` before its declaration (module-load TDZ `ReferenceError`)."
+                   span := vd.span }
+          else none
+      | none => none
+
 /-! ### 6. Bound-but-Unused `Effect` Variable Check on `CoreStmt` -/
 
 mutual
   private partial def checkUnusedEffectsExpr (filePath : String) : CoreExpr → List DiagnosticIR
-    | .template ps => ps.flatMap (checkUnusedEffectsExpr filePath)
-    | .unary _ a => checkUnusedEffectsExpr filePath a
-    | .binary _ l r => checkUnusedEffectsExpr filePath l ++ checkUnusedEffectsExpr filePath r
-    | .ternary c t f =>
+    | .template _ ps _ => ps.flatMap (checkUnusedEffectsExpr filePath)
+    | .unary _ a _ => checkUnusedEffectsExpr filePath a
+    | .binary _ l r _ => checkUnusedEffectsExpr filePath l ++ checkUnusedEffectsExpr filePath r
+    | .ternary c t f _ =>
         checkUnusedEffectsExpr filePath c ++ checkUnusedEffectsExpr filePath t ++ checkUnusedEffectsExpr filePath f
-    | .arrayLit es => es.flatMap (checkUnusedEffectsExpr filePath)
-    | .objLit fs => fs.flatMap (fun kv => checkUnusedEffectsExpr filePath kv.2)
-    | .propGet o _ => checkUnusedEffectsExpr filePath o
-    | .indexGet o i => checkUnusedEffectsExpr filePath o ++ checkUnusedEffectsExpr filePath i
+    | .arrayLit es _ => es.flatMap (checkUnusedEffectsExpr filePath)
+    | .objLit fs _ => fs.flatMap (fun kv => checkUnusedEffectsExpr filePath kv.2)
+    | .propGet o _ _ => checkUnusedEffectsExpr filePath o
+    | .indexGet o i _ => checkUnusedEffectsExpr filePath o ++ checkUnusedEffectsExpr filePath i
     | .call c args _ => checkUnusedEffectsExpr filePath c ++ args.flatMap (checkUnusedEffectsExpr filePath)
-    | .sealCall _ _ a => checkUnusedEffectsExpr filePath a
+    | .methodCall o _ args _ => checkUnusedEffectsExpr filePath o ++ args.flatMap (checkUnusedEffectsExpr filePath)
+    | .sealCall _ _ a _ => checkUnusedEffectsExpr filePath a
     | .intSeal _ _ a _ => checkUnusedEffectsExpr filePath a
-    | .arrow _ body => checkUnusedEffectsBody filePath body
-    | .effectGen stmts => checkUnusedEffectsStmts filePath stmts
-    | .yieldStar eff => checkUnusedEffectsExpr filePath eff
+    | .arrow _ body _ => checkUnusedEffectsBody filePath body
+    | .effectGen stmts _ => checkUnusedEffectsStmts filePath stmts
+    | .yieldStar eff _ => checkUnusedEffectsExpr filePath eff
     | _ => []
 
   private partial def checkUnusedEffectsBody (filePath : String) : CoreFnBody → List DiagnosticIR
@@ -420,9 +461,9 @@ mutual
     | [] => []
     | st :: rest =>
         match st with
-        | .constDecl pat init _ isEff sp =>
+        | .constDecl pat init _ _ isEff sp =>
             let initDiags := checkUnusedEffectsExpr filePath init
-            let restRefs := (collectStmtsVarRefs [] rest).map (·.1)
+            let restRefs := (collectStmtsVarRefs false [] rest).map (·.1)
             let unusedDiag :=
               if isEff && !pat.boundNames.any (fun nm => restRefs.any (· == nm)) then
                 [{ filePath
@@ -431,20 +472,20 @@ mutual
                    span := sp }]
               else []
             initDiags ++ unusedDiag ++ checkUnusedEffectsStmts filePath rest
-        | .ifStmt c t e =>
+        | .ifStmt c t e _ =>
             checkUnusedEffectsExpr filePath c ++
             checkUnusedEffectsStmts filePath t ++
             checkUnusedEffectsStmts filePath e ++
             checkUnusedEffectsStmts filePath rest
-        | .switchStmt scr cs =>
+        | .switchStmt scr cs _ =>
             checkUnusedEffectsExpr filePath scr ++
             (cs.flatMap fun (patOpt, bStmts) =>
               (match patOpt with | some p => checkUnusedEffectsExpr filePath p | none => []) ++
               checkUnusedEffectsStmts filePath bStmts) ++
             checkUnusedEffectsStmts filePath rest
-        | .returnStmt (some e) => checkUnusedEffectsExpr filePath e ++ checkUnusedEffectsStmts filePath rest
-        | .returnStmt none => checkUnusedEffectsStmts filePath rest
-        | .yieldStmt e => checkUnusedEffectsExpr filePath e ++ checkUnusedEffectsStmts filePath rest
+        | .returnStmt (some e) _ => checkUnusedEffectsExpr filePath e ++ checkUnusedEffectsStmts filePath rest
+        | .returnStmt none _ => checkUnusedEffectsStmts filePath rest
+        | .yieldStmt e _ => checkUnusedEffectsExpr filePath e ++ checkUnusedEffectsStmts filePath rest
         | .breakStmt => checkUnusedEffectsStmts filePath rest
         | .block bs => checkUnusedEffectsStmts filePath bs ++ checkUnusedEffectsStmts filePath rest
 end
@@ -453,7 +494,123 @@ private def checkCoreUnusedEffects (m : CoreModule) : List DiagnosticIR :=
   (m.fnDecls.flatMap fun fn => checkUnusedEffectsBody m.filePath fn.body) ++
   (m.valDecls.flatMap fun vd => checkUnusedEffectsExpr m.filePath vd.init)
 
-/-! ### 7. IntRange, Duplicate Brand, and Module Import DAG Checks -/
+/-! ### 7. Pure-Lean Cartesian-Product Finiteness on `CoreType` (`≤ 1024`) -/
+
+private def mulCapped (a b : Nat) : Option Nat :=
+  let prod := a * b
+  if prod <= finiteCardinalityLimit then some prod else none
+
+private def addCapped (a b : Nat) : Option Nat :=
+  let sum := a + b
+  if sum <= finiteCardinalityLimit then some sum else none
+
+private def lookupIntRangeBounds (mods : List CoreModule) (cur : CoreModule) (localName : String) :
+    Option (Int × Int) :=
+  match cur.intRangeDecls.find? (fun r => r.localName == localName) with
+  | some r => some (r.lo, r.hi)
+  | none =>
+      let importedMods := cur.imports.filterMap fun imp =>
+        if imp.resolvedKind == "sound-file" then mods.find? (fun m => m.filePath == imp.resolvedFile) else none
+      (importedMods.findSome? fun im =>
+        (im.intRangeDecls.find? (fun r => r.localName == localName && r.isExported)).map (fun r => (r.lo, r.hi)))
+
+private def lookupTypeDecl (mods : List CoreModule) (cur : CoreModule) (name : String) :
+    Option (CoreModule × CoreTypeDecl) :=
+  match cur.typeDecls.find? (fun d => d.name == name) with
+  | some d => some (cur, d)
+  | none =>
+      let importedMods := cur.imports.filterMap fun imp =>
+        if imp.resolvedKind == "sound-file" then mods.find? (fun m => m.filePath == imp.resolvedFile) else none
+      importedMods.findSome? fun im =>
+        (im.typeDecls.find? (fun d => d.name == name && d.isExported)).map (fun d => (im, d))
+
+private def rangeCardinality (lo hi : Int) : Option Nat :=
+  if lo <= hi then
+    let sz := (hi - lo + 1).toNat
+    if sz <= finiteCardinalityLimit then some sz else none
+  else none
+
+/-- Compute exact bounded cardinality (`≤ finiteCardinalityLimit`) of a `CoreType` purely in Lean!
+    Returns `none` for infinite/too-large/function/array/empty-record types. -/
+private def coreTypeCardinality (mods : List CoreModule) (cur : CoreModule) :
+    Nat → List (String × CoreType) → CoreType → Option Nat
+  | 0, _, _ => none
+  | fuel + 1, subst, ty =>
+      match ty with
+      | .prim "NeverKeyword" => some 0
+      | .prim "UndefinedKeyword" | .prim "NullKeyword" | .prim "VoidKeyword" => some 1
+      | .prim "BooleanKeyword" => some 2
+      | .prim _ => none -- string, number, bigint, unknown are infinite
+      | .lit _ => some 1
+      | .union ms =>
+          ms.foldlM (fun acc m => do
+            let c ← coreTypeCardinality mods cur fuel subst m
+            addCapped acc c) 0
+      | .inter _ => none
+      | .readonlyArr _ => none
+      | .readonlyTup elems =>
+          elems.foldlM (fun acc el =>
+            match el with
+            | .readonlyArr _ => none -- rest tuple `[T, ...T[]]` is unbounded
+            | _ => do
+                let c ← coreTypeCardinality mods cur fuel subst el
+                mulCapped acc c) 1
+      | .record fs =>
+          if fs.isEmpty then none -- empty `{}` matches arbitrary objects in TS
+          else
+            fs.foldlM (fun acc (_, fty) => do
+              let c ← coreTypeCardinality mods cur fuel subst fty
+              mulCapped acc c) 1
+      | .fn _ _ _ => none
+      | .typeOf _ => none
+      | .invalid => none
+      | .ref "Infer" [.typeOf ident] =>
+          match lookupIntRangeBounds mods cur ident with
+          | some (lo, hi) => rangeCardinality lo hi
+          | none => none
+      | .ref "IntRangeValue" [_, .lit loS, .lit hiS] =>
+          match (loS.replace "_" "").toInt?, (hiS.replace "_" "").toInt? with
+          | some lo, some hi => rangeCardinality lo hi
+          | _, _ => none
+      | .ref "SealedValue" [_, inner] =>
+          coreTypeCardinality mods cur fuel subst inner
+      | .ref "Readonly" [inner] =>
+          coreTypeCardinality mods cur fuel subst inner
+      | .ref name args =>
+          match subst.find? (fun p => p.1 == name) with
+          | some (_, subTy) => coreTypeCardinality mods cur fuel subst subTy
+          | none =>
+              match lookupTypeDecl mods cur name with
+              | some (ownerMod, td) =>
+                  let newSubst := td.tparams.zip args
+                  coreTypeCardinality mods ownerMod fuel newSubst td.ty
+              | none => none
+
+/-- A `law` is finite-domain (zero `[T]`) iff the **Cartesian product** of ALL its parameter
+    cardinalities is bounded by `finiteCardinalityLimit` (`1024`)! -/
+def isLawFiniteDomain (mods : List CoreModule) (cur : CoreModule) (lw : CoreLaw) : Bool :=
+  let params :=
+    if !lw.params.isEmpty then lw.params
+    else
+      match lw.body with
+      | .var fnNm _ => (cur.fnDecls.find? (fun f => f.name == fnNm)).map (·.params) |>.getD []
+      | _ => []
+  let prodOpt : Option Nat :=
+    params.foldlM (fun acc p =>
+      match p.ty with
+      | some pt => do
+          let c ← coreTypeCardinality mods cur 16 [] pt
+          mulCapped acc c
+      | none =>
+          -- Fallback for `IntRange`-typed param without explicit alias resolution
+          match p.rangeBounds with
+          | some (lo, hi) => do
+              let c ← rangeCardinality lo hi
+              mulCapped acc c
+          | none => none) 1
+  prodOpt.isSome
+
+/-! ### 8. IntRange, Duplicate Brand, and Module Import DAG Checks -/
 
 private def checkCoreIntRanges (m : CoreModule) : List DiagnosticIR :=
   let declDiags := m.intRangeDecls.filterMap fun d =>
@@ -501,7 +658,7 @@ private def checkCoreModuleCycles (mods : List CoreModule) : List DiagnosticIR :
       message := s!"Circular module import detected involving `{fp}`; module dependency graph must be acyclic."
       span := {} }
 
-/-! ### 8. Transitive `sound-ts axioms` & `*.sig.ts` Emission -/
+/-! ### 9. Transitive `sound-ts axioms` & `*.sig.ts` Emission -/
 
 private def reachableModules (mods : List CoreModule) (start : CoreModule) : List CoreModule :=
   let rec go (fuel : Nat) (visited : List String) (queue : List CoreModule) (acc : List CoreModule) : List CoreModule :=
@@ -523,7 +680,7 @@ def computeTransitiveAxioms (mods : List CoreModule) (m : CoreModule) : ModuleAx
   let sealT := reach.flatMap fun r =>
     (r.sealedDecls.filter (fun s => s.kind == .withSeal)).map fun s => s!"{s.name}.seal"
   let lawT := reach.flatMap fun r =>
-    (r.lawDecls.filter (fun l => !l.isFiniteDomain)).map (·.name)
+    (r.lawDecls.filter (fun l => !isLawFiniteDomain mods r l)).map (·.name)
   let extE := reach.flatMap fun r => r.externalDecls.map (·.externalName)
   let waivers := reach.flatMap (·.waivers)
   { filePath := m.filePath
@@ -549,11 +706,9 @@ def emitCoreSigContent (m : CoreModule) : String :=
   let extImportLine :=
     if extraSoundTsTypes.isEmpty then []
     else [s!"import type \{ {String.intercalate ", " extraSoundTsTypes} } from \"sound-ts\";"]
-  -- Strip `*.raw.ts` value imports from `*.sig.ts` (keep ONLY type imports from `*.raw.ts`!)
+  -- `*.raw.ts` imports NEVER appear in `*.sig.ts` (one-way boundary: `*.raw.ts` has functions only!)
   let importLines := m.imports.filterMap fun imp =>
-    if imp.resolvedKind == "raw-file" then
-      if imp.typeOnlyClauseText.isEmpty then none
-      else some s!"import type {imp.typeOnlyClauseText} from \"{imp.specifier}\";"
+    if imp.resolvedKind == "raw-file" then none
     else
       let rwSpec := rewriteSoundSpecifier imp.specifier
       let kw := if imp.isTypeOnly then "import type " else "import "
@@ -589,16 +744,7 @@ private def collectExportedTypeSigs (m : CoreModule) : List ExportedTypeSigIR :=
       typeParamDecl := td.typeParamDecl
       typeParamArgs := td.typeParamArgs }
 
-/-- Top-level `check` handler:
-    1. Whitelist-elaborate every `*.sound.ts` into unified `CoreModule` (and boundary-check outer `.ts`)
-    2. Run all semantic checks on `CoreModule`:
-       - 53-bit certified `inferInterval` (with shadowing + relevant-let filtering)
-       - Acyclic type-definition DAG check
-       - Acyclic intra-module call/value recursion DAG check
-       - Bound-but-unused `Effect` variable check
-       - Project-wide unique `Sealed` / `IntRange` brand names
-       - Acyclic module import DAG check
-    3. Compute transitive `sound-ts axioms` and emit `*.sig.ts` (+ exported type metadata) for target files. -/
+/-- Top-level `check` handler running all passes on unified `CoreModule` IR. -/
 def runCheck (req : CheckRequestIR) : CheckResponseIR :=
   let results := req.files.map elaborateFile
   let elabDiags := results.flatMap (·.1)
@@ -608,6 +754,7 @@ def runCheck (req : CheckRequestIR) : CheckResponseIR :=
       checkCoreIntRanges m ++
       checkCoreTypeCycles m ++
       checkCoreRecursion m ++
+      checkCoreTopLevelTdz m ++
       checkCoreUnusedEffects m) ++
     checkCoreDuplicateBrands coreMods ++
     checkCoreModuleCycles coreMods

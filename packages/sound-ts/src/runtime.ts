@@ -1,11 +1,12 @@
 // SoundTS Minimal V8 Runtime Core (zero dependencies, Node.js 26 erasableSyntaxOnly compatible)
-// `Effect<out Ok, out Err>` is a transparent 5-primitive AST (mirroring formal/SoundTs/Effect.lean)
-// executed by a single interpreter (`interpretEffect`).
+// Both `Decoder<out T>` and `Effect<out Ok, out Err>` store their internals in module-private
+// WeakMaps so `*.sound.ts` code can NEVER inspect `ast`, invoke `runRaw`, or break parametricity.
 
 declare const SEALED_BRAND: unique symbol;
 declare const RANGE_META: unique symbol;
 declare const EXTERNAL_STAMP: unique symbol;
 declare const DECODER_TAG: unique symbol;
+declare const EFFECT_TAG: unique symbol;
 
 // Nominal private marker prevents `{ ...sealedObj }` spread forgery on object types.
 // `declare class` emits zero JS so it satisfies `erasableSyntaxOnly`.
@@ -66,25 +67,13 @@ export type Infer<S> =
       ? SealedValue<Name, T>
       : never;
 
-// --- Deep Freeze / Sanitize Helpers ---
+// --- Unified Deep-Clone & Freeze Helper (Supports Valid DAGs, Blocks True Cycles & Prototype Pollution) ---
 
-function freezeSealedValue<T>(value: T, seen = new WeakSet<object>()): T {
-  if (typeof value === "number") return (Object.is(value, -0) ? 0 : value) as unknown as T;
-  if (typeof value !== "object" || value === null) return value;
-  if (seen.has(value)) throw new TypeError("Cyclic object cannot be sealed");
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((el) => freezeSealedValue(el, seen))) as unknown as T;
-  }
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    out[key] = freezeSealedValue((value as Record<string, unknown>)[key], seen);
-  }
-  return Object.freeze(out) as T;
-}
-
-function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
+function cloneAndFreeze(
+  value: unknown,
+  preserveFunctions: boolean,
+  active = new WeakSet<object>(),
+): unknown {
   if (
     value === null ||
     value === undefined ||
@@ -95,18 +84,31 @@ function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
     return value;
   }
   if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (typeof value === "function") return preserveFunctions ? value : undefined;
   if (typeof value !== "object") return undefined;
-  if (seen.has(value)) throw new TypeError("Cyclic object crossed external boundary");
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map((el) => sanitizePlain(el, seen)));
+  if (active.has(value)) {
+    throw new TypeError("Cyclic object cannot cross SoundTS boundary");
   }
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    out[key] = sanitizePlain((value as Record<string, unknown>)[key], seen);
+  active.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return Object.freeze(value.map((el) => cloneAndFreeze(el, preserveFunctions, active)));
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (key === "__proto__") continue;
+      Object.defineProperty(out, key, {
+        value: cloneAndFreeze((value as Record<string, unknown>)[key], preserveFunctions, active),
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    }
+    return Object.freeze(out);
+  } finally {
+    // Delete on exit so valid shared-reference DAGs (`{ a: x, b: x }`) succeed!
+    active.delete(value);
   }
-  return Object.freeze(out);
 }
 
 // --- 1. Sealed (3 capability-separated patterns) ---
@@ -119,7 +121,7 @@ function makeTryOnlySealed<const Name extends string, T>(
     name,
     predicate,
     trySeal(value: T): SealedValue<Name, T> | undefined {
-      const frozen = freezeSealedValue(value);
+      const frozen = cloneAndFreeze(value, true) as T;
       return predicate(frozen) ? (frozen as SealedValue<Name, T>) : undefined;
     },
   });
@@ -129,7 +131,7 @@ function makeOpaqueSealed<const Name extends string>(name: Name): OpaqueSealer<N
   return Object.freeze({
     name,
     seal<T>(value: T): SealedValue<Name, T> {
-      return freezeSealedValue(value) as SealedValue<Name, T>;
+      return cloneAndFreeze(value, true) as SealedValue<Name, T>;
     },
   });
 }
@@ -142,7 +144,7 @@ function makeWithSeal<const Name extends string, T>(
   return Object.freeze({
     brand,
     seal(value: T): SealedValue<Name, T> {
-      return freezeSealedValue(value) as SealedValue<Name, T>;
+      return cloneAndFreeze(value, true) as SealedValue<Name, T>;
     },
   });
 }
@@ -184,7 +186,6 @@ export function IntRange<
       }
       return undefined;
     },
-    // Defense-in-depth runtime guard (statically proved unreachable in *.sound.ts).
     seal(value: number): IntRangeValue<Name, Min, Max> {
       if (!Number.isSafeInteger(value) || value < min || value > max) {
         throw new RangeError(
@@ -196,14 +197,12 @@ export function IntRange<
   });
 }
 
-// --- 3. Result & Parametricity-Safe Declarative Decoder<out T> ---
+// --- 3. Result & Parametricity-Safe Opaque Decoder<out T> ---
 
 export type Result<Ok, Err> =
   | { readonly ok: true; readonly value: Ok }
   | { readonly ok: false; readonly error: Err };
 
-// Opaque decoder token: exposes ZERO callable methods on `unknown` inside `*.sound.ts`,
-// preserving relational parametricity (`<T>(x: T)` can never inspect `T` via `unknown`).
 export interface Decoder<out T> {
   readonly [DECODER_TAG]: T;
 }
@@ -243,7 +242,9 @@ export const Decode = Object.freeze({
   ),
   literal<const V extends string | number | boolean>(expected: V): Decoder<V> {
     return makeDecoder<V>((raw) =>
-      raw === expected ? { ok: true, value: expected } : { ok: false, error: `expected literal ${JSON.stringify(expected)}` },
+      raw === expected
+        ? { ok: true, value: expected }
+        : { ok: false, error: `expected literal ${JSON.stringify(expected)}` },
     );
   },
   array<T>(elem: Decoder<T>): Decoder<readonly T[]> {
@@ -271,7 +272,12 @@ export const Decode = Object.freeze({
       for (const [key, fieldDec] of entries) {
         const res = execDecoder(fieldDec, Object.prototype.hasOwnProperty.call(rec, key) ? rec[key] : undefined);
         if (!res.ok) return { ok: false, error: `.${key}: ${res.error}` };
-        out[key] = res.value;
+        Object.defineProperty(out, key, {
+          value: res.value,
+          enumerable: true,
+          writable: false,
+          configurable: false,
+        });
       }
       return {
         ok: true,
@@ -304,11 +310,10 @@ export const Decode = Object.freeze({
       return { ok: true, value: sealed };
     });
   },
-  /** Safe JSON parser on concrete `string` (never accepts `unknown`, preserving parametricity). */
   parseJson<T>(decoder: Decoder<T>, input: string): Result<T, string> {
     try {
       const parsed: unknown = JSON.parse(input);
-      const clean = sanitizePlain(parsed);
+      const clean = cloneAndFreeze(parsed, false);
       return execDecoder(decoder, clean);
     } catch (err: unknown) {
       return { ok: false, error: normalizeError(err).message };
@@ -316,17 +321,17 @@ export const Decode = Object.freeze({
   },
 });
 
-/** Outer-`.ts`-only decoder runner (forbidden inside `*.sound.ts` to preserve parametricity). */
+/** Outer-`.ts`-only decoder runner (forbidden inside `*.sound.ts`). */
 export function runDecoder<T>(decoder: Decoder<T>, raw: unknown): Result<T, string> {
   try {
-    const clean = sanitizePlain(raw);
+    const clean = cloneAndFreeze(raw, false);
     return execDecoder(decoder, clean);
   } catch (err: unknown) {
     return { ok: false, error: normalizeError(err).message };
   }
 }
 
-// --- 4. Transparent 5-Primitive Effect<out Ok, out Err> AST + Single Interpreter ---
+// --- 4. Sealed 5-Primitive Effect<out Ok, out Err> AST (WeakMap-Hidden) + Single Interpreter ---
 
 export type ExitCase<Ok, Err> =
   | { readonly kind: "ok"; readonly value: Ok }
@@ -335,7 +340,7 @@ export type ExitCase<Ok, Err> =
 
 type InternalOutcome<Ok, Err> = ExitCase<Ok, Err>;
 
-export type EffectAst =
+type EffectAst =
   | { readonly tag: "pure"; readonly result: Result<unknown, unknown> }
   | {
       readonly tag: "external";
@@ -360,18 +365,28 @@ export type EffectAst =
     }
   | { readonly tag: "gen"; readonly body: () => Generator<Effect<unknown, unknown>, unknown, unknown> };
 
+// Opaque `Effect` token: internals live strictly inside `effectRegistry` (WeakMap),
+// so `*.sound.ts` can NEVER access `.ast`, `.body()`, or `.runRaw()`!
 export interface Effect<out Ok, out Err> {
-  readonly ast: EffectAst;
+  readonly [EFFECT_TAG]: readonly [Ok, Err];
   [Symbol.iterator](): Generator<Effect<unknown, Err>, Ok, unknown>;
 }
 
+const effectRegistry = new WeakMap<Effect<unknown, unknown>, EffectAst>();
+
 function wrapEffect<Ok, Err>(ast: EffectAst): Effect<Ok, Err> {
-  return Object.freeze({
-    ast: Object.freeze(ast),
+  const token = Object.freeze({
     *[Symbol.iterator](): Generator<Effect<unknown, Err>, Ok, unknown> {
-      return (yield this as unknown as Effect<unknown, Err>) as Ok;
+      return (yield token as unknown as Effect<unknown, Err>) as Ok;
     },
-  });
+  }) as unknown as Effect<Ok, Err>;
+  effectRegistry.set(token as Effect<unknown, unknown>, Object.freeze(ast));
+  return token;
+}
+
+/** Outer-`.ts`-only test/debug helper to inspect the 5-primitive tag (forbidden inside `*.sound.ts`). */
+export function inspectEffectTag(eff: Effect<unknown, unknown>): EffectAst["tag"] | undefined {
+  return effectRegistry.get(eff)?.tag;
 }
 
 function normalizeError(err: unknown): { readonly message: string } {
@@ -403,7 +418,8 @@ async function interpretEffect(
   eff: Effect<unknown, unknown>,
   signal: AbortSignal,
 ): Promise<InternalOutcome<unknown, unknown>> {
-  const ast = eff.ast;
+  const ast = effectRegistry.get(eff);
+  if (!ast) throw new TypeError("Invalid Effect token");
   switch (ast.tag) {
     case "pure":
       if (signal.aborted) return { kind: "cancelled" };
@@ -416,7 +432,7 @@ async function interpretEffect(
       try {
         const raw = await Promise.resolve(ast.runRaw(signal));
         if (signal.aborted) return { kind: "cancelled" };
-        const clean = sanitizePlain(raw);
+        const clean = cloneAndFreeze(raw, false);
         const decoded = execDecoder(ast.decode, clean);
         if (!decoded.ok) {
           return {
@@ -434,9 +450,8 @@ async function interpretEffect(
     case "fold": {
       const inner = await interpretEffect(ast.eff, signal);
       if (inner.kind === "cancelled") return inner;
-      return inner.kind === "ok"
-        ? interpretEffect(ast.onOk(inner.value), signal)
-        : interpretEffect(ast.onErr(inner.error), signal);
+      const nextEff = inner.kind === "ok" ? ast.onOk(inner.value) : ast.onErr(inner.error);
+      return interpretEffect(nextEff, signal);
     }
 
     case "all": {
@@ -490,20 +505,20 @@ async function interpretEffect(
     case "bracket": {
       const acqOut = await interpretEffect(ast.acquire, signal);
       if (acqOut.kind !== "ok") return acqOut;
-      // Match formal/SoundTs/Effect.lean:428-432: if outer signal aborted right as
-      // acquire finished, skip `use` and immediately run `release(r, cancelled)`.
-      const useOut: InternalOutcome<unknown, unknown> = signal.aborted
-        ? { kind: "cancelled" }
-        : await interpretEffect(ast.use(acqOut.value), signal);
-      // Scoped interruptibility shield (`relFrame` in formal/SoundTs/Effect.lean:448-456):
-      // shields release from outer signal while giving inner race/timeouts a fresh scope.
+      // Match formal/SoundTs/Effect.lean:428-432 + guarantee `release` runs even if `use` throws synchronously!
+      let useOut: InternalOutcome<unknown, unknown> = { kind: "cancelled" };
+      let syncUseError: { readonly thrown: unknown } | undefined;
+      if (!signal.aborted) {
+        try {
+          useOut = await interpretEffect(ast.use(acqOut.value), signal);
+        } catch (err: unknown) {
+          syncUseError = { thrown: err };
+          useOut = { kind: "err", error: err };
+        }
+      }
       const releaseScope = new AbortController();
       const relOut = await interpretEffect(ast.release(acqOut.value, useOut), releaseScope.signal);
-      // Exact match to formal/SoundTs/Effect.lean:449-456:
-      //   useOut = err => err
-      //   else relOut = err => relErr
-      //   else outerCancelled => cancelled
-      //   else useOut
+      if (syncUseError !== undefined) throw syncUseError.thrown;
       if (useOut.kind === "err") return useOut;
       if (relOut.kind === "err") return relOut;
       if (signal.aborted) return { kind: "cancelled" };
@@ -637,20 +652,26 @@ export function repeat<State>(
   return acc;
 }
 
-export function deepEqual(a: unknown, b: unknown): boolean {
+export function deepEqual(a: unknown, b: unknown, activeA = new WeakSet<object>()): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((v, i) => deepEqual(v, b[i]));
+  if (activeA.has(a)) return false;
+  activeA.add(a);
+  try {
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((v, i) => deepEqual(v, b[i], activeA));
+    }
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(
+      (k) =>
+        Object.prototype.hasOwnProperty.call(b, k) &&
+        deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], activeA),
+    );
+  } finally {
+    activeA.delete(a);
   }
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every(
-    (k) =>
-      Object.prototype.hasOwnProperty.call(b, k) &&
-      deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
-  );
 }

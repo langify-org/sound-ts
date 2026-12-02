@@ -122,7 +122,7 @@ theorem taskModule_end_to_end_zero_T (world : ResponsiveAdversarialWorld) :
         infiniteLawChecked := fun _ h => by cases h
         effectChecked := fun e he => by
           simp only [taskModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at he
-          subst he; exact nestedRaceInRelease_wellFormed }
+          subst he; exact pureArchiveWorkflow_wellFormed }
   have hfin : SoundTsFiniteVerify taskModuleProgram := by
     intro l hl v hv
     simp only [taskModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hl

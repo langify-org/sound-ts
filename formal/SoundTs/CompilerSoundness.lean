@@ -313,6 +313,35 @@ theorem mutantAutoSkipped_implies_obsEquiv1
   rw [hfill2] at hv2
   exact ⟨v, hv1, hv2⟩
 
+/-- Static external-driver scoping predicate: every `.ext extId` node reachable inside
+    `EffectProg` MUST be declared in `allowed` (matching `Signature.externalDrivers` / `[E]`).
+    This guarantees that a zero-`[E]` module (`externalDrivers = []`) CANNOT smuggle any
+    undeclared external raw JS driver inside its `Effect` workflows! -/
+inductive EffectUsesOnlyDeclaredExternals (allowed : List String) : EffectProg → Prop where
+  | pure {out : FiberOutcome} :
+      EffectUsesOnlyDeclaredExternals allowed (.pure out)
+  | ext {extId : ExternalId} {arg : Val} {dec : Val → Option Val} {onErr : String → Val} :
+      extId ∈ allowed →
+      EffectUsesOnlyDeclaredExternals allowed (.ext extId arg dec onErr)
+  | fold {eff : EffectProg} {onOk onErr : Val → EffectProg} :
+      EffectUsesOnlyDeclaredExternals allowed eff →
+      (∀ v, EffectUsesOnlyDeclaredExternals allowed (onOk v)) →
+      (∀ e, EffectUsesOnlyDeclaredExternals allowed (onErr e)) →
+      EffectUsesOnlyDeclaredExternals allowed (.fold eff onOk onErr)
+  | all {effs : List EffectProg} :
+      (∀ eff ∈ effs, EffectUsesOnlyDeclaredExternals allowed eff) →
+      EffectUsesOnlyDeclaredExternals allowed (.all effs)
+  | race {head : EffectProg} {tail : List EffectProg} :
+      EffectUsesOnlyDeclaredExternals allowed head →
+      (∀ eff ∈ tail, EffectUsesOnlyDeclaredExternals allowed eff) →
+      EffectUsesOnlyDeclaredExternals allowed (.race head tail)
+  | bracket {rid : ResourceId} {acq : EffectProg}
+      {use : Val → EffectProg} {rel : Val → ExitCase → EffectProg} :
+      EffectUsesOnlyDeclaredExternals allowed acq →
+      (∀ r, EffectUsesOnlyDeclaredExternals allowed (use r)) →
+      (∀ r ec, EffectUsesOnlyDeclaredExternals allowed (rel r ec)) →
+      EffectUsesOnlyDeclaredExternals allowed (.bracket rid acq use rel)
+
 /-- `sound-ts check` (Static Verification Phase — fast, zero PBT/mutation):
     1. Every pure export passes `tsc --strict` under Mini-TS rules;
     2. Every polymorphic `renameTask`-typed export passes `tsc --strict`;
@@ -321,8 +350,9 @@ theorem mutantAutoSkipped_implies_obsEquiv1
     5. Every unchecked `.seal` constructor passes `tsc --strict` with observable inner type;
     6. Every finite `law` passes `tsc --strict` as a `Bool` expression;
     7. Every infinite `law` passes `tsc --strict` with observable output type;
-    8. Every `Effect` workflow satisfies 5-primitive `EffectWellFormed`. -/
-structure SoundTsStaticCheck (tsc : TscOracle) (prog : Program) (_sig : Signature) : Prop where
+    8. Every `Effect` workflow satisfies 5-primitive `EffectWellFormed` AND uses ONLY
+       external drivers declared in `sig.externalDrivers` (`[E]`). -/
+structure SoundTsStaticCheck (tsc : TscOracle) (prog : Program) (sig : Signature) : Prop where
   pureChecked :
     ∀ p ∈ prog.pureExports,
       tsc p.curMod p.paramCtx p.body p.retTy = true
@@ -349,7 +379,8 @@ structure SoundTsStaticCheck (tsc : TscOracle) (prog : Program) (_sig : Signatur
       IsObservableTy l.outTy
   effectChecked :
     ∀ e ∈ prog.effectExports,
-      EffectWellFormed e.okTy e.errTy e.prog
+      EffectWellFormed e.okTy e.errTy e.prog ∧
+      EffectUsesOnlyDeclaredExternals (sig.externalDrivers.map (·.name)) e.prog
 
 /-- Exhaustive verification for finite-domain laws ONLY (ZERO `[T]` testing assumption!). -/
 def SoundTsFiniteVerify (prog : Program) : Prop :=
@@ -524,7 +555,7 @@ theorem soundts_compiler_soundness
     · exact hkilled
   · -- 8. `Effect` workflows: Pillar 3 (`effect_structured_concurrency`)
     intro e he sched
-    exact effect_structured_concurrency (h_check.effectChecked e he) world sched
+    exact effect_structured_concurrency (h_check.effectChecked e he).1 world sched
   · -- 9. Declared `External` drivers: `h_E`
     exact h_E
 
@@ -573,18 +604,39 @@ theorem soundts_pure_type_closed_zero_T
           (h_tsc _ _ _ _ (h_check.finiteLawChecked l hl)) (h_fin l hl)
       infiniteLawsHold := fun l hl => by rw [hNoInf] at hl; cases hl
       effectsStructuredSafe := fun e he sched =>
-        effect_structured_concurrency (h_check.effectChecked e he) world sched
+        effect_structured_concurrency (h_check.effectChecked e he).1 world sched
       externalDriversValid := fun d hd => by rw [hNoExt] at hd; cases hd }
 
 /-! ### Concrete `DESIGN.md` Examples: `task.sound.ts` (0 `[T]`) vs `codec.sound.ts` (scoped `[T]`) -/
+
+/-- Genuinely zero-`.ext` pure-DI `Effect` workflow (uses `bracket`, `race`, `fold`, `pure` ONLY)
+    for `taskModuleProgram`, so `taskModuleSig.externalDrivers = []` holds honestly! -/
+def pureArchiveWorkflow : EffectProg :=
+  .bracket 1
+    (.pure (.ok (.str "handle")))
+    (fun _ => .fold (.pure (.ok (.str "archived"))) (fun v => .pure (.ok v)) (fun e => .pure (.err e)))
+    (fun _ _ => .pure (.ok .unit))
+
+theorem pureArchiveWorkflow_wellFormed :
+    EffectWellFormed .str .str pureArchiveWorkflow ∧
+    EffectUsesOnlyDeclaredExternals [] pureArchiveWorkflow := by
+  refine ⟨?_, ?_⟩
+  · exact EffectWellFormed.bracket (resTy := .str)
+      (EffectWellFormed.pureOk (okTy := .str) (by simp [ValHasType, ValRel]))
+      (fun _ _ => EffectWellFormed.fold (ok₁ := .str) (err₁ := .str)
+        (EffectWellFormed.pureOk (okTy := .str) (by simp [ValHasType, ValRel]))
+        (fun _ hv => EffectWellFormed.pureOk hv)
+        (fun _ he => EffectWellFormed.pureErr he))
+      (fun _ _ _ => EffectWellFormed.pureOk (okTy := .unit) trivial)
+  · exact .bracket .pure (fun _ => .fold .pure (fun _ => .pure) (fun _ => .pure)) (fun _ _ => .pure)
 
 /-- `src/task.sound.ts`-style program from `DESIGN.md`:
     - `renameTask<Id, Owner>` (polymorphic free theorem)
     - `calcTotal(p, q, fee)` (`IntRange` 53-bit arithmetic)
     - `AuthorizedTask.trySeal` (runtime predicate check, zero `[T]`)
     - finite `bool` law (exhaustive check, zero `[T]`)
-    - pure-DI `Effect` workflow (`nestedRaceInReleaseExample`)
-    Zero unchecked `.seal`, zero infinite `law`, zero module-local `External` drivers! -/
+    - pure zero-`.ext` `Effect` workflow (`pureArchiveWorkflow`)
+    Zero unchecked `.seal`, zero infinite `law`, zero external drivers! -/
 def taskModuleProgram : Program :=
   { pureExports := []
     polyRenameExports :=
@@ -612,7 +664,7 @@ def taskModuleProgram : Program :=
       [{ name := "archiveWorkflow"
          okTy := .str
          errTy := .str
-         prog := nestedRaceInReleaseExample }]
+         prog := pureArchiveWorkflow }]
     mutantWaivers := [] }
 
 def taskModuleSig : Signature := { externalDrivers := [] }
