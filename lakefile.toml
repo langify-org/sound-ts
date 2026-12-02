@@ -1,9 +1,0 @@
-name = "sound_ts"
-defaultTargets = ["SoundTs"]
-
-[[lean_lib]]
-name = "SoundTs"
-
-[[lean_exe]]
-name = "sound-ts"
-root = "Main"
