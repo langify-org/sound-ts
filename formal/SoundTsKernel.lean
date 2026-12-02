@@ -1,5 +1,8 @@
 import Lean.Data.Json
-import SoundTs.Kernel.IR
+import SoundTs.Kernel.MiniTsSpec
+import SoundTs.Kernel.RawAst
+import SoundTs.Kernel.CoreAst
+import SoundTs.Kernel.Elaborate
 import SoundTs.Kernel.Checker
 import SoundTs.Kernel.EffectOracle
 
@@ -7,8 +10,9 @@ import SoundTs.Kernel.EffectOracle
 # SoundTsKernel (`sound-ts-kernel` CLI Binary)
 
 Single JSON-over-stdin/stdout binary exposing Lean 4's certified compiler kernel:
-- `check`: Mini-TS subset checking, 53-bit interval proofs (`SoundTs.inferInterval`),
-  `*.sig.ts` extraction & emission, `sound-ts axioms` computation.
+- `check`: Closed-world whitelist elaboration (`RawTsFile → CoreModule`), 53-bit interval
+  proofs (`SoundTs.inferInterval`), DAG checks, `*.sig.ts` emission, `sound-ts axioms`.
+- `grammar`: Declarative Mini-TS whitelist grammar report (`MiniTsSpec.lean`).
 - `equiv`: Provably equivalent mutant checking (`SoundTs.isProvablyEquiv`).
 - `effectOracle`: 5-primitive `Effect` differential-testing oracle (`SoundTs.runSteps`).
 -/
@@ -25,6 +29,7 @@ def handleJson (input : String) : KernelResponse :=
       | .ok req =>
           match req with
           | .check creq        => .check (runCheck creq)
+          | .grammar           => .grammar runGrammar
           | .equiv ereq        => .equiv (runEquiv ereq)
           | .effectOracle oreq => .effectOracle (runEffectOracle oreq)
 

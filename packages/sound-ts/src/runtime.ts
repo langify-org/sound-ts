@@ -1,5 +1,6 @@
 // SoundTS Minimal V8 Runtime Core (zero dependencies, Node.js 26 erasableSyntaxOnly compatible)
-// Semantics of 5-primitive Effect mirror formal/SoundTs/Effect.lean and are differentially tested.
+// `Effect<Ok, Err>` is a transparent 5-primitive AST (mirroring formal/SoundTs/Effect.lean)
+// executed by a single interpreter (`interpretEffect`) so scheduling/virtual-time hooks plug in cleanly.
 
 declare const SEALED_BRAND: unique symbol;
 declare const RANGE_META: unique symbol;
@@ -151,7 +152,7 @@ export function IntRange<
   });
 }
 
-// --- 3. Result & 5-Primitive Effect<Ok, Err> ---
+// --- 3. Result & Transparent 5-Primitive Effect<Ok, Err> AST + Single Interpreter ---
 
 export type Result<Ok, Err> =
   | { readonly ok: true; readonly value: Ok }
@@ -162,40 +163,54 @@ export type ExitCase<Ok, Err> =
   | { readonly kind: "err"; readonly error: Err }
   | { readonly kind: "cancelled" };
 
-type InternalOutcome<Ok, Err> =
-  | { readonly kind: "ok"; readonly value: Ok }
-  | { readonly kind: "err"; readonly error: Err }
-  | { readonly kind: "cancelled" };
+type InternalOutcome<Ok, Err> = ExitCase<Ok, Err>;
 
-type EffectRunner<Ok, Err> = (signal: AbortSignal) => Promise<InternalOutcome<Ok, Err>>;
+export type EffectAst =
+  | { readonly tag: "pure"; readonly result: Result<unknown, unknown> }
+  | {
+      readonly tag: "external";
+      readonly name: string;
+      readonly runRaw: (signal: AbortSignal) => unknown | Promise<unknown>;
+      readonly decode: (raw: unknown) => unknown | undefined;
+      readonly onError: (err: { readonly message: string }) => unknown;
+    }
+  | {
+      readonly tag: "fold";
+      readonly eff: Effect<unknown, unknown>;
+      readonly onOk: (value: unknown) => Effect<unknown, unknown>;
+      readonly onErr: (error: unknown) => Effect<unknown, unknown>;
+    }
+  | { readonly tag: "all"; readonly effs: readonly Effect<unknown, unknown>[] }
+  | { readonly tag: "race"; readonly effs: readonly [Effect<unknown, unknown>, ...Effect<unknown, unknown>[]] }
+  | {
+      readonly tag: "bracket";
+      readonly acquire: Effect<unknown, unknown>;
+      readonly use: (resource: unknown) => Effect<unknown, unknown>;
+      readonly release: (resource: unknown, exit: ExitCase<unknown, unknown>) => Effect<void, unknown>;
+    }
+  | { readonly tag: "gen"; readonly body: () => Generator<Effect<unknown, unknown>, unknown, unknown> };
 
-export interface Effect<Ok, Err> {
-  readonly _run: EffectRunner<Ok, Err>;
+export interface Effect<out Ok, out Err> {
+  readonly ast: EffectAst;
   [Symbol.iterator](): Generator<Effect<unknown, Err>, Ok, unknown>;
 }
 
-function makeEffect<Ok, Err>(runner: EffectRunner<Ok, Err>): Effect<Ok, Err> {
-  return {
-    _run: runner,
+function wrapEffect<Ok, Err>(ast: EffectAst): Effect<Ok, Err> {
+  return Object.freeze({
+    ast: Object.freeze(ast),
     *[Symbol.iterator](): Generator<Effect<unknown, Err>, Ok, unknown> {
       return (yield this as unknown as Effect<unknown, Err>) as Ok;
     },
-  };
+  });
 }
 
 function normalizeError(err: unknown): { readonly message: string } {
   try {
-    if (err instanceof Error && typeof err.message === "string") {
-      return { message: err.message };
-    }
-    if (typeof err === "string") {
-      return { message: err };
-    }
+    if (err instanceof Error && typeof err.message === "string") return { message: err.message };
+    if (typeof err === "string") return { message: err };
     if (typeof err === "object" && err !== null) {
-      const maybeMsg = (err as Record<string, unknown>)["message"];
-      if (typeof maybeMsg === "string") {
-        return { message: maybeMsg };
-      }
+      const m = (err as Record<string, unknown>)["message"];
+      if (typeof m === "string") return { message: m };
     }
     return { message: String(err) };
   } catch {
@@ -203,7 +218,6 @@ function normalizeError(err: unknown): { readonly message: string } {
   }
 }
 
-// Deep-copy into clean plain data to block hostile Proxies and getters at external boundary.
 function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
   if (
     value === null ||
@@ -214,31 +228,141 @@ function sanitizePlain(value: unknown, seen = new WeakSet<object>()): unknown {
   ) {
     return value;
   }
-  if (typeof value === "number") {
-    return Object.is(value, -0) ? 0 : value;
-  }
-  if (typeof value !== "object") {
-    return undefined;
-  }
-  if (seen.has(value)) {
-    throw new TypeError("Cyclic object crossed external boundary");
-  }
+  if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (typeof value !== "object") return undefined;
+  if (seen.has(value)) throw new TypeError("Cyclic object crossed external boundary");
   seen.add(value);
   if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i += 1) {
-      out.push(sanitizePlain(value[i], seen));
-    }
-    return Object.freeze(out);
+    return Object.freeze(value.map((el) => sanitizePlain(el, seen)));
   }
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") {
-      continue;
-    }
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     out[key] = sanitizePlain((value as Record<string, unknown>)[key], seen);
   }
   return Object.freeze(out);
+}
+
+function linkParentAbort(parent: AbortSignal, child: AbortController): () => void {
+  if (parent.aborted) {
+    child.abort(parent.reason);
+    return () => {};
+  }
+  const onAbort = (): void => child.abort(parent.reason);
+  parent.addEventListener("abort", onAbort, { once: true });
+  return () => parent.removeEventListener("abort", onAbort);
+}
+
+/** Single interpreter for the 5-primitive Effect AST (1-to-1 with formal/SoundTs/Effect.lean). */
+async function interpretEffect(
+  eff: Effect<unknown, unknown>,
+  signal: AbortSignal,
+): Promise<InternalOutcome<unknown, unknown>> {
+  const ast = eff.ast;
+  switch (ast.tag) {
+    case "pure":
+      if (signal.aborted) return { kind: "cancelled" };
+      return ast.result.ok
+        ? { kind: "ok", value: ast.result.value }
+        : { kind: "err", error: ast.result.error };
+
+    case "external": {
+      if (signal.aborted) return { kind: "cancelled" };
+      try {
+        const raw = await Promise.resolve(ast.runRaw(signal));
+        if (signal.aborted) return { kind: "cancelled" };
+        const clean = sanitizePlain(raw);
+        const decoded = ast.decode(clean);
+        if (decoded === undefined) {
+          return { kind: "err", error: ast.onError({ message: `decode failed in ${ast.name}` }) };
+        }
+        return { kind: "ok", value: decoded };
+      } catch (err: unknown) {
+        if (signal.aborted) return { kind: "cancelled" };
+        return { kind: "err", error: ast.onError(normalizeError(err)) };
+      }
+    }
+
+    case "fold": {
+      const inner = await interpretEffect(ast.eff, signal);
+      if (inner.kind === "cancelled") return inner;
+      return inner.kind === "ok"
+        ? interpretEffect(ast.onOk(inner.value), signal)
+        : interpretEffect(ast.onErr(inner.error), signal);
+    }
+
+    case "all": {
+      if (signal.aborted) return { kind: "cancelled" };
+      const groupCtrl = new AbortController();
+      const unlink = linkParentAbort(signal, groupCtrl);
+      try {
+        const outcomes = await Promise.all(
+          ast.effs.map(async (child) => {
+            const out = await interpretEffect(child, groupCtrl.signal);
+            if (out.kind === "err" && !groupCtrl.signal.aborted) groupCtrl.abort();
+            return out;
+          }),
+        );
+        for (const out of outcomes) {
+          if (out.kind === "err") return out;
+        }
+        if (signal.aborted) return { kind: "cancelled" };
+        const values: unknown[] = [];
+        for (const out of outcomes) {
+          if (out.kind !== "ok") return out;
+          values.push(out.value);
+        }
+        return { kind: "ok", value: Object.freeze(values) };
+      } finally {
+        unlink();
+      }
+    }
+
+    case "race": {
+      if (signal.aborted) return { kind: "cancelled" };
+      const raceCtrl = new AbortController();
+      const unlink = linkParentAbort(signal, raceCtrl);
+      let winner: InternalOutcome<unknown, unknown> | undefined;
+      try {
+        await Promise.all(
+          ast.effs.map(async (child) => {
+            const out = await interpretEffect(child, raceCtrl.signal);
+            if (winner === undefined && out.kind !== "cancelled") {
+              winner = out;
+              if (!raceCtrl.signal.aborted) raceCtrl.abort();
+            }
+          }),
+        );
+        return winner ?? { kind: "cancelled" };
+      } finally {
+        unlink();
+      }
+    }
+
+    case "bracket": {
+      const acqOut = await interpretEffect(ast.acquire, signal);
+      if (acqOut.kind !== "ok") return acqOut;
+      const useOut = await interpretEffect(ast.use(acqOut.value), signal);
+      // Scoped interruptibility shield (`relFrame` in formal/SoundTs/Effect.lean):
+      // shields release from outer signal while giving inner race/timeouts a fresh scope.
+      const releaseScope = new AbortController();
+      const relOut = await interpretEffect(ast.release(acqOut.value, useOut), releaseScope.signal);
+      if (useOut.kind === "ok" && relOut.kind === "err") return relOut;
+      return useOut;
+    }
+
+    case "gen": {
+      const iter = ast.body();
+      let step = iter.next();
+      while (!step.done) {
+        const out = await interpretEffect(step.value, signal);
+        if (out.kind === "cancelled") return out;
+        if (out.kind === "err") return { kind: "err", error: out.error };
+        step = iter.next(out.value);
+      }
+      return { kind: "ok", value: step.value };
+    }
+  }
 }
 
 export interface ExternalConfig<
@@ -258,216 +382,77 @@ export function external<
   Args extends readonly unknown[],
   Ok,
   Err,
->(
-  config: ExternalConfig<Name, Args, Ok, Err>,
-): (...args: Args) => Effect<Ok, Err> {
+>(config: ExternalConfig<Name, Args, Ok, Err>): (...args: Args) => Effect<Ok, Err> {
   return (...args: Args): Effect<Ok, Err> =>
-    makeEffect<Ok, Err>(async (signal: AbortSignal): Promise<InternalOutcome<Ok, Err>> => {
-      if (signal.aborted) {
-        return { kind: "cancelled" };
-      }
-      try {
-        const raw = await Promise.resolve(config.fn(signal, ...args));
-        if (signal.aborted) {
-          return { kind: "cancelled" };
-        }
-        const clean = sanitizePlain(raw);
-        const decoded = config.decode(clean);
-        if (decoded === undefined) {
-          return { kind: "err", error: config.onError({ message: `decode failed in ${config.name}` }) };
-        }
-        return { kind: "ok", value: decoded };
-      } catch (err: unknown) {
-        if (signal.aborted) {
-          return { kind: "cancelled" };
-        }
-        return { kind: "err", error: config.onError(normalizeError(err)) };
-      }
+    wrapEffect({
+      tag: "external",
+      name: config.name,
+      runRaw: (signal) => config.fn(signal, ...args),
+      decode: config.decode,
+      onError: config.onError,
     });
-}
-
-function effectPure<Ok, Err = never>(result: Result<Ok, Err>): Effect<Ok, Err> {
-  return makeEffect<Ok, Err>(async (signal) => {
-    if (signal.aborted) return { kind: "cancelled" };
-    return result.ok
-      ? { kind: "ok", value: result.value }
-      : { kind: "err", error: result.error };
-  });
-}
-
-function effectOk<Ok>(value: Ok): Effect<Ok, never> {
-  return effectPure({ ok: true, value });
-}
-
-function effectErr<const Err>(error: Err): Effect<never, Err> {
-  return effectPure({ ok: false, error });
-}
-
-function effectFold<Ok1, Err1, Ok2, Err2>(
-  eff: Effect<Ok1, Err1>,
-  onOk: (value: Ok1) => Effect<Ok2, Err2>,
-  onErr: (error: Err1) => Effect<Ok2, Err2>,
-): Effect<Ok2, Err2> {
-  return makeEffect<Ok2, Err2>(async (signal) => {
-    const res = await eff._run(signal);
-    if (res.kind === "cancelled") return res;
-    if (res.kind === "ok") return onOk(res.value)._run(signal);
-    return onErr(res.error)._run(signal);
-  });
-}
-
-function linkParentAbort(parent: AbortSignal, child: AbortController): () => void {
-  if (parent.aborted) {
-    child.abort(parent.reason);
-    return () => {};
-  }
-  const onAbort = (): void => {
-    child.abort(parent.reason);
-  };
-  parent.addEventListener("abort", onAbort, { once: true });
-  return () => {
-    parent.removeEventListener("abort", onAbort);
-  };
-}
-
-function effectAll<Ok, Err>(effects: readonly Effect<Ok, Err>[]): Effect<readonly Ok[], Err> {
-  return makeEffect<readonly Ok[], Err>(async (signal) => {
-    if (signal.aborted) return { kind: "cancelled" };
-    const groupCtrl = new AbortController();
-    const unlink = linkParentAbort(signal, groupCtrl);
-    try {
-      const outcomes = await Promise.all(
-        effects.map(async (eff) => {
-          const out = await eff._run(groupCtrl.signal);
-          if (out.kind === "err" && !groupCtrl.signal.aborted) {
-            groupCtrl.abort();
-          }
-          return out;
-        }),
-      );
-      // Deterministic resolution matching formal/SoundTs/Effect.lean (`collectAllOutcome`):
-      // first error in index order wins over later errors / cancellations.
-      for (const out of outcomes) {
-        if (out.kind === "err") return out;
-      }
-      if (signal.aborted) return { kind: "cancelled" };
-      const values: Ok[] = [];
-      for (const out of outcomes) {
-        if (out.kind !== "ok") return out;
-        values.push(out.value);
-      }
-      return { kind: "ok", value: Object.freeze(values) };
-    } finally {
-      unlink();
-    }
-  });
-}
-
-function effectRace<Ok, Err>(
-  effects: readonly [Effect<Ok, Err>, ...Effect<Ok, Err>[]],
-): Effect<Ok, Err> {
-  return makeEffect<Ok, Err>(async (signal) => {
-    if (signal.aborted) return { kind: "cancelled" };
-    const raceCtrl = new AbortController();
-    const unlink = linkParentAbort(signal, raceCtrl);
-    let winner: InternalOutcome<Ok, Err> | undefined;
-    try {
-      // Wait for ALL losers (including their bracket releases) to finish before returning winner!
-      await Promise.all(
-        effects.map(async (eff) => {
-          const out = await eff._run(raceCtrl.signal);
-          if (winner === undefined && out.kind !== "cancelled") {
-            winner = out;
-            if (!raceCtrl.signal.aborted) {
-              raceCtrl.abort();
-            }
-          }
-        }),
-      );
-      if (winner !== undefined) return winner;
-      return { kind: "cancelled" };
-    } finally {
-      unlink();
-    }
-  });
-}
-
-function effectBracket<Res, Ok, Err>(
-  acquire: Effect<Res, Err>,
-  use: (resource: Res) => Effect<Ok, Err>,
-  release: (resource: Res, exit: ExitCase<Ok, Err>) => Effect<void, Err>,
-): Effect<Ok, Err> {
-  return makeEffect<Ok, Err>(async (signal) => {
-    const acqOut = await acquire._run(signal);
-    if (acqOut.kind !== "ok") {
-      // Failed or pre-aborted acquire: 0 releases!
-      return acqOut;
-    }
-    const resource = acqOut.value;
-    const useOut = await use(resource)._run(signal);
-    // Scoped interruptibility shield (matching formal/SoundTs/Effect.lean `relFrame`):
-    // release is shielded from outer `signal`, while receiving a fresh unlinked AbortController
-    // so inner `race` / timeouts inside `release` can still cancel cleanly without deadlock!
-    const releaseScope = new AbortController();
-    const relOut = await release(resource, useOut)._run(releaseScope.signal);
-    if (useOut.kind === "ok" && relOut.kind === "err") {
-      return relOut;
-    }
-    return useOut;
-  });
 }
 
 type EffectErrOf<E> = E extends Effect<unknown, infer Err> ? Err : never;
 
-function effectGen<Eff extends Effect<unknown, unknown>, A>(
-  body: () => Generator<Eff, A, unknown>,
-): Effect<A, EffectErrOf<Eff>> {
-  return makeEffect<A, EffectErrOf<Eff>>(async (signal) => {
-    const iter = body();
-    let step = iter.next();
-    while (!step.done) {
-      const yielded = step.value;
-      const out = await yielded._run(signal);
-      if (out.kind === "cancelled") return out;
-      if (out.kind === "err") {
-        return { kind: "err", error: out.error as EffectErrOf<Eff> };
-      }
-      step = iter.next(out.value);
-    }
-    return { kind: "ok", value: step.value };
-  });
-}
-
 export const Effect = Object.freeze({
-  pure: effectPure,
-  ok: effectOk,
-  err: effectErr,
-  fold: effectFold,
-  all: effectAll,
-  race: effectRace,
-  bracket: effectBracket,
-  gen: effectGen,
+  pure<Ok, Err = never>(result: Result<Ok, Err>): Effect<Ok, Err> {
+    return wrapEffect({ tag: "pure", result });
+  },
+  ok<Ok>(value: Ok): Effect<Ok, never> {
+    return wrapEffect({ tag: "pure", result: { ok: true, value } });
+  },
+  err<const Err>(error: Err): Effect<never, Err> {
+    return wrapEffect({ tag: "pure", result: { ok: false, error } });
+  },
+  fold<Ok1, Err1, Ok2, Err2>(
+    eff: Effect<Ok1, Err1>,
+    onOk: (value: Ok1) => Effect<Ok2, Err2>,
+    onErr: (error: Err1) => Effect<Ok2, Err2>,
+  ): Effect<Ok2, Err2> {
+    return wrapEffect({
+      tag: "fold",
+      eff: eff as Effect<unknown, unknown>,
+      onOk: onOk as (v: unknown) => Effect<Ok2, Err2>,
+      onErr: onErr as (e: unknown) => Effect<Ok2, Err2>,
+    });
+  },
+  all<Ok, Err>(effects: readonly Effect<Ok, Err>[]): Effect<readonly Ok[], Err> {
+    return wrapEffect({ tag: "all", effs: effects as readonly Effect<unknown, Err>[] });
+  },
+  race<Ok, Err>(effects: readonly [Effect<Ok, Err>, ...Effect<Ok, Err>[]]): Effect<Ok, Err> {
+    return wrapEffect({ tag: "race", effs: effects });
+  },
+  bracket<Res, Ok, Err>(
+    acquire: Effect<Res, Err>,
+    use: (resource: Res) => Effect<Ok, Err>,
+    release: (resource: Res, exit: ExitCase<Ok, Err>) => Effect<void, Err>,
+  ): Effect<Ok, Err> {
+    return wrapEffect({
+      tag: "bracket",
+      acquire: acquire as Effect<unknown, Err>,
+      use: use as (r: unknown) => Effect<Ok, Err>,
+      release: release as (r: unknown, e: ExitCase<unknown, unknown>) => Effect<void, unknown>,
+    });
+  },
+  gen<Eff extends Effect<unknown, unknown>, A>(
+    body: () => Generator<Eff, A, unknown>,
+  ): Effect<A, EffectErrOf<Eff>> {
+    return wrapEffect({ tag: "gen", body });
+  },
 });
 
 export async function runEffect<Ok, Err>(eff: Effect<Ok, Err>): Promise<Result<Ok, Err>> {
   const rootCtrl = new AbortController();
-  const out = await eff._run(rootCtrl.signal);
-  if (out.kind === "ok") {
-    return { ok: true, value: out.value };
-  }
-  if (out.kind === "err") {
-    return { ok: false, error: out.error };
-  }
+  const out = await interpretEffect(eff, rootCtrl.signal);
+  if (out.kind === "ok") return { ok: true, value: out.value as Ok };
+  if (out.kind === "err") return { ok: false, error: out.error as Err };
   throw new Error("Unreachable: top-level Effect returned cancelled without root abort");
 }
 
-// --- 4. Core Verification & Pure Primitives ---
+// --- 4. Core Pure Primitives ---
 
 export function law<Fn extends (...args: never[]) => unknown>(fn: Fn): Fn {
-  return fn;
-}
-
-export function defineRule<Fn extends (...args: never[]) => unknown>(fn: Fn): Fn {
   return fn;
 }
 
@@ -478,36 +463,24 @@ export function repeat<State>(
 ): State {
   const n = Number.isSafeInteger(count) && count > 0 ? count : 0;
   let acc = init;
-  for (let i = 0; i < n; i += 1) {
-    acc = step(acc, i);
-  }
+  for (let i = 0; i < n; i += 1) acc = step(acc, i);
   return acc;
 }
 
-// Structural equality treating +0 and -0 identically (matches Lean's Int model).
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
-  if (typeof a === "number" && typeof b === "number") {
-    return Number.isNaN(a) && Number.isNaN(b);
-  }
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
-    return false;
-  }
+  if (typeof a === "number" && typeof b === "number") return Number.isNaN(a) && Number.isNaN(b);
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!deepEqual(a[i], b[i])) return false;
-    }
-    return true;
+    return a.every((v, i) => deepEqual(v, b[i]));
   }
   const keysA = Object.keys(a);
   const keysB = Object.keys(b);
   if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!deepEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) {
-      return false;
-    }
-  }
-  return true;
+  return keysA.every(
+    (k) =>
+      Object.prototype.hasOwnProperty.call(b, k) &&
+      deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
 }

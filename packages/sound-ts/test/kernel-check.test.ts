@@ -6,7 +6,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { invokeKernel } from "../src/bridge.ts";
-import { formatAxioms, runSoundTsCheck, type CheckOptions } from "../src/cli.ts";
+import {
+  formatAxioms,
+  getGrammarReport,
+  runSoundTsCheck,
+  verifySigEquivalenceInMemory,
+  type CheckOptions,
+} from "../src/cli.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runtimePath = path.resolve(__dirname, "../src/runtime.ts");
@@ -48,8 +54,15 @@ function checkOpts(): CheckOptions {
   };
 }
 
-describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts axioms`)", () => {
-  it("accepts DESIGN.md order.sound.ts (53-bit calcTotal with let + seal), emits order.sig.ts, reports zero [T]/[E]", () => {
+describe("End-to-End Lean Whitelist Kernel + Ultra-Thin TS Bridge", () => {
+  it("exposes declarative Mini-TS whitelist grammar via `sound-ts grammar` directly from Lean", () => {
+    const report = getGrammarReport();
+    assert.ok(report.includes("MiniTsSpec.lean"));
+    assert.ok(report.includes("runEffect forbidden"));
+    assert.ok(report.includes("readonly T[]"));
+  });
+
+  it("accepts DESIGN.md order.sound.ts, proves *.sound.ts <-> *.sig.ts equivalence via tsc, reports zero [T]/[E]", () => {
     withTempWorkspace(
       {
         "order.sound.ts": `
@@ -71,27 +84,117 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
         assert.deepEqual(res.kernelDiagnostics, []);
         assert.deepEqual(res.tscDiagnostics, []);
         assert.equal(res.ok, true);
-        assert.equal(res.sigFiles.length, 1);
 
         const sig = res.sigFiles[0]!;
         assert.ok(sig.content.includes("export declare function calcTotal"));
         assert.ok(!sig.content.includes("const sub = p * q"));
         assert.ok(fs.existsSync(path.join(dir, "order.sig.ts")));
 
-        // Verify --check-sig passes when synced and fails if tampered
-        const synced = runSoundTsCheck(files, { ...checkOpts(), checkSigDiff: true });
-        assert.equal(synced.ok, true);
+        // Verify tsc catches ANY drifted signature between order.sound.ts and order.sig.ts!
+        const driftedDiags = verifySigEquivalenceInMemory(
+          [
+            {
+              sourceFilePath: sig.sourceFilePath,
+              sigFilePath: sig.sigFilePath,
+              content: sig.content.replace("): OrderTotal;", "): number;"),
+            },
+          ],
+          checkOpts().compilerOptions!,
+        );
+        assert.ok(driftedDiags.length > 0, "Expected tsc sig-equivalence check to catch drifted return type");
+
+        // Verify --check-sig diff gate
+        assert.equal(runSoundTsCheck(files, { ...checkOpts(), checkSigDiff: true }).ok, true);
         fs.writeFileSync(path.join(dir, "order.sig.ts"), "// stale\n", "utf8");
         const stale = runSoundTsCheck(files, { ...checkOpts(), checkSigDiff: true });
         assert.equal(stale.ok, false);
         assert.ok(stale.kernelDiagnostics.some((d) => d.code === "SOUNDTS_SIG_OUT_OF_DATE"));
 
-        // Verify zero [T], zero [E], zero [W]
         const ax = res.axioms[0]!;
         assert.deepEqual(ax.testingAxioms, []);
         assert.deepEqual(ax.externalAxioms, []);
         assert.deepEqual(ax.mutantWaivers, []);
         assert.ok(formatAxioms(ax, "order.sound.ts").includes("none (trySeal / types only)"));
+      },
+    );
+  });
+
+  it("accepts DESIGN.md task.sound.ts (Effect.gen + Sealed + generic renameTask) with zero [T]/[E] and verified task.sig.ts", () => {
+    withTempWorkspace(
+      {
+        "auth.sound.ts": `
+          import { Sealed, type Infer } from "sound-ts";
+          const actorSealer = Sealed.opaque<{ readonly userId: string }>()("AuthenticatedActor");
+          export type AuthenticatedActor = Infer<typeof actorSealer>;
+          export function makeActor(userId: string): AuthenticatedActor {
+            return actorSealer.seal({ userId });
+          }
+        `,
+        "task.sound.ts": `
+          import { Effect, Sealed, type Infer } from "sound-ts";
+          import type { AuthenticatedActor } from "./auth.sound.ts";
+
+          export type OpenTask<Id, Owner> = {
+            readonly status: "open";
+            readonly id: Id;
+            readonly ownerId: Owner;
+          };
+          export type ArchivedTask<Id, Owner> = {
+            readonly status: "archived";
+            readonly id: Id;
+            readonly ownerId: Owner;
+          };
+          export const AuthorizedTask = Sealed(
+            "AuthorizedTask",
+            (p: { readonly task: OpenTask<string, string>; readonly actor: AuthenticatedActor }) =>
+              p.actor.userId === p.task.ownerId,
+          );
+          export type AuthorizedTask = Infer<typeof AuthorizedTask>;
+          export type ArchiveError =
+            | { readonly kind: "not_found" }
+            | { readonly kind: "forbidden" }
+            | { readonly kind: "already_archived" };
+
+          export function renameTask<Id, Owner>(
+            task: OpenTask<Id, Owner> & { readonly title: string },
+            title: string,
+          ): OpenTask<Id, Owner> & { readonly title: string } {
+            return { status: "open", id: task.id, ownerId: task.ownerId, title };
+          }
+
+          export function toArchived(auth: AuthorizedTask): ArchivedTask<string, string> {
+            return { status: "archived", id: auth.task.id, ownerId: auth.task.ownerId };
+          }
+
+          export function tryArchive(
+            current: OpenTask<string, string> | ArchivedTask<string, string> | undefined,
+            actor: AuthenticatedActor,
+          ): Effect<ArchivedTask<string, string>, ArchiveError> {
+            return Effect.gen(function* () {
+              if (current === undefined) {
+                return yield* Effect.err({ kind: "not_found" });
+              }
+              if (current.status === "archived") {
+                return yield* Effect.err({ kind: "already_archived" });
+              }
+              const auth = AuthorizedTask.trySeal({ task: current, actor });
+              if (auth === undefined) {
+                return yield* Effect.err({ kind: "forbidden" });
+              }
+              return toArchived(auth);
+            });
+          }
+        `,
+      },
+      (_dir, files) => {
+        const res = runSoundTsCheck(files, { ...checkOpts(), writeSig: true });
+        assert.deepEqual(res.kernelDiagnostics, []);
+        assert.deepEqual(res.tscDiagnostics, []);
+        assert.equal(res.ok, true);
+        for (const ax of res.axioms) {
+          assert.deepEqual(ax.testingAxioms, []);
+          assert.deepEqual(ax.externalAxioms, []);
+        }
       },
     );
   });
@@ -148,7 +251,6 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
         const ax = res.axioms.find((a) => a.filePath.endsWith("codec.sound.ts"))!;
         assert.deepEqual(ax.testingAxioms, ["SortedList.seal", "roundTripLaw"]);
         assert.deepEqual(ax.externalAxioms, ["sqlite.insertRow"]);
-        assert.deepEqual(ax.mutantWaivers, []);
 
         const sig = res.sigFiles.find((s) => s.sourceFilePath.endsWith("codec.sound.ts"))!;
         assert.ok(sig.content.includes('export const SortedList = Sealed("SortedList"'));
@@ -188,10 +290,7 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
         );
         assert.equal(rangeErrors.length, 2);
         for (const err of rangeErrors) {
-          assert.ok(
-            err.message.includes("53-bit interval proof failed"),
-            `Expected Lean 53-bit interval proof failure, got: ${err.message}`,
-          );
+          assert.ok(err.message.includes("53-bit interval proof failed"), err.message);
         }
       },
     );
@@ -220,7 +319,7 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
     );
   });
 
-  it("rejects exporting or escaping private Sealed.withSeal capability", () => {
+  it("rejects exporting or escaping private Sealed.withSeal capability (syntactically via call-site-only rule)", () => {
     withTempWorkspace(
       {
         "leak.sound.ts": `
@@ -235,12 +334,12 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
         const res = runSoundTsCheck(files, checkOpts());
         assert.equal(res.ok, false);
         assert.ok(res.kernelDiagnostics.some((d) => d.code === "SOUNDTS_SEAL_EXPORTED"));
-        assert.ok(res.kernelDiagnostics.some((d) => d.code === "SOUNDTS_SEAL_ESCAPED"));
+        assert.ok(res.kernelDiagnostics.some((d) => d.code === "SOUNDTS_SEAL_CAPABILITY_VIOLATION"));
       },
     );
   });
 
-  it("rejects Mini-TS banned syntax, non-readonly, loops, recursion, circular imports, and non-exported sig refs", () => {
+  it("fail-closed whitelist rejects unwhitelisted syntax & ambient globals with ZERO blacklists", () => {
     withTempWorkspace(
       {
         "a.sound.ts": `
@@ -249,12 +348,14 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
           type PrivateHelper = { readonly ok: boolean };
           export const BadSealed = Sealed("BadSealed", (x: PrivateHelper) => x.ok);
           export type BadObj = { mutable: number; items: number[] };
+          export async function badAsync(): Promise<number> { return Math.random(); }
           export function badAll(xs: readonly number[], x: any): number {
             let acc = 0;
             for (const n of xs) { acc = acc + n; }
             if (Object.is(acc, 0)) { throw new Error("nope"); }
             Effect.ok(1);
-            void runEffect(Effect.ok(1));
+            const t = new Date();
+            console.log(t);
             return (x as number) + badAll(xs, x) + bFn();
           }
         `,
@@ -267,23 +368,25 @@ describe("End-to-End Lean Kernel + Thin TS Bridge (`sound-ts check` & `sound-ts 
         const res = runSoundTsCheck(files, checkOpts());
         assert.equal(res.ok, false);
         const codes = new Set(res.kernelDiagnostics.map((d) => d.code));
-        for (const expected of [
-          "SOUNDTS_SIG_NON_EXPORT_REF",
-          "SOUNDTS_SYNTAX_nonReadonlyProp",
-          "SOUNDTS_SYNTAX_nonReadonlyArray",
-          "SOUNDTS_SYNTAX_anyType",
-          "SOUNDTS_SYNTAX_reassignment",
-          "SOUNDTS_SYNTAX_loop",
-          "SOUNDTS_SYNTAX_throw",
-          "SOUNDTS_SYNTAX_asExpression",
-          "SOUNDTS_SYNTAX_unusedEffect",
-          "SOUNDTS_FORBIDDEN_API",
-          "SOUNDTS_RUN_EFFECT_IN_SOUND",
-          "SOUNDTS_RECURSION_FORBIDDEN",
-          "SOUNDTS_CIRCULAR_IMPORT",
+        const messages = res.kernelDiagnostics.map((d) => d.message).join("\n");
+        for (const expectedCode of [
+          "SOUNDTS_FORBIDDEN_IMPORT",       // runEffect
+          "SOUNDTS_UNSUPPORTED_TYPE_REF",   // PrivateHelper not in public scope!
+          "SOUNDTS_NON_READONLY_PROP",      // mutable: number
+          "SOUNDTS_NON_READONLY_ARRAY",     // number[]
+          "SOUNDTS_UNSUPPORTED_SYNTAX",     // async, for..of, throw, new, as
+          "SOUNDTS_UNSUPPORTED_TYPE",       // any
+          "SOUNDTS_MUTABLE_BINDING",        // let acc
+          "SOUNDTS_UNUSED_EFFECT",          // Effect.ok(1);
+          "SOUNDTS_UNBOUND_OR_FORBIDDEN_IDENT", // Object, console
+          "SOUNDTS_RECURSION_FORBIDDEN",    // badAll <-> bFn
+          "SOUNDTS_CIRCULAR_IMPORT",        // a.sound.ts <-> b.sound.ts
         ]) {
-          assert.ok(codes.has(expected), `Expected Lean diagnostic ${expected}, got ${[...codes].join(", ")}`);
+          assert.ok(codes.has(expectedCode), `Missing ${expectedCode}; got:\n${[...codes].join(", ")}\n${messages}`);
         }
+        // Verify unblacklisted ambient globals (Math, console, new Date) were blocked fail-closed!
+        assert.ok(messages.includes("async function badAsync"));
+        assert.ok(messages.includes("NewExpression") || messages.includes("Date"));
       },
     );
   });

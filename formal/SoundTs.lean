@@ -8,6 +8,9 @@ import SoundTs.Effect
 import SoundTs.EquivMutant
 import SoundTs.FiniteExhaustive
 import SoundTs.CompilerSoundness
-import SoundTs.Kernel.IR
+import SoundTs.Kernel.MiniTsSpec
+import SoundTs.Kernel.RawAst
+import SoundTs.Kernel.CoreAst
+import SoundTs.Kernel.Elaborate
 import SoundTs.Kernel.Checker
 import SoundTs.Kernel.EffectOracle

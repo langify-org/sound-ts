@@ -1,90 +1,34 @@
 import SoundTs.IntervalSoundness
 import SoundTs.EquivMutant
-import SoundTs.Kernel.IR
+import SoundTs.Kernel.MiniTsSpec
+import SoundTs.Kernel.RawAst
+import SoundTs.Kernel.CoreAst
+import SoundTs.Kernel.Elaborate
 
 /-!
 # SoundTs.Kernel.Checker
 
-All semantic policy decisions for `sound-ts check` and `sound-ts axioms`, implemented
-directly in Lean 4 so the TypeScript bridge remains a minimal, logic-free AST dumper.
+Downstream verification, `*.sig.ts` emission, and `sound-ts axioms` computation running
+strictly on elaborated `CoreModule` IR produced by Lean's whitelist elaborator.
 
-Highlights:
-1. Mini-TS subset policy (banned syntax, `lib.d.ts` blacklist, `readonly T[]` method
-   whitelist, `readonly` requirement, loop ban, `runEffect` ban in `*.sound.ts`).
-2. Graph cycle detection in Lean for direct/mutual recursion and circular module imports.
-3. `Sealed` capability isolation (`Sealed` / `Sealed.opaque` / `Sealed.withSeal`) and
-   `IntRange.seal` boundary enforcement (banned outside `*.sound.ts`).
-4. 53-bit interval verification calling Phase 1's proved `SoundTs.inferInterval`, backed
+Responsibilities:
+1. 53-bit interval verification calling Phase 1's proved `SoundTs.inferInterval`, backed
    by `checkIntervalIR_sound` (zero `sorry`).
-5. `*.sig.ts` extraction rule enforcement (no non-exported references from predicates/laws)
-   and direct `*.sig.ts` text generation in Lean.
-6. `sound-ts axioms` computation matching `TrustAxioms` (`[P]`, `[T]`, `[E]`, `[W]`).
+2. Bounded DFS cycle detection for intra-module recursion and circular module imports.
+3. `sound-ts axioms` computation matching `TrustAxioms` (`[P]`, `[T]`, `[E]`, `[W]`).
+4. Deterministic `*.sig.ts` emission from `CoreModule`.
 -/
 
 namespace SoundTs.Kernel
 
-/-! ### 1. Policy Tables (Single Source of Truth in Lean) -/
+/-! ### 1. Certified 53-bit Interval Bridge to Phase 1 `SoundTs.inferInterval` -/
 
-/-- Maximum AST node budget allowed inside `defineRule(...)` to prevent escaping
-    mutation verification by moving large implementations into `defineRule`. -/
-def MAX_DEFINE_RULE_AST_NODES : Nat := 40
-
-/-- Syntax kinds forbidden inside `*.sound.ts` (Mini-TS subset). -/
-def forbiddenSyntaxMessage : String → Option String
-  | "anyType"         => some "Type `any` is forbidden in Mini-TS (`*.sound.ts`)."
-  | "asExpression"    => some "Type assertion `as` is forbidden in Mini-TS."
-  | "typeAssertion"   => some "Legacy `<T>x` cast is forbidden in Mini-TS."
-  | "nonNull"         => some "Non-null assertion `x!` is forbidden in Mini-TS."
-  | "typePredicate"   => some "User-defined type guard `x is T` is forbidden in Mini-TS."
-  | "overload"        => some "Function overload declarations are forbidden in Mini-TS."
-  | "throw"           => some "`throw` is forbidden in Mini-TS; return a typed `Result` or `Effect.err`."
-  | "loop"            => some "Loop statements (`for`/`for..of`/`for..in`/`while`/`do..while`) are forbidden in Mini-TS; use `readonly T[]` methods or `repeat`."
-  | "reassignment"    => some "Variable/property reassignment (`let` mutation, `=`, `++`, `--`) is forbidden in Mini-TS."
-  | "getter"          => some "Property getters are forbidden in Mini-TS."
-  | "setter"          => some "Property setters are forbidden in Mini-TS."
-  | "statefulRegex"   => some "Stateful regex flags `/g` and `/y` are forbidden in Mini-TS."
-  | "typeof"          => some "`typeof` runtime reflection is forbidden in Mini-TS."
-  | "inOperator"      => some "`in` narrowing is forbidden in Mini-TS; use tagged union discriminants."
-  | "dynamicIndex"    => some "Dynamic string dictionary indexing is forbidden in Mini-TS (`Object.prototype` leak); use `ReadonlyMap`."
-  | "tryFinally"      => some "`try`/`catch`/`finally` is forbidden in Mini-TS; use `Effect.bracket` or `external`."
-  | "methodSignature" => some "Bivariant method syntax `{ fn(x: T): R }` is forbidden in Mini-TS; use `readonly fn: (x: T) => R`."
-  | "nonReadonlyProp" => some "All object type properties in `*.sound.ts` must be `readonly`."
-  | "nonReadonlyArray"=> some "All array types in `*.sound.ts` must be `readonly T[]` / `ReadonlyArray<T>`."
-  | "enumDecl"        => some "`enum` is forbidden in Mini-TS (`erasableSyntaxOnly`); use union types."
-  | "namespaceDecl"   => some "`namespace` is forbidden in Mini-TS (`erasableSyntaxOnly`)."
-  | "classDecl"       => some "`class` declarations are forbidden in Mini-TS; use plain readonly objects and functions."
-  | "thisExpr"        => some "`this` is forbidden in Mini-TS."
-  | "deleteExpr"      => some "`delete` is forbidden in Mini-TS."
-  | "rawMathOp"       => some "Raw `/`, `%`, `**`, and bitwise operators are forbidden in Mini-TS; use `@sound-ts/std` safe arithmetic."
-  | "unusedEffect"    => some "Unused `Effect` expression statement (missing `yield*` or `return`) is forbidden in Mini-TS."
-  | "unknownType"     => none
-  | _                 => none
-
-/-- Global / `lib.d.ts` APIs blocked in Mini-TS because they leak `any`, mutate state,
-    break parametricity, or diverge from Lean's integer model (`Object.is`). -/
-def forbiddenGlobalApis : List String :=
-  [ "Array.isArray", "JSON.parse", "Function", "Object.assign", "Object.keys",
-    "Object.values", "Object.entries", "Object.is", "Object.defineProperty",
-    "Object.setPrototypeOf", "Reflect.get", "Reflect.set", "Proxy", "eval",
-    "setTimeout", "setInterval", "fetch" ]
-
-/-- Whitelisted pure methods on `readonly T[]` in Mini-TS. -/
-def allowedArrayMethods : List String :=
-  [ "map", "filter", "reduce", "reduceRight", "every", "some", "find",
-    "findIndex", "includes", "indexOf", "slice", "concat", "flatMap", "flat",
-    "join", "at", "toSorted", "toReversed", "with" ]
-
-/-! ### 2. 53-bit Interval Compilation & Certified Bridge to Phase 1 `inferInterval` -/
-
-/-- Look up variable name index in a binder stack (0 = innermost). -/
 def lookupNameIdx : List String → String → Option Nat
   | [], _ => none
   | n :: rest, target =>
       if n == target then some 0
       else (lookupNameIdx rest target).map (· + 1)
 
-/-- Compile named `IntervalVarIR` environment into `(names, TyCtx)`, validating every
-    declared input range against `Interval.isValid53Bool`. -/
 def compileIntervalEnv : List IntervalVarIR → Except String (List String × SoundTs.TyCtx)
   | [] => .ok ([], [])
   | v :: rest => do
@@ -94,7 +38,6 @@ def compileIntervalEnv : List IntervalVarIR → Except String (List String × So
         let (names, ctx) ← compileIntervalEnv rest
         .ok (v.name :: names, .intRange v.lo v.hi :: ctx)
 
-/-- Compile `IntervalExprIR` into Phase 1's de Bruijn `SoundTs.Expr`. -/
 def compileIntervalExpr (names : List String) : IntervalExprIR → Except String SoundTs.Expr
   | .var name =>
       match lookupNameIdx names name with
@@ -128,9 +71,7 @@ def compileIntervalExpr (names : List String) : IntervalExprIR → Except String
   | .unsupported reason =>
       .error s!"Unsupported expression inside `IntRange.seal`: {reason}"
 
-/-- Certified 53-bit interval checker entry point: compiles JSON IR directly into
-    Phase 1's `SoundTs.Expr` and delegates to Phase 1's proved `SoundTs.inferInterval`. -/
-def checkIntervalIR (chk : IntRangeCheckIR) :
+def checkIntervalIR (chk : CoreIntRangeCheck) :
     Except String (SoundTs.Interval × SoundTs.TyCtx × SoundTs.Expr) := do
   let (names, ctx) ← compileIntervalEnv chk.env
   let expr ← compileIntervalExpr names chk.expr
@@ -139,9 +80,9 @@ def checkIntervalIR (chk : IntRangeCheckIR) :
   | none    =>
       .error s!"53-bit interval proof failed in `{chk.fnName}`: intermediate arithmetic may overflow ±(2^53 - 1) or final result may exceed target `IntRange` bounds."
 
-/-- Soundness theorem connecting the JSON kernel's `checkIntervalIR` directly to Phase 1
+/-- Soundness theorem connecting Lean's JSON kernel `checkIntervalIR` directly to Phase 1
     Pillar 2 (`SoundTs.inferInterval_sound` / `interval53_soundness`) with ZERO `sorry`! -/
-theorem checkIntervalIR_sound {chk : IntRangeCheckIR} {iv : SoundTs.Interval}
+theorem checkIntervalIR_sound {chk : CoreIntRangeCheck} {iv : SoundTs.Interval}
     {ctx : SoundTs.TyCtx} {expr : SoundTs.Expr} {ρ : SoundTs.ValEnv}
     (hok : checkIntervalIR chk = .ok (iv, ctx, expr))
     (henv : SoundTs.EnvMatches ρ ctx) :
@@ -168,10 +109,8 @@ theorem checkIntervalIR_sound {chk : IntRangeCheckIR} {iv : SoundTs.Interval}
               subst hiv; subst hctx; subst hexpr
               exact SoundTs.inferInterval_sound h3 henv
 
-/-! ### 3. Bounded Graph Cycle Detection (Recursion & Circular Imports) -/
+/-! ### 2. DAG Verification (Recursion & Circular Imports) -/
 
-/-- Bounded DFS reachability check: can `curr` reach `target` within `fuel` steps
-    in directed graph `edges`? -/
 def canReach (edges : List (String × String)) (target : String) :
     Nat → List String → String → Bool
   | 0, _, _ => false
@@ -184,137 +123,41 @@ def canReach (edges : List (String × String)) (target : String) :
           if visited.any (· == nxt) then false
           else canReach edges target fuel (nxt :: visited) nxt
 
-/-- Return deduplicated nodes that lie on a directed cycle in `edges`. -/
 def findCycleNodes (edges : List (String × String)) : List String :=
   let nodes := (edges.map (·.1)).eraseDups
   let fuel := nodes.length + 1
   nodes.filter fun n => canReach edges n fuel [n] n
 
-/-! ### 4. Per-Module Mini-TS Checker (`checkModule`) -/
+private def checkCoreIntRanges (m : CoreModule) : List DiagnosticIR :=
+  let declDiags := m.intRangeDecls.filterMap fun d =>
+    if SoundTs.Interval.isValid53Bool ⟨d.lo, d.hi⟩ then none
+    else some { filePath := m.filePath
+                code := "SOUNDTS_INVALID_INTRANGE"
+                message := s!"`IntRange(\"{d.name}\", {d.lo}, {d.hi})` must satisfy -(2^53 - 1) <= min <= max <= 2^53 - 1."
+                span := d.span }
+  let checkDiags := m.intRangeChecks.filterMap fun chk =>
+    match checkIntervalIR chk with
+    | .ok _      => none
+    | .error msg => some { filePath := m.filePath
+                           code := "SOUNDTS_INTRANGE_OVERFLOW_OR_BOUNDS"
+                           message := msg
+                           span := chk.span }
+  declDiags ++ checkDiags
 
-private def checkSyntaxFacts (m : ModuleIR) : List DiagnosticIR :=
-  if !m.isSoundFile then []
-  else
-    m.syntaxFacts.filterMap fun f =>
-      (forbiddenSyntaxMessage f.kind).map fun msg =>
-        let fullMsg := if f.detail.isEmpty then msg else s!"{msg} ({f.detail})"
-        { filePath := m.filePath, code := s!"SOUNDTS_SYNTAX_{f.kind}", message := fullMsg, span := f.span }
+private def checkCoreRecursion (m : CoreModule) : List DiagnosticIR :=
+  let pairs := m.callEdges.map fun e => (e.caller, e.callee)
+  let cyclic := findCycleNodes pairs
+  cyclic.map fun fnName =>
+    let sp := match m.callEdges.find? (fun e => e.caller == fnName) with
+      | some e => e.span
+      | none   => {}
+    { filePath := m.filePath
+      code := "SOUNDTS_RECURSION_FORBIDDEN"
+      message := s!"Direct or mutual recursion detected involving `{fnName}`; general recursion is forbidden in Mini-TS."
+      span := sp }
 
-private def checkCallFacts (m : ModuleIR) : List DiagnosticIR :=
-  m.callFacts.filterMap fun c =>
-    if !m.isSoundFile then
-      -- Outside `*.sound.ts`, regular `.ts` files MUST NOT call `IntRange.seal(...)`.
-      if c.calleeKind == "intRangeSeal" then
-        some { filePath := m.filePath
-               code := "SOUNDTS_INTRANGE_SEAL_OUTSIDE_SOUND"
-               message := s!"`{c.calleeName}` (`IntRange.seal`) is forbidden outside `*.sound.ts`; use `.trySeal(...)` in regular `.ts` files."
-               span := c.span }
-      else
-        none
-    else
-      if c.calleeKind == "globalApi" && forbiddenGlobalApis.any (· == c.calleeName) then
-        some { filePath := m.filePath
-               code := "SOUNDTS_FORBIDDEN_API"
-               message := s!"API `{c.calleeName}` is forbidden in Mini-TS (`*.sound.ts`)."
-               span := c.span }
-      else if c.calleeKind == "arrayMethod" && !(allowedArrayMethods.any (· == c.calleeName)) then
-        some { filePath := m.filePath
-               code := "SOUNDTS_FORBIDDEN_ARRAY_METHOD"
-               message := s!"Array method `.{c.calleeName}()` is not in the Mini-TS pure whitelist."
-               span := c.span }
-      else if c.calleeKind == "runEffect" then
-        some { filePath := m.filePath
-               code := "SOUNDTS_RUN_EFFECT_IN_SOUND"
-               message := "`runEffect` is forbidden inside `*.sound.ts`; call it only from outer entrypoint `.ts` files."
-               span := c.span }
-      else
-        none
-
-private def checkNonExportedRefs (filePath ctxLabel : String) (refs : List SymbolRefIR) :
-    List DiagnosticIR :=
-  refs.filterMap fun r =>
-    if r.isSameModule && !r.isExported then
-      some { filePath := filePath
-             code := "SOUNDTS_SIG_NON_EXPORT_REF"
-             message := s!"{ctxLabel} references non-exported local symbol `{r.name}`; export `{r.name}` or inline it so `*.sig.ts` stays self-contained."
-             span := r.span }
-    else
-      none
-
-private def checkSealedDecls (m : ModuleIR) : List DiagnosticIR :=
-  if !m.isSoundFile then []
-  else
-    m.sealedDecls.flatMap fun s =>
-      let leakExport :=
-        if s.sealExported then
-          [{ filePath := m.filePath
-             code := "SOUNDTS_SEAL_EXPORTED"
-             message := s!"Private sealer `{s.sealIdent}` for `{s.name}` must NOT be exported."
-             span := s.span }]
-        else []
-      let leakEscape :=
-        if s.sealEscaped then
-          [{ filePath := m.filePath
-             code := "SOUNDTS_SEAL_ESCAPED"
-             message := s!"Private sealer `{s.sealIdent}` for `{s.name}` must NOT escape its defining module."
-             span := s.span }]
-        else []
-      let refDiags :=
-        if s.kind == "opaque" then []
-        else checkNonExportedRefs m.filePath s!"`Sealed` predicate `{s.name}`" s.predicateRefs
-      leakExport ++ leakEscape ++ refDiags
-
-private def checkIntRanges (m : ModuleIR) : List DiagnosticIR :=
-  if !m.isSoundFile then []
-  else
-    let declDiags := m.intRangeDecls.filterMap fun d =>
-      if SoundTs.Interval.isValid53Bool ⟨d.lo, d.hi⟩ then none
-      else some { filePath := m.filePath
-                  code := "SOUNDTS_INVALID_INTRANGE"
-                  message := s!"`IntRange(\"{d.name}\", {d.lo}, {d.hi})` must satisfy -(2^53 - 1) <= min <= max <= 2^53 - 1."
-                  span := d.span }
-    let checkDiags := m.intRangeChecks.filterMap fun chk =>
-      match checkIntervalIR chk with
-      | .ok _      => none
-      | .error msg => some { filePath := m.filePath
-                             code := "SOUNDTS_INTRANGE_OVERFLOW_OR_BOUNDS"
-                             message := msg
-                             span := chk.span }
-    declDiags ++ checkDiags
-
-private def checkLawsAndRules (m : ModuleIR) : List DiagnosticIR :=
-  if !m.isSoundFile then []
-  else
-    let lawDiags := m.lawDecls.flatMap fun l =>
-      checkNonExportedRefs m.filePath s!"`law` `{l.name}`" l.refs
-    let ruleDiags := m.defineRules.flatMap fun r =>
-      let sizeDiag :=
-        if r.astNodeCount > MAX_DEFINE_RULE_AST_NODES then
-          [{ filePath := m.filePath
-             code := "SOUNDTS_DEFINE_RULE_TOO_LARGE"
-             message := s!"`defineRule` `{r.name}` has {r.astNodeCount} AST nodes (limit: {MAX_DEFINE_RULE_AST_NODES})."
-             span := r.span }]
-        else []
-      sizeDiag ++ checkNonExportedRefs m.filePath s!"`defineRule` `{r.name}`" r.refs
-    lawDiags ++ ruleDiags
-
-private def checkRecursion (m : ModuleIR) : List DiagnosticIR :=
-  if !m.isSoundFile then []
-  else
-    let pairs := m.callEdges.map fun e => (e.caller, e.callee)
-    let cyclic := findCycleNodes pairs
-    cyclic.map fun fnName =>
-      let sp := match m.callEdges.find? (fun e => e.caller == fnName) with
-        | some e => e.span
-        | none   => {}
-      { filePath := m.filePath
-        code := "SOUNDTS_RECURSION_FORBIDDEN"
-        message := s!"Direct or mutual recursion detected involving `{fnName}`; general recursion is forbidden in Mini-TS."
-        span := sp }
-
-private def checkModuleCycles (modules : List ModuleIR) : List DiagnosticIR :=
-  let soundMods := modules.filter (·.isSoundFile)
-  let edges := soundMods.flatMap fun m =>
+private def checkCoreModuleCycles (mods : List CoreModule) : List DiagnosticIR :=
+  let edges := mods.flatMap fun m =>
     m.imports.filterMap fun imp =>
       if imp.resolvedFile.isEmpty then none
       else some (m.filePath, imp.resolvedFile)
@@ -325,16 +168,10 @@ private def checkModuleCycles (modules : List ModuleIR) : List DiagnosticIR :=
       message := s!"Circular module import detected involving `{fp}`; module dependency graph must be acyclic."
       span := {} }
 
-/-! ### 5. `sound-ts axioms` Computation (Directly in Lean) -/
+/-! ### 3. `sound-ts axioms` Computation & `*.sig.ts` Emission -/
 
-/-- Compute `[T]`, `[E]`, `[W]` trust axioms for a `*.sound.ts` module.
-    - `[T]` ONLY includes:
-      1. `Sealed.withSeal` entries (where unchecked `seal` is used), and
-      2. infinite-domain `law` declarations (`isFiniteDomain = false`).
-    - `Sealed` (trySeal-only), `Sealed.opaque`, `IntRange`, and finite `law`s emit ZERO `[T]`!
-    - `[E]` includes ALL `external` declarations in the module (exported or non-exported). -/
-def computeModuleAxioms (m : ModuleIR) : ModuleAxiomsIR :=
-  let sealT := (m.sealedDecls.filter (fun s => s.kind == "withSeal")).map fun s =>
+def computeCoreAxioms (m : CoreModule) : ModuleAxiomsIR :=
+  let sealT := (m.sealedDecls.filter (fun s => s.kind == .withSeal)).map fun s =>
     s!"{s.name}.seal"
   let lawT := (m.lawDecls.filter (fun l => !l.isFiniteDomain)).map (·.name)
   let extE := m.externalDecls.map (·.externalName)
@@ -343,31 +180,29 @@ def computeModuleAxioms (m : ModuleIR) : ModuleAxiomsIR :=
     externalAxioms := extE.eraseDups
     mutantWaivers := m.waivers.eraseDups }
 
-/-! ### 6. `*.sig.ts` Source Emitter (Directly in Lean) -/
-
-/-- Rewrite `.sound.ts` suffix to `.sig.ts` in import specifiers. -/
 def rewriteSoundSpecifier (spec : String) : String :=
   if spec.endsWith ".sound.ts" then
     (spec.dropEnd 9).toString ++ ".sig.ts"
   else
     spec
 
-/-- Emit deterministic `*.sig.ts` source text directly from verified `ModuleIR`. -/
-def emitSigContent (m : ModuleIR) : String :=
+def emitCoreSigContent (m : CoreModule) : String :=
   let header := "// Auto-generated SoundTS Signature — DO NOT EDIT MANUALLY"
-  let needsExternalType := !m.externalDecls.isEmpty
+  let hasOpaque := m.sealedDecls.any (fun s => s.kind == .opaque)
+  let extraSoundTsTypes : List String :=
+    (if m.externalDecls.isEmpty then [] else ["External"]) ++
+    (if hasOpaque then ["SealedValue"] else [])
   let extImportLine :=
-    if needsExternalType then ["import type { External } from \"sound-ts\";"]
-    else []
+    if extraSoundTsTypes.isEmpty then []
+    else [s!"import type \{ {String.intercalate ", " extraSoundTsTypes} } from \"sound-ts\";"]
   let importLines := m.imports.map fun imp =>
     let rwSpec := rewriteSoundSpecifier imp.specifier
     let kw := if imp.isTypeOnly then "import type " else "import "
     s!"{kw}{imp.clauseText} from \"{rwSpec}\";"
-  let sealedLines := m.sealedDecls.map (·.sigText)
-  let rangeLines := m.intRangeDecls.map (·.sigText)
+  let sealedLines := (m.sealedDecls.map (·.sigText)).filter (fun s => !s.isEmpty)
+  let rangeLines := (m.intRangeDecls.map (·.sigText)).filter (fun s => !s.isEmpty)
   let exportLines := m.exportedDecls.map (·.sigText)
-  let lawLines := m.lawDecls.map (·.sigText)
-  let ruleLines := m.defineRules.map (·.sigText)
+  let lawLines := (m.lawDecls.map (·.sigText)).filter (fun s => !s.isEmpty)
   let externalStamps := m.externalDecls.map fun ext =>
     s!"export type __External_{ext.localName} = External<\"{ext.externalName}\", {ext.typeText}>;"
   let waiverLines :=
@@ -381,33 +216,32 @@ def emitSigContent (m : ModuleIR) : String :=
     (if rangeLines.isEmpty then [] else [""] ++ rangeLines) ++
     (if exportLines.isEmpty then [] else [""] ++ exportLines) ++
     (if lawLines.isEmpty then [] else [""] ++ lawLines) ++
-    (if ruleLines.isEmpty then [] else [""] ++ ruleLines) ++
     (if externalStamps.isEmpty then [] else [""] ++ externalStamps) ++
     (if waiverLines.isEmpty then [] else [""] ++ waiverLines)
   String.intercalate "\n" blocks ++ "\n"
 
-/-- Top-level `check` handler executed by `sound-ts-kernel`. -/
+/-- Top-level `check` handler:
+    1. Whitelist-elaborate every `*.sound.ts` (and boundary-check outer `.ts`) in Lean
+    2. Run certified 53-bit `inferInterval`, recursion DAG, and module import DAG checks
+    3. Compute `sound-ts axioms` and emit `*.sig.ts` from `CoreModule`. -/
 def runCheck (req : CheckRequestIR) : CheckResponseIR :=
-  let perModDiags := req.modules.flatMap fun m =>
-    checkSyntaxFacts m ++
-    checkCallFacts m ++
-    checkSealedDecls m ++
-    checkIntRanges m ++
-    checkLawsAndRules m ++
-    checkRecursion m
-  let cycleDiags := checkModuleCycles req.modules
-  let allDiags := perModDiags ++ cycleDiags
-  let soundMods := req.modules.filter (·.isSoundFile)
-  let axioms := soundMods.map computeModuleAxioms
+  let results := req.files.map elaborateFile
+  let elabDiags := results.flatMap (·.1)
+  let coreMods := results.filterMap (·.2)
+  let coreDiags :=
+    coreMods.flatMap (fun m => checkCoreIntRanges m ++ checkCoreRecursion m) ++
+    checkCoreModuleCycles coreMods
+  let allDiags := elabDiags ++ coreDiags
+  let axioms := coreMods.map computeCoreAxioms
   let sigFiles :=
     if allDiags.isEmpty then
-      soundMods.map fun m =>
+      coreMods.map fun m =>
         let targetSig :=
           if !m.sigFilePath.isEmpty then m.sigFilePath
           else rewriteSoundSpecifier m.filePath
         { sourceFilePath := m.filePath
           sigFilePath := targetSig
-          content := emitSigContent m }
+          content := emitCoreSigContent m }
     else
       []
   { ok := allDiags.isEmpty
@@ -415,8 +249,10 @@ def runCheck (req : CheckRequestIR) : CheckResponseIR :=
     sigFiles := sigFiles
     axioms := axioms }
 
-/-- Top-level `equiv` handler delegating directly to Phase 1's proved `isProvablyEquiv`. -/
 def runEquiv (req : EquivRequestIR) : EquivResponseIR :=
   { provablyEquiv := SoundTs.isProvablyEquiv req.lhs.toExpr req.rhs.toExpr }
+
+def runGrammar : GrammarResponseIR :=
+  { report := renderGrammarReport }
 
 end SoundTs.Kernel

@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// SoundTS CLI (`sound-ts check`, `sound-ts axioms`) — thin frontend over Lean `sound-ts-kernel` + `tsc`.
+// SoundTS CLI (`sound-ts check`, `sound-ts axioms`, `sound-ts grammar`)
+// Thin frontend over Lean `sound-ts-kernel` + `tsc --strict` (including mutual `*.sound.ts` <-> `*.sig.ts` verification).
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
-  extractModules,
+  dumpFiles,
   invokeKernel,
   type CheckResponseIR,
   type DiagnosticIR,
+  type GeneratedSigIR,
   type ModuleAxiomsIR,
 } from "./bridge.ts";
 
@@ -17,15 +19,19 @@ export interface CheckRunResult {
   readonly ok: boolean;
   readonly kernelDiagnostics: readonly DiagnosticIR[];
   readonly tscDiagnostics: readonly string[];
-  readonly sigFiles: CheckResponseIR["sigFiles"];
+  readonly sigFiles: readonly GeneratedSigIR[];
   readonly axioms: readonly ModuleAxiomsIR[];
 }
 
 export interface CheckOptions {
   readonly writeSig?: boolean;
   readonly checkSigDiff?: boolean;
+  readonly verifySigTypes?: boolean;
   readonly compilerOptions?: ts.CompilerOptions;
 }
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const runtimePath = path.resolve(__dirname, "./runtime.ts");
 
 export function collectTsFiles(targets: readonly string[]): string[] {
   const out: string[] = [];
@@ -45,24 +51,95 @@ export function collectTsFiles(targets: readonly string[]): string[] {
   return out.sort();
 }
 
+function formatTscDiagnostics(diags: readonly ts.Diagnostic[]): string[] {
+  return diags.map((d) => {
+    const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+    if (d.file && d.start !== undefined) {
+      const pos = d.file.getLineAndCharacterOfPosition(d.start);
+      return `${d.file.fileName}:${pos.line + 1}:${pos.character + 1} TS${d.code}: ${msg}`;
+    }
+    return `TS${d.code}: ${msg}`;
+  });
+}
+
+/** In-memory `tsc --strict` cross-check proving that every generated `*.sig.ts` has the
+    EXACT same exported value surface as its `*.sound.ts` (excluding `__External_*` stamps). */
+export function verifySigEquivalenceInMemory(
+  sigFiles: readonly GeneratedSigIR[],
+  compilerOptions: ts.CompilerOptions,
+): string[] {
+  if (sigFiles.length === 0) return [];
+  const virtualFiles = new Map<string, string>();
+  const rootNames: string[] = [];
+
+  for (let i = 0; i < sigFiles.length; i += 1) {
+    const sig = sigFiles[i]!;
+    const rewrittenSig = sig.content.replaceAll('"sound-ts"', JSON.stringify(runtimePath));
+    virtualFiles.set(path.resolve(sig.sigFilePath), rewrittenSig);
+    rootNames.push(path.resolve(sig.sigFilePath));
+
+    const harnessPath = path.join(path.dirname(sig.sigFilePath), `__soundts_sig_equiv_${i}.ts`);
+    const implRel = `./${path.basename(sig.sourceFilePath)}`;
+    const sigRel = `./${path.basename(sig.sigFilePath)}`;
+    const harness = [
+      `import type * as Impl from ${JSON.stringify(implRel)};`,
+      `import type * as Sig from ${JSON.stringify(sigRel)};`,
+      `type CleanSig = Omit<typeof Sig, \`__External_\${string}\`>;`,
+      `type CheckImplSubSig = typeof Impl extends CleanSig ? true : false;`,
+      `type CheckSigSubImpl = CleanSig extends typeof Impl ? true : false;`,
+      `export const _ok1: CheckImplSubSig = true;`,
+      `export const _ok2: CheckSigSubImpl = true;`,
+    ].join("\n");
+    virtualFiles.set(harnessPath, harness);
+    rootNames.push(harnessPath);
+  }
+
+  const baseHost = ts.createCompilerHost(compilerOptions);
+  const host: ts.CompilerHost = {
+    ...baseHost,
+    fileExists(fileName) {
+      return virtualFiles.has(path.resolve(fileName)) || baseHost.fileExists(fileName);
+    },
+    readFile(fileName) {
+      return virtualFiles.get(path.resolve(fileName)) ?? baseHost.readFile(fileName);
+    },
+    getSourceFile(fileName, languageVersion, onError, shouldCreate) {
+      const v = virtualFiles.get(path.resolve(fileName));
+      if (v !== undefined) return ts.createSourceFile(fileName, v, languageVersion);
+      return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    },
+  };
+
+  const prog = ts.createProgram(rootNames, compilerOptions, host);
+  return formatTscDiagnostics(ts.getPreEmitDiagnostics(prog));
+}
+
 export function runSoundTsCheck(
   targets: readonly string[],
   options: CheckOptions = {},
 ): CheckRunResult {
-  const files = collectTsFiles(targets);
-  const { modules, program } = extractModules(files, options.compilerOptions);
+  const compilerOptions: ts.CompilerOptions = options.compilerOptions ?? {
+    target: ts.ScriptTarget.ES2024,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    strict: true,
+    noUncheckedIndexedAccess: true,
+    exactOptionalPropertyTypes: true,
+    allowImportingTsExtensions: true,
+    erasableSyntaxOnly: true,
+    noEmit: true,
+    skipLibCheck: true,
+  };
+  const filesList = collectTsFiles(targets);
+  const { files, program } = dumpFiles(filesList, compilerOptions);
 
   const rawResp = invokeKernel<{
     readonly check?: { readonly res: CheckResponseIR };
     readonly error?: { readonly message: string };
-  }>({ check: { req: { modules } } });
+  }>({ check: { req: { files } } });
 
-  if (rawResp.error) {
-    throw new Error(`Lean kernel error: ${rawResp.error.message}`);
-  }
-  if (!rawResp.check) {
-    throw new Error("Unexpected response from Lean kernel");
-  }
+  if (rawResp.error) throw new Error(`Lean kernel error: ${rawResp.error.message}`);
+  if (!rawResp.check) throw new Error("Unexpected response from Lean kernel");
 
   const res = rawResp.check.res;
   const kernelDiagnostics: DiagnosticIR[] = [...res.diagnostics];
@@ -87,16 +164,11 @@ export function runSoundTsCheck(
     }
   }
 
-  const tscDiags = ts
-    .getPreEmitDiagnostics(program)
-    .map((d) => {
-      const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
-      if (d.file && d.start !== undefined) {
-        const pos = d.file.getLineAndCharacterOfPosition(d.start);
-        return `${d.file.fileName}:${pos.line + 1}:${pos.character + 1} TS${d.code}: ${msg}`;
-      }
-      return `TS${d.code}: ${msg}`;
-    });
+  const tscDiags = formatTscDiagnostics(ts.getPreEmitDiagnostics(program));
+  if (res.ok && tscDiags.length === 0 && (options.verifySigTypes ?? true)) {
+    const equivDiags = verifySigEquivalenceInMemory(res.sigFiles, compilerOptions);
+    tscDiags.push(...equivDiags);
+  }
 
   return {
     ok: kernelDiagnostics.length === 0 && tscDiags.length === 0,
@@ -107,11 +179,17 @@ export function runSoundTsCheck(
   };
 }
 
+export function getGrammarReport(): string {
+  const resp = invokeKernel<{ readonly grammar?: { readonly res: { readonly report: string } } }>({
+    grammar: {},
+  });
+  if (!resp.grammar) throw new Error("Unexpected grammar response from Lean kernel");
+  return resp.grammar.res.report;
+}
+
 export function formatAxioms(mod: ModuleAxiomsIR, displayPath = mod.filePath): string {
   const tStr =
-    mod.testingAxioms.length === 0
-      ? "none (trySeal / types only)"
-      : mod.testingAxioms.join(", ");
+    mod.testingAxioms.length === 0 ? "none (trySeal / types only)" : mod.testingAxioms.join(", ");
   const eStr = mod.externalAxioms.length === 0 ? "none" : mod.externalAxioms.join(", ");
   const wStr = mod.mutantWaivers.length === 0 ? "none" : mod.mutantWaivers.join(", ");
   return [
@@ -130,16 +208,11 @@ function main(argv: readonly string[]): void {
     const writeSig = rest.includes("--write-sig");
     const checkSigDiff = rest.includes("--check-sig");
     const targets = rest.filter((a) => !a.startsWith("--"));
-    const result = runSoundTsCheck(targets.length > 0 ? targets : ["."], {
-      writeSig,
-      checkSigDiff,
-    });
+    const result = runSoundTsCheck(targets.length > 0 ? targets : ["."], { writeSig, checkSigDiff });
     for (const d of result.kernelDiagnostics) {
       console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
     }
-    for (const d of result.tscDiagnostics) {
-      console.error(d);
-    }
+    for (const d of result.tscDiagnostics) console.error(d);
     if (!result.ok) process.exit(1);
     console.log(`sound-ts check passed (${result.sigFiles.length} *.sound.ts module(s)).`);
   } else if (cmd === "axioms") {
@@ -148,14 +221,15 @@ function main(argv: readonly string[]): void {
     for (const ax of result.axioms) {
       console.log(formatAxioms(ax, path.relative(process.cwd(), ax.filePath)));
     }
+  } else if (cmd === "grammar") {
+    console.log(getGrammarReport());
   } else {
-    console.error("Usage: sound-ts <check [--write-sig|--check-sig] | axioms> [paths...]");
+    console.error("Usage: sound-ts <check [--write-sig|--check-sig] | axioms | grammar> [paths...]");
     process.exit(1);
   }
 }
 
 const isEntrypoint =
-  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isEntrypoint) {
-  main(process.argv.slice(2));
-}
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isEntrypoint) main(process.argv.slice(2));

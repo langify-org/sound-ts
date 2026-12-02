@@ -36,6 +36,17 @@ function delayWithAbort(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () => {
+  it("constructs transparent 5-primitive Effect AST data mirroring Lean EffectProg", () => {
+    assert.equal(Effect.ok("hi").ast.tag, "pure");
+    assert.equal(Effect.fold(Effect.ok("hi"), () => Effect.ok("ok"), () => Effect.err("e")).ast.tag, "fold");
+    assert.equal(Effect.all([Effect.ok("a")]).ast.tag, "all");
+    assert.equal(Effect.race([Effect.ok("a")]).ast.tag, "race");
+    assert.equal(
+      Effect.bracket(Effect.ok("r"), () => Effect.ok("u"), () => Effect.ok(undefined)).ast.tag,
+      "bracket",
+    );
+  });
+
   it("containment: external safely catches Object.create(null) throw and hostile Proxy getter", async () => {
     const nullThrowExt = external({
       name: "hostile.nullThrow",

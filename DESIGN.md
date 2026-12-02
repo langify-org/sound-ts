@@ -125,12 +125,12 @@ export declare function archiveTaskById(
 SoundTS は TypeScript の型チェッカーを Lean で丸ごと作り直すことはしない。代わりに、役割の異なる 4 つの層を重ねつつ、TypeScript 側で書く非証明コード（前提 P の橋渡し）を極限まで小さく保つ。
 
 1. Lean 4 カーネル（`formal/` → コンパイル済みバイナリ `sound-ts-kernel`）
-   「この Mini-TS サブセットの規則に従えば、必ず停止して未捕捉例外が起きず、区間算術・5 基底 `Effect`・パラメトリシティが成り立つ」という言語設計自体の健全性を Lean 4 で `sorry` なしに証明する。さらに実行時のツールとしても、コンパイラ固有の意味判断と解析核（Mini-TS サブセット判定、53-bit 区間解析、`*.sig.ts` 抽出判定、`sound-ts axioms` 算出、局所等価ミュータント判定、有限ドメイン列挙）を単一の Lean バイナリ `sound-ts-kernel` に集約し、JSON IPC で直接呼び出す（TS 側での二重実装を避ける）。
+   「この Mini-TS サブセットの規則に従えば、必ず停止して未捕捉例外が起きず、区間算術・5 基底 `Effect`・パラメトリシティが成り立つ」という言語設計自体の健全性を Lean 4 で `sorry` なしに証明する。さらに実行時のツールとしても、宣言的なホワイトリスト文法仕様（`MiniTsSpec.lean`、`sound-ts grammar` で一覧表示可能）に基づく閉じた Elaboration（`RawTsFile → CoreModule`）、53-bit 区間解析、`*.sig.ts` 抽出と生成、`sound-ts axioms` 算出、局所等価ミュータント判定、有限ドメイン列挙を単一の Lean バイナリ `sound-ts-kernel` に集約し、JSON IPC で直接呼び出す（TS 側での二重実装を避ける）。
 2. `tsc --strict` ＋ 極薄 TS ブリッジ・最小ランタイム（`packages/`）
    ユニオン、タプル、ジェネリクス、`Sealed` ブランド、`Effect.gen` の型推論といった通常の型検査はすべて標準の `tsc --strict` に任せる。TypeScript で書くコードは次の 3 つだけに最小化する。
-   - 極薄 TS ブリッジ：公式の `typescript` Compiler API（`ts.createProgram`）で AST と解決済み型情報を最小 JSON にして `sound-ts-kernel` へ渡し、返ってきた診断・`*.sig.ts`・`axioms` を出力して `tsc --noEmit` を実行するだけ。
-   - V8 最小ランタイム核：Node.js 上でアプリが直接 `import` して実行する `Sealed`・`IntRange`・5 基底 `Effect`・`external`・`deepEqual`・`repeat`。このうち 5 基底 `Effect` の状態遷移は CI で Lean モデルと差分テストする。
-   - `verify` 実行器：`sound-ts-kernel` が生成した入力・ミュータント計画を V8 上で実行して成否を返す薄いランナー。
+   - 極薄 TS ブリッジ：公式の `typescript` Compiler API（`ts.createProgram`）で全 `ts.Node` と最小の型サマリを機械的に汎用 JSON ツリーへダンプして `sound-ts-kernel` へ渡し、返ってきた `*.sig.ts` を出力したうえで、`tsc --noEmit` および `*.sound.ts` ↔ `*.sig.ts` の双方向型一致検証を走らせるだけ（SoundTS 固有の認識や判定ロジックを持たない）。
+   - V8 最小ランタイム核：Node.js 上でアプリが直接 `import` して実行する `Sealed`・`IntRange`・5 基底 `Effect`（Lean の `EffectProg` と 1 対 1 対応する透明な AST データ＋単一インタプリタ）・`external`・`deepEqual`・`repeat`。5 基底 `Effect` の挙動は CI で Lean の状態機械オラクルと差分テストする。
+   - `verify` 実行器：`sound-ts-kernel` が `CoreExpr` 上で生成・等価除外した非等価ミュータントと入力を V8 上で実行して成否を返す薄いランナー。
 3. 自動 PBT ＋ 自動ミューテーション検証（依存型の代替）
    `tsc` だけでは表現できない「実行時の値に依存する仕様」のうち、無限ドメインの `law` や無検査 `.seal`（`[T]` が出る関数）に絞って、`*.sig.ts` の型・条件・法則だけを正解基準に自動検証を回す。
 4. 人間レビュー（`*.sig.ts`）
@@ -141,13 +141,13 @@ SoundTS は TypeScript の型チェッカーを Lean で丸ごと作り直すこ
 
 通常の TypeScript では、関数に `(a: A) => B` という型が付いていても、`A` から `B` を導く証明にはならない。例外を `throw` したり、無限ループに入ったり、`as` や `any` で型を偽装したり、渡されたオブジェクトを後から書き換えたりできるからである。特に `throw` や無限ループは任意の場所で `never` 型を作れるため、論理としては矛盾からあらゆる命題を導けてしまう状態にある。
 
-さらに、ソースコード上に `any` や `as` を 1 文字も書かなくても、`tsc --strict` には標準ライブラリや部分型規則に由来する型破壊の抜け道が残っている。そこで SoundTS のサブセットチェッカーは、`*.sound.ts` の中で次を静的に禁止する。
+さらに、ソースコード上に `any` や `as` を 1 文字も書かなくても、`tsc --strict` には標準ライブラリや部分型規則に由来する型破壊の抜け道が残っている。そこで SoundTS はブラックリストで危険構文を列挙するのではなく、**Lean 側の宣言的ホワイトリスト（`MiniTsSpec.lean` → `Elaborate.lean`）で「受け入れる構文・型・スコープだけを受理し、それ以外はすべて fail-closed で拒否する」方式** を採る。その結果、`*.sound.ts` では次が漏れなく遮断される。
 
-- 明示的・暗黙的な型回避：`any`、`as`、旧式キャスト `<T>x`、非 null アサーション `x!`、ユーザー定義型ガード `x is T`、関数オーバーロード宣言、および標準 `lib.d.ts` 経由で `any` を漏らす API（`Array.isArray`、`JSON.parse`、`Function`、`Object.assign` などは許可リスト外として封鎖し、安全な代替を提供する）。
+- 明示的・暗黙的な型回避：`any`、`as`、旧式キャスト `<T>x`、非 null アサーション `x!`、ユーザー定義型ガード `x is T`、関数オーバーロード宣言、および許可スコープ外の `lib.d.ts`・アンビエント API（`Array.isArray`、`JSON.parse`、`Function`、`Object.*`、`Math.random`、`Date`、`eval`、`fetch`、`globalThis` 等は明示スコープ外として自動的に拒否される）。
 - 非停止と例外：未捕捉の `throw`、すべての反復構文（`for` / `for...of` / `for...in` / `while` / `do...while` — 反復は `readonly T[]` の許可メソッドと `repeat` のみに限定する）、一般再帰、モジュール間の循環 `import`、および無名不動点コンビネータを作れる反変自己適用型（型定義には厳密正値性を要求する）。
-- 状態変化とリフレクション：変数の再代入（`let` への再代入）、`readonly` のないオブジェクト型・配列型（`*.sound.ts` ではすべてのプロパティと配列に `readonly` を必須とし、破壊的変更の大部分を `tsc --strict` で封じる）、オブジェクト・配列の破壊的変更、getter、内部状態 `lastIndex` を書き換える `/g`・`/y` 正規表現リテラル、`+0` と `-0` を区別して Lean の整数モデルと乖離する `Object.is`（`deepEqual` は `+0` と `-0` を同一視する）、および実行時リフレクション（`typeof`、`Object.keys`、型変数に対する `===` / `in` 比較など）。
-- 構造的部分型の抜け道：オブジェクト辞書に対する任意文字列の添字参照（`noUncheckedIndexedAccess` 下でも `dict["toString"]` で `Object.prototype` が漏れるため `ReadonlyMap` 相当を使う）、幅部分型を介したオプショナルプロパティや `in` による絞り込み、およびメソッド記法 `{ fn(x: T): void }` の双変性（関数プロパティ記法 `fn: (x: T) => void` に限定する）。
-- 界面抽出の単純化：`*.sig.ts` に残る `Sealed` 述語・`law`・`defineRule` から同一モジュール内の非 `export` な型や関数を参照することは禁止する（すべて `export` 済みかインライン記述に限定し、自動コピーによる意図しない露出を防ぐ）。
+- 状態変化とリフレクション：`let` / `var` や再代入、`readonly` のないオブジェクト型・配列型（`*.sound.ts` ではすべてのプロパティと配列に `readonly` を必須とし、破壊的変更の大部分を `tsc --strict` で封じる）、`class`・`enum`・`async`/`await`・`new`・`this`・getter/setter・`/g`/`/y` 正規表現・`try`/`catch`/`finally`・実行時リフレクション（`typeof`、`in` 等）。
+- 構造的部分型の抜け道：オブジェクト辞書に対する任意文字列の添字参照（`ReadonlyMap` 相当を使う）、幅部分型を介したオプショナルプロパティや `in` による絞り込み、およびメソッド記法 `{ fn(x: T): void }` の双変性（関数プロパティ記法 `readonly fn: (x: T) => void` に限定する）。
+- 界面抽出の単純化：`*.sig.ts` に残る `Sealed` 述語や `law` は公開スコープ（`export` 済み＋`import` 済み＋引数）のみで名前解決するため、同一モジュール内の非 `export` な型・関数の参照は自動的に拒否される。また `Sealed.withSeal` / `Sealed.opaque` の非公開 `seal` 識別子は直接呼び出し位置でしか構文的に受理しない。
 
 これらを塞いだ Mini-TS の上で `tsc --strict` を通すことで、純粋関数が有限ステップで停止し、型通りの値を返す全域関数として振る舞う前提を整える。
 
@@ -176,7 +176,7 @@ export function renameTask<Id, Owner>(
 Lean のような依存型言語では「第 1 引数の `task.ownerId` と第 2 引数の `actorId` が等しい」という証人を別引数で渡せるが、依存型のない TypeScript で `task` と `proof` を別引数に分けると、別タスクの証人を横から渡せてしまい認可が壊れる。SoundTS では、複数の値にまたがる条件を次のどちらかの素直なパターンで書く。
 
 - ペアごと `Sealed` に束ねる：冒頭の `AuthorizedTask` のように、操作対象 `task` と認証済み操作者 `actor` を 1 つの `Sealed` オブジェクトに封印する。`toArchived` はその箱の中の `auth.task` だけを受け取るため、別タスクの証人流用が型レベルで起きない。また `actor` に認証ミドルウェア由来の `AuthenticatedActor` 型を当てておけば、`task.ownerId` を `actor` 欄にすり替えるミスも `tsc` で止まる。
-- 1 関数にまとめて `Result` を返す：認可チェックと状態遷移を 1 つの `defineRule` 関数にまとめ、条件を満たさない場合は `err({ kind: "forbidden" })` を返す。
+- 1 関数にまとめて `Result` / `Effect` を返す：認可チェックと状態遷移を 1 つの関数にまとめ、条件を満たさない場合は `err({ kind: "forbidden" })` を返す。
 - 呼び忘れを防ぎたい副作用は戻り値型で強制する：冒頭の `archiveTaskById` のように、`repo.save` が `void` ではなく `Saved<ArchivedTask<...>>` を返し、ワークフローの戻り値型にもそれを要求しておけば、`repo.save(next)` を消し忘れるバグは `tsc` だけでコンパイルエラーになる。
 
 ### 数値と 53-bit 区間算術
@@ -219,8 +219,8 @@ export function calcTotal(p: Price, q: Qty, fee: Price): OrderTotal {
    - `Sealed.withSeal(name, predicate)`: `{ brand, seal }` を返し、`.trySeal` のみを持つ `brand` を `export`、無検査の `seal` 関数はモジュール非公開のまま保持する（`seal` の `export` や外部への漏洩は静的禁止。例：`sort(xs)` が構築する `SortedList`）。このパターンで無検査 `seal` を使った関数だけが `[T]` として自動 PBT・ミューテーション検証の対象になる。
 2. `IntRange(name, min, max)`
    `Sealed` のうち整数区間を表す組み込みファクトリ。`*.sound.ts` 内の `.seal(expr)` についてはテスト仮定に頼らず、Lean の静的区間解析で範囲内・非オーバーフローを証明する。
-3. `law(fn)` と `defineRule(fn)`
-   複数の関数にまたがる約束事（`encode` と `decode` の往復一致、DB に `insert` した直後の `get` など）を宣言するのが `law` であり、実行時には何もしないが `*.sig.ts` に出力され、自動検証の判定基準になる。数行の式そのものが業務上の定義である場合は `defineRule` を使い、式をそのまま `*.sig.ts` に残す（複雑な実装を丸ごと `defineRule` に逃がしてミューテーション検証を回避できないよう、AST サイズに上限を設ける）。
+3. `law(fn)`
+   複数の関数にまたがる約束事（`encode` と `decode` の往復一致、DB に `insert` した直後の `get` など）を宣言するプリミティブ。実行時には何もしないが `*.sig.ts` に出力され、自動検証の判定基準になる（有限ドメインなら `[T]` ゼロで網羅検証、無限ドメインなら `[T]` として自動 PBT・ミューテーション検証）。
 4. `external`・`runEffect`・5 基底 `Effect<Ok, Err>`
    外界との唯一の入出力境界と構造化並行性の核。
 5. Mini-TS の禁止構文上ユーザーコードでは書けない基盤プリミティブ
@@ -442,6 +442,6 @@ Trusted assumptions (axioms) used by src/codec.sound.ts:
 実装は次の 4 段階で進める。
 
 1. （完了：`formal/`）Lean 4 で、Mini-TS の定義（構文・モジュール ID 付き型規則・53-bit 区間算術・5 基底 `Effect`）と、土台の 5 定理および最小原子仮定を引数に取る最上位合成定理 `soundts_compiler_soundness`（`sorry` なし・カスタム `axiom` なし）を実装・証明する。
-2. Lean 側の判定バイナリ `sound-ts-kernel`（JSON IPC：Mini-TS サブセット検査、53-bit 区間検査、`*.sig.ts` 抽出判定、`axioms` 算出）と、TypeScript 側の極薄ブリッジ（`ts.createProgram`＋`tsc --strict` 起動）・最小ランタイム（`Sealed` 3 パターン、`IntRange`、5 基底 `Effect`、`external`、基盤プリミティブ）を実装する。
-3. `axioms` で `[T]` が発生する関数に絞って、Lean 側の有限列挙・ミュータント生成・局所等価判定と V8 実行器を組み合わせた `verify` コマンド（空虚な `law` の禁止、`*.sig.ts` 露出型の免除）を実装する。
+2. （完了：`formal/SoundTs/Kernel/`・`packages/sound-ts/`）Lean 側のホワイトリスト Elaboration・53-bit 区間検査・`*.sig.ts` 生成・`axioms` 算出・`grammar` 出力・`Effect` 差分オラクルを統合した `sound-ts-kernel` と、TypeScript 側の汎用 AST ダンプブリッジ（`tsc --strict` による `*.sound.ts` ↔ `*.sig.ts` 双方向型一致検証付き）・透明 5 基底 `Effect` AST ランタイムを実装する。
+3. `axioms` で `[T]` が発生する関数に絞って、Lean の `CoreExpr` 上での有限列挙・ミュータント生成・局所等価判定（`isProvablyEquiv`）と V8 インメモリ実行器を組み合わせた `verify` コマンド（空虚な `law` の禁止、`*.sig.ts` 露出型の免除）を実装する。
 4. `@sound-ts/std`、`@sound-ts/sqlite`（`:memory:` 検証実装付き）、`@sound-ts/http` をこの仕組みの上で実装し、実際の Web サーバを書いて記述量とレビュー体験を確かめる。

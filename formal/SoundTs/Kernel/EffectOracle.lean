@@ -1,5 +1,5 @@
 import SoundTs.Effect
-import SoundTs.Kernel.IR
+import SoundTs.Kernel.CoreAst
 
 /-!
 # SoundTs.Kernel.EffectOracle
