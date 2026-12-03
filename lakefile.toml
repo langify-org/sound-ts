@@ -1,0 +1,13 @@
+name = "sound_ts"
+defaultTargets = ["SoundTs", "sound-ts-kernel"]
+
+[[require]]
+name = "residual"
+path = "../residual-verification"
+
+[[lean_lib]]
+name = "SoundTs"
+
+[[lean_exe]]
+name = "sound-ts-kernel"
+root = "SoundTsKernel"

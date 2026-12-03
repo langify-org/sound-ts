@@ -1,0 +1,191 @@
+import SoundTs.Prim
+
+/-!
+  SoundTs/Types.lean
+  ===================
+  First-order data-type core (`BaseTy` / `DataTy`) + top-level function signatures (`FnSig` /
+  `ExportSig`) with total erasure to `Residual.RTy tsPrimSig`.
+
+  By construction (zero separate validation passes):
+  - Nested `undefined` (`(T | undefined) | undefined`) is unrepresentable (`DataTy.opt : Bool`).
+  - Brand carriers cannot admit `undefined` (`BaseTy.brand` carries a `BaseTy`, never `DataTy`).
+  - Functions cannot appear inside brands or data (`FnSig` is strictly top-level / module-export).
+  - Record fields are canonically sorted by field name (`sortFields`) during elaboration.
+-/
+
+namespace SoundTs
+
+open Residual
+
+/-! ## 1. Canonical Field Sorting & Duplicate Check -/
+
+private def insertField {α : Type} (k : String) (v : α) : List (String × α) → List (String × α)
+  | [] => [(k, v)]
+  | (k', v') :: rest =>
+      if k < k' then (k, v) :: (k', v') :: rest
+      else (k', v') :: insertField k v rest
+
+def sortFields {α : Type} : List (String × α) → List (String × α)
+  | [] => []
+  | (k, v) :: rest => insertField k v (sortFields rest)
+
+private theorem sizeOf_insertField {α : Type} [SizeOf α] (k : String) (v : α) :
+    ∀ (xs : List (String × α)), sizeOf (insertField k v xs) = 1 + sizeOf (k, v) + sizeOf xs
+  | [] => by simp [insertField]
+  | (k', v') :: rest => by
+      simp only [insertField]
+      split
+      · simp
+      · simp [sizeOf_insertField k v rest]; omega
+
+theorem sizeOf_sortFields {α : Type} [SizeOf α] :
+    ∀ (xs : List (String × α)), sizeOf (sortFields xs) = sizeOf xs
+  | [] => rfl
+  | (k, v) :: rest => by
+      simp only [sortFields, sizeOf_insertField, sizeOf_sortFields rest, List.cons.sizeOf_spec]
+
+def hasDuplicateNames : List String → Bool
+  | []      => false
+  | x :: xs => xs.contains x || hasDuplicateNames xs
+
+/-! ## 2. First-Order Data Types & Top-Level Signatures -/
+
+inductive BaseTy where
+  | str
+  | big
+  | bool
+  | record (fields : List (String × Bool × BaseTy))
+  | brand  (tag : Tag) (carrier : BaseTy)
+
+structure DataTy where
+  opt  : Bool
+  base : BaseTy
+
+structure FnSig where
+  params     : List DataTy
+  ret        : DataTy
+  isBoundary : Bool := false
+
+inductive ExportSig where
+  | val (ty  : DataTy)
+  | fn  (sig : FnSig)
+
+@[reducible] def DataTy.plain (b : BaseTy) : DataTy := ⟨false, b⟩
+@[reducible] def DataTy.optional (b : BaseTy) : DataTy := ⟨true, b⟩
+
+/-- Primitive values (and brands over primitives) are immutable in JS; records are mutable objects. -/
+def BaseTy.isImmutablePrimitive : BaseTy → Bool
+  | .str | .big | .bool => true
+  | .brand _ c          => c.isImmutablePrimitive
+  | .record _           => false
+
+/-! ## 3. Decidable Equality -/
+
+mutual
+  def BaseTy.decEq : (a b : BaseTy) → Decidable (a = b)
+    | .str,  .str  => isTrue rfl
+    | .big,  .big  => isTrue rfl
+    | .bool, .bool => isTrue rfl
+    | .record fs₁, .record fs₂ =>
+        match fieldsDecEq fs₁ fs₂ with
+        | isTrue h  => isTrue (congrArg BaseTy.record h)
+        | isFalse h => isFalse (fun heq => h (BaseTy.record.inj heq))
+    | .brand t₁ c₁, .brand t₂ c₂ =>
+        match decEq t₁ t₂, BaseTy.decEq c₁ c₂ with
+        | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
+        | isFalse h, _         => isFalse (fun heq => h (BaseTy.brand.inj heq).1)
+        | _, isFalse h         => isFalse (fun heq => h (BaseTy.brand.inj heq).2)
+    | .str,       .big        | .str,       .bool       | .str,       .record _   | .str,       .brand _ _
+    | .big,       .str        | .big,       .bool       | .big,       .record _   | .big,       .brand _ _
+    | .bool,      .str        | .bool,      .big        | .bool,      .record _   | .bool,      .brand _ _
+    | .record _,  .str        | .record _,  .big        | .record _,  .bool       | .record _,  .brand _ _
+    | .brand _ _, .str        | .brand _ _, .big        | .brand _ _, .bool       | .brand _ _, .record _ =>
+        isFalse (fun h => by cases h)
+
+  def fieldsDecEq : (xs ys : List (String × Bool × BaseTy)) → Decidable (xs = ys)
+    | [], [] => isTrue rfl
+    | [], _ :: _ => isFalse (fun h => by cases h)
+    | _ :: _, [] => isFalse (fun h => by cases h)
+    | (k₁, o₁, b₁) :: xs, (k₂, o₂, b₂) :: ys =>
+        match decEq k₁ k₂, decEq o₁ o₂, BaseTy.decEq b₁ b₂, fieldsDecEq xs ys with
+        | isTrue h₁, isTrue h₂, isTrue h₃, isTrue h₄ =>
+            isTrue (by subst h₁; subst h₂; subst h₃; subst h₄; rfl)
+        | isFalse h, _, _, _ => isFalse (fun heq => h (by cases heq; rfl))
+        | _, isFalse h, _, _ => isFalse (fun heq => h (by cases heq; rfl))
+        | _, _, isFalse h, _ => isFalse (fun heq => h (by cases heq; rfl))
+        | _, _, _, isFalse h => isFalse (fun heq => h (by cases heq; rfl))
+end
+
+instance : DecidableEq BaseTy := BaseTy.decEq
+
+deriving instance DecidableEq for DataTy, FnSig, ExportSig
+
+/-! ## 4. Total Erasure to `Residual.RTy tsPrimSig` -/
+
+@[reducible] def optRTy (opt : Bool) (τ : RTy tsPrimSig) : RTy tsPrimSig :=
+  match opt with
+  | false => τ
+  | true  => .sum τ .bool
+
+mutual
+  def BaseTy.toRTy : BaseTy → RTy tsPrimSig
+    | .str       => .base .str
+    | .big       => .base .big
+    | .bool      => .bool
+    | .record fs => fieldsToRTy fs
+    | .brand t c => .box t c.toRTy
+
+  def fieldsToRTy : List (String × Bool × BaseTy) → RTy tsPrimSig
+    | []                  => .base .unit
+    | (_, opt, b) :: rest => .pair (optRTy opt b.toRTy) (fieldsToRTy rest)
+end
+
+@[reducible] def DataTy.toRTy (d : DataTy) : RTy tsPrimSig :=
+  optRTy d.opt d.base.toRTy
+
+def paramsToRTy : List DataTy → RTy tsPrimSig → RTy tsPrimSig
+  | [],            ret => .arr (.base .unit) ret
+  | [p],           ret => .arr p.toRTy ret
+  | p :: p2 :: ps, ret => .arr p.toRTy (paramsToRTy (p2 :: ps) ret)
+
+@[reducible] def FnSig.toRTy (f : FnSig) : RTy tsPrimSig :=
+  paramsToRTy f.params f.ret.toRTy
+
+@[reducible] def ExportSig.toRTy : ExportSig → RTy tsPrimSig
+  | .val d => d.toRTy
+  | .fn  f => f.toRTy
+
+def exportsToRTy : List (String × ExportSig) → RTy tsPrimSig
+  | []            => .base .unit
+  | (_, e) :: rest => .pair e.toRTy (exportsToRTy rest)
+
+/-! ## 5. Deterministic Pretty-Printers -/
+
+mutual
+  def BaseTy.pretty : BaseTy → String
+    | .str       => "string"
+    | .big       => "bigint"
+    | .bool      => "boolean"
+    | .brand t _ => t
+    | .record fs =>
+        if fs.isEmpty then "{}"
+        else "{ " ++ String.intercalate "; " (fieldsPretty fs) ++ " }"
+
+  def fieldsPretty : List (String × Bool × BaseTy) → List String
+    | [] => []
+    | (k, false, b) :: rest => s!"readonly {k}: {b.pretty}" :: fieldsPretty rest
+    | (k, true,  b) :: rest => s!"readonly {k}: {b.pretty} | undefined" :: fieldsPretty rest
+end
+
+def DataTy.pretty (d : DataTy) : String :=
+  if d.opt then s!"{d.base.pretty} | undefined" else d.base.pretty
+
+def FnSig.pretty (f : FnSig) : String :=
+  let ps := String.intercalate ", " (f.params.map DataTy.pretty)
+  s!"({ps}) => {f.ret.pretty}"
+
+def ExportSig.pretty : ExportSig → String
+  | .val d => d.pretty
+  | .fn  f => f.pretty
+
+end SoundTs

@@ -6,9 +6,9 @@
     "node": ">=26.0.0"
   },
   "scripts": {
-    "build:kernel": "cd formal && lake build sound-ts-kernel",
-    "test:formal": "cd formal && lake build && lake build sound-ts-test && ./.lake/build/bin/sound-ts-test",
-    "test:ts": "pnpm -r test",
+    "build:kernel": "lake build sound-ts-kernel",
+    "test:formal": "lake build",
+    "test:ts": "pnpm --filter sound-ts run typecheck && pnpm --filter sound-ts test",
     "test": "pnpm run test:formal && pnpm run test:ts"
   }
 }

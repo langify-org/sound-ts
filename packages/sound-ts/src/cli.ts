@@ -1,254 +1,224 @@
 #!/usr/bin/env node
-// SoundTS CLI (`sound-ts check`, `sound-ts axioms`, `sound-ts grammar`)
-// Thin frontend over Lean `sound-ts-kernel` + `tsc --strict` (including mutual `*.sound.ts` <-> `*.sig.ts`
-// value AND exported-type equivalence verification reusing the initial `ts.Program`).
+// SoundTS v0.1 CLI & Lean Kernel Bridge
+// Parses `*.sound.ts` files syntactically via `parser.ts` and delegates 100% of typechecking,
+// policy enforcement, residual gate extraction, eval, and value validation to `sound-ts-kernel`.
 
-import fs from "node:fs";
-import path from "node:path";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
-import {
-  DEFAULT_COMPILER_OPTIONS,
-  createSoundTsProgram,
-  dumpFiles,
-  invokeKernel,
-  safeRealPath,
-  type CheckResponseIR,
-  type DiagnosticIR,
-  type ModuleAxiomsIR,
-} from "./bridge.ts";
-import {
-  emitSigFile,
-  verifySigGate,
-  type ExportedTypeSigIR,
-  type GeneratedSigIR,
-} from "./siggen.ts";
+import { collectSoundFiles, parseProjectFromFiles, parseSoundFile, type RawProject } from "./parser.ts";
 
-export type { ExportedTypeSigIR, GeneratedSigIR };
-export { verifySigGate };
-
-export interface CheckRunResult {
-  readonly ok: boolean;
-  readonly kernelDiagnostics: readonly DiagnosticIR[];
-  readonly tscDiagnostics: readonly string[];
-  readonly sigFiles: readonly GeneratedSigIR[];
-  readonly axioms: readonly ModuleAxiomsIR[];
+export interface Diagnostic {
+  readonly filePath: string;
+  readonly code: string;
+  readonly message: string;
+  readonly span: { readonly line: number; readonly col: number };
 }
 
-export interface CheckOptions {
-  readonly writeSig?: boolean;
-  readonly checkSigDiff?: boolean;
-  readonly verifySigTypes?: boolean;
-  readonly compilerOptions?: ts.CompilerOptions;
+export interface GateManifest {
+  readonly ownerMod: string;
+  readonly tag: string;
+  readonly kind: string;
+  readonly envTys: readonly string[];
+  readonly expr: string;
 }
 
-export function collectTsFiles(targets: readonly string[]): string[] {
-  const out: string[] = [];
-  function visit(p: string): void {
-    const abs = path.resolve(p);
-    if (fs.statSync(abs).isDirectory()) {
-      for (const entry of fs.readdirSync(abs)) {
-        if (entry === "node_modules" || entry === ".lake" || entry === "dist") continue;
-        visit(path.join(abs, entry));
-      }
-    } else if (
-      abs.endsWith(".ts") &&
-      !abs.endsWith(".sig.ts") &&
-      !abs.endsWith(".raw.ts") &&
-      !abs.endsWith(".d.ts")
-    ) {
-      out.push(abs);
+export interface BrandManifest {
+  readonly name: string;
+  readonly tag: string;
+  readonly ownerMod: string;
+  readonly carrier: string;
+  readonly pred: string;
+}
+
+export interface ModuleManifest {
+  readonly modName: string;
+  readonly filePath: string;
+  readonly deps: readonly string[];
+  readonly exports: readonly (readonly [string, string])[];
+  readonly brands: readonly BrandManifest[];
+  readonly localResidual: readonly GateManifest[];
+  readonly transResidual: readonly GateManifest[];
+}
+
+export type KernelCheckResult =
+  | {
+      readonly ok: true;
+      readonly modules: readonly ModuleManifest[];
+      readonly totalResidual: number;
+      readonly manifest: string;
     }
+  | {
+      readonly ok: false;
+      readonly diagnostics?: readonly Diagnostic[];
+      readonly error?: string;
+    };
+
+export type KernelEvalResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
+
+export type KernelValidateResult =
+  | { readonly ok: true; readonly valid: boolean; readonly stage: string }
+  | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
+
+// Tagged JS <-> JSON value codec matching `SoundTs/Manifest.lean` (for differential testing).
+export function encodeJsValue(val: unknown): unknown {
+  if (val === undefined) return { $soundts: "undefined" };
+  if (typeof val === "bigint") return { $soundts: "bigint", v: val.toString() };
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(encodeJsValue);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = encodeJsValue(v);
   }
-  for (const t of targets) visit(t);
-  return out.sort();
+  return out;
 }
 
-function formatTscDiagnostics(diags: readonly ts.Diagnostic[]): string[] {
-  return diags.map((d) => {
-    const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
-    if (d.file && d.start !== undefined) {
-      const pos = d.file.getLineAndCharacterOfPosition(d.start);
-      return `${d.file.fileName}:${pos.line + 1}:${pos.character + 1} TS${d.code}: ${msg}`;
-    }
-    return `TS${d.code}: ${msg}`;
+export function decodeKernelValue(val: unknown): unknown {
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(decodeKernelValue);
+  const rec = val as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  if (keys.length === 1 && rec["$soundts"] === "undefined") return undefined;
+  if (keys.length === 2 && rec["$soundts"] === "bigint" && typeof rec["v"] === "string") {
+    return BigInt(rec["v"]);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = decodeKernelValue(v);
+  }
+  return out;
+}
+
+export function findKernelBin(): string {
+  const fromEnv = process.env["SOUND_TS_KERNEL"];
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "../../../.lake/build/bin/sound-ts-kernel"),
+    path.resolve(process.cwd(), ".lake/build/bin/sound-ts-kernel"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error(`sound-ts-kernel binary not found. Run \`lake build\` first.`);
+}
+
+function invokeKernel<T>(payload: unknown, kernelBin?: string): T {
+  const bin = kernelBin ?? findKernelBin();
+  const res = spawnSync(bin, [], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
   });
-}
-
-/** In-memory `tsc --strict` cross-check proving that every generated `*.sig.ts` has the
-    EXACT same exported value surface AND exported type definitions as its `*.sound.ts`
-    (excluding `__External_*` stamps), reusing `oldProgram` to avoid reparsing libs/sources. */
-export function verifySigEquivalenceInMemory(
-  sigFiles: readonly GeneratedSigIR[],
-  compilerOptions: ts.CompilerOptions,
-  oldProgram?: ts.Program,
-): string[] {
-  if (sigFiles.length === 0) return [];
-  const virtualFiles = new Map<string, string>();
-  const rootNames: string[] = [];
-
-  for (let i = 0; i < sigFiles.length; i += 1) {
-    const sig = sigFiles[i]!;
-    const sigPath = safeRealPath(sig.sigFilePath);
-    virtualFiles.set(sigPath, sig.content);
-    rootNames.push(sigPath);
-
-    const harnessPath = path.join(path.dirname(sigPath), `__soundts_sig_equiv_${i}.ts`);
-    // R6: Bring the module's own imports + exported types into harness scope so constrained generic
-    // type aliases (`export type Box<T extends Base> = ...`) resolve cleanly without colliding with Impl/Sig.
-    const sigImports = sig.content.split("\n").filter((l) => l.startsWith("import "));
-    const exportedTypeNames = sig.exportedTypes.map((et) => et.name);
-    const localTypeImport = exportedTypeNames.length > 0
-      ? [`import type { ${exportedTypeNames.join(", ")} } from ${JSON.stringify(`./${path.basename(sig.sigFilePath)}`)};`]
-      : [];
-    const lines: string[] = [
-      ...sigImports,
-      ...localTypeImport,
-      `import type * as __SoundTsImpl from ${JSON.stringify(`./${path.basename(sig.sourceFilePath)}`)};`,
-      `import type * as __SoundTsSig from ${JSON.stringify(`./${path.basename(sig.sigFilePath)}`)};`,
-      `type __SoundTsCleanSig = Omit<typeof __SoundTsSig, \`__External_\${string}\`>;`,
-      `export const _valImplToSig = (x: typeof __SoundTsImpl): __SoundTsCleanSig => x;`,
-      `export const _valSigToImpl = (x: __SoundTsCleanSig): typeof __SoundTsImpl => x;`,
-      ...sig.exportedTypes.map((et, tIdx) => {
-        const ref = `${et.name}${et.typeParamArgs}`;
-        const aTy = `__SoundTsImpl.${ref}`, bTy = `__SoundTsSig.${ref}`;
-        return `export const _ty_${tIdx} = ${et.typeParamDecl}(a: ${aTy}, b: ${bTy}): readonly [${bTy}, ${aTy}] => [a, b];`;
-      }),
-    ];
-    virtualFiles.set(harnessPath, lines.join("\n"));
-    rootNames.push(harnessPath);
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`sound-ts-kernel exited with ${res.status}: ${res.stderr}`);
   }
-
-  const prog = createSoundTsProgram(rootNames, compilerOptions, virtualFiles, oldProgram);
-  return formatTscDiagnostics(ts.getPreEmitDiagnostics(prog));
+  return JSON.parse(res.stdout.trim()) as T;
 }
 
-export function runSoundTsCheck(
-  targets: readonly string[],
-  options: CheckOptions = {},
-): CheckRunResult {
-  const compilerOptions: ts.CompilerOptions = options.compilerOptions ?? DEFAULT_COMPILER_OPTIONS;
-  const { files, typeTable, program } = dumpFiles(collectTsFiles(targets), compilerOptions);
+export function runKernelCheck(project: RawProject, kernelBin?: string): KernelCheckResult {
+  return invokeKernel<KernelCheckResult>({ kind: "check", project }, kernelBin);
+}
 
-  const rawResp = invokeKernel<{
-    readonly check?: { readonly res: CheckResponseIR };
-    readonly error?: { readonly message: string };
-  }>({ check: { req: { files, typeTable } } });
+export function runKernelEval(
+  project: RawProject,
+  rootMod: string,
+  exportName: string,
+  jsArgs: readonly unknown[] = [],
+  kernelBin?: string,
+): KernelEvalResult {
+  const res = invokeKernel<KernelEvalResult>(
+    { kind: "eval", project, rootMod, exportName, args: jsArgs.map(encodeJsValue) },
+    kernelBin,
+  );
+  return res.ok ? { ok: true, value: decodeKernelValue(res.value) } : res;
+}
 
-  if (rawResp.error) throw new Error(`Lean kernel error: ${rawResp.error.message}`);
-  if (!rawResp.check) throw new Error("Unexpected response from Lean kernel");
+export function runKernelValidateBrand(
+  project: RawProject,
+  brandTag: string,
+  jsValue: unknown,
+  kernelBin?: string,
+): KernelValidateResult {
+  return invokeKernel<KernelValidateResult>(
+    { kind: "validate", project, brandTag, value: encodeJsValue(jsValue) },
+    kernelBin,
+  );
+}
 
-  const res = rawResp.check.res;
-  const kernelDiagnostics: DiagnosticIR[] = [...res.diagnostics];
-  const tscDiags = formatTscDiagnostics(ts.getPreEmitDiagnostics(program));
+export function runKernelValidateBoundary(
+  project: RawProject,
+  rootMod: string,
+  exportName: string,
+  jsArgs: readonly unknown[],
+  kernelBin?: string,
+): KernelValidateResult {
+  return invokeKernel<KernelValidateResult>(
+    { kind: "validateBoundary", project, rootMod, exportName, args: jsArgs.map(encodeJsValue) },
+    kernelBin,
+  );
+}
 
-  const allSigFiles: GeneratedSigIR[] = [];
-  if (res.ok && tscDiags.length === 0) {
-    const checker = program.getTypeChecker();
-    const sfByRealPath = new Map(program.getSourceFiles().map((s) => [safeRealPath(s.fileName), s]));
-    for (const ax of res.axioms) {
-      const sf = sfByRealPath.get(ax.filePath) ?? program.getSourceFile(ax.filePath);
-      if (!sf) {
-        kernelDiagnostics.push({
-          filePath: ax.filePath,
-          code: "SOUNDTS_SIG_GATE_MISSING_SOURCE",
-          message: `Unable to locate SourceFile for ${ax.filePath} during signature generation.`,
-          span: { line: 1, col: 1 },
-        });
-        continue;
-      }
-      const sig = emitSigFile(sf, checker, ax);
-      kernelDiagnostics.push(...verifySigGate(sf, sig, ax));
-      allSigFiles.push(sig);
+export function parseSources(files: Readonly<Record<string, string>>): RawProject {
+  const rootDir = "/virtual-sound-ts";
+  const rawFiles = Object.entries(files)
+    .filter(([relPath]) => relPath.endsWith(".sound.ts"))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([relPath, code]) => parseSoundFile(rootDir, path.posix.join(rootDir, relPath), code));
+  return { files: rawFiles };
+}
+
+export function checkSources(
+  files: Readonly<Record<string, string>>,
+  kernelBin?: string,
+): KernelCheckResult {
+  return runKernelCheck(parseSources(files), kernelBin);
+}
+
+function main(argv: readonly string[]): number {
+  const cmd = argv[0];
+  if (!cmd || cmd === "-h" || cmd === "--help") {
+    console.log("Usage: sound-ts check <dir-or-file...> [--json]");
+    return 0;
+  }
+  if (cmd !== "check") {
+    console.error(`Unknown subcommand '${cmd}'. Usage: sound-ts check <dir-or-file...> [--json]`);
+    return 2;
+  }
+  const rest = argv.slice(1);
+  const asJson = rest.includes("--json");
+  const targets = rest.filter((a) => a !== "--json");
+  if (targets.length === 0) {
+    console.error("Error: provide at least one '*.sound.ts' file or directory.");
+    return 2;
+  }
+  const firstTarget = path.resolve(targets[0]!);
+  const rootDir = fs.statSync(firstTarget).isDirectory() ? firstTarget : path.dirname(firstTarget);
+  const res = runKernelCheck(parseProjectFromFiles(rootDir, collectSoundFiles(targets)));
+  if (asJson) {
+    console.log(JSON.stringify(res, null, 2));
+    return res.ok ? 0 : 1;
+  }
+  if (!res.ok) {
+    if (res.error) console.error(`ERROR: ${res.error}`);
+    for (const d of res.diagnostics ?? []) {
+      const loc = d.filePath ? `${d.filePath}:${d.span.line}:${d.span.col}` : "<project>";
+      console.error(`${loc} [${d.code}] ${d.message}`);
     }
-    if (kernelDiagnostics.length === 0 && (options.verifySigTypes ?? true)) {
-      tscDiags.push(...verifySigEquivalenceInMemory(allSigFiles, compilerOptions, program));
-    }
+    return 1;
   }
-
-  const targetSigFiles = allSigFiles.filter((s) => s.isTargetFile);
-  const targetAxioms = res.axioms.filter((a) => a.isTargetFile);
-  if (kernelDiagnostics.length === 0 && tscDiags.length === 0) {
-    for (const sig of targetSigFiles) {
-      if (options.writeSig) {
-        fs.writeFileSync(sig.sigFilePath, sig.content, "utf8");
-      } else if (options.checkSigDiff) {
-        const existing = fs.existsSync(sig.sigFilePath) ? fs.readFileSync(sig.sigFilePath, "utf8") : "";
-        if (existing !== sig.content) {
-          kernelDiagnostics.push({
-            filePath: sig.sigFilePath,
-            code: "SOUNDTS_SIG_OUT_OF_DATE",
-            message: `Signature file ${sig.sigFilePath} is out of date; run 'sound-ts check --write-sig'.`,
-            span: { line: 1, col: 1 },
-          });
-        }
-      }
-    }
-  }
-
-  return {
-    ok: kernelDiagnostics.length === 0 && tscDiags.length === 0,
-    kernelDiagnostics,
-    tscDiagnostics: tscDiags,
-    sigFiles: targetSigFiles,
-    axioms: targetAxioms,
-  };
-}
-
-export function getGrammarReport(): string {
-  const resp = invokeKernel<{ readonly grammar?: { readonly res: { readonly report: string } } }>({
-    grammar: {},
-  });
-  if (!resp.grammar) throw new Error("Unexpected grammar response from Lean kernel");
-  return resp.grammar.res.report;
-}
-
-export function formatAxioms(mod: ModuleAxiomsIR, displayPath = mod.filePath): string {
-  const fmt = (xs: readonly string[], empty: string) => (xs.length === 0 ? empty : xs.join(", "));
-  return [
-    `Trusted assumptions (axioms) used by ${displayPath}:`,
-    `  [P] ${mod.platform}`,
-    `  [T] ScopedPBTMutation: ${fmt(mod.testingAxioms, "none (trySeal / types only)")}`,
-    `  [E] External: ${fmt(mod.externalAxioms, "none")}`,
-    `  [W] Mutant waivers: ${fmt(mod.mutantWaivers, "none")}`,
-  ].join("\n");
-}
-
-function printErrors(result: CheckRunResult): void {
-  for (const d of result.kernelDiagnostics) {
-    console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
-  }
-  for (const d of result.tscDiagnostics) console.error(d);
-}
-
-function main(argv: readonly string[]): void {
-  const [cmd, ...rest] = argv;
-  const targets = rest.filter((a) => !a.startsWith("--"));
-  const paths = targets.length > 0 ? targets : ["."];
-  if (cmd === "check") {
-    const result = runSoundTsCheck(paths, {
-      writeSig: rest.includes("--write-sig"),
-      checkSigDiff: rest.includes("--check-sig"),
-    });
-    printErrors(result);
-    if (!result.ok) process.exit(1);
-    console.log(`sound-ts check passed (${result.sigFiles.length} *.sound.ts module(s)).`);
-  } else if (cmd === "axioms") {
-    const result = runSoundTsCheck(paths);
-    if (!result.ok) {
-      printErrors(result);
-      process.exit(1);
-    }
-    for (const ax of result.axioms) console.log(formatAxioms(ax, path.relative(process.cwd(), ax.filePath)));
-  } else if (cmd === "grammar") {
-    console.log(getGrammarReport());
-  } else {
-    console.error("Usage: sound-ts <check [--write-sig|--check-sig] | axioms | grammar> [paths...]");
-    process.exit(1);
-  }
+  console.log(res.manifest);
+  return 0;
 }
 
 const isEntrypoint =
   process.argv[1] !== undefined &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isEntrypoint) main(process.argv.slice(2));
+
+if (isEntrypoint) {
+  process.exit(main(process.argv.slice(2)));
+}

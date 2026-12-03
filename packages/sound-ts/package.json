@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "type": "module",
   "exports": {
-    ".": "./src/runtime.ts"
+    ".": "./src/runtime.ts",
+    "./parser": "./src/parser.ts",
+    "./cli": "./src/cli.ts"
   },
   "bin": {
     "sound-ts": "./src/cli.ts"

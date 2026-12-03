@@ -3,6 +3,7 @@
 .envrc.local
 node_modules/
 dist/
+.tmp-diff-*/
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal
