@@ -230,9 +230,6 @@ end
 def NoOrphanFibers (f : Fiber) : Prop :=
   f.activeChildren = 0
 
-theorem done_noOrphanFibers (out : FiberOutcome) (tr : ExecTrace) :
-    NoOrphanFibers (.done out tr) := rfl
-
 -- Initialize a fiber tree from an `EffectProg`.
 mutual
   def initFiber (world : ResponsiveAdversarialWorld) : EffectProg → Fiber
@@ -288,18 +285,6 @@ mutual
     | f :: rest => cancelFiber world f :: cancelFibers world rest
 end
 
-theorem cancelFibers_eq_map (world : ResponsiveAdversarialWorld) (cs : List Fiber) :
-    cancelFibers world cs = cs.map (cancelFiber world) := by
-  induction cs with
-  | nil => rfl
-  | cons f rest ih => simp [cancelFibers, ih]
-
-theorem initFibers_eq_map (world : ResponsiveAdversarialWorld) (es : List EffectProg) :
-    initFibers world es = es.map (initFiber world) := by
-  induction es with
-  | nil => rfl
-  | cons e rest ih => simp [initFibers, ih]
-
 /-- Helper: check if any fiber in `cs` has finished with `.err`. -/
 def hasDoneErr : List Fiber → Bool
   | [] => false
@@ -317,17 +302,6 @@ def findFirstWinner : List Fiber → Option FiberOutcome
 def countActive : List Fiber → Nat
   | [] => 0
   | f :: rest => (if f.isDone then 0 else 1) + countActive rest
-
-/-- Step the `idx`-th active (non-done) fiber in a list using `stepFn`. -/
-def stepNthActive (stepFn : Fiber → Fiber) : Nat → List Fiber → List Fiber
-  | _, [] => []
-  | idx, f :: rest =>
-      if f.isDone then
-        f :: stepNthActive stepFn idx rest
-      else if idx == 0 then
-        stepFn f :: rest
-      else
-        f :: stepNthActive stepFn (idx - 1) rest
 
 /-- Collect combined traces from a list of `.done` fibers. -/
 def collectTraces : List Fiber → ExecTrace
@@ -468,18 +442,6 @@ mutual
         else
           f :: stepNthActiveFiber world choice (idx - 1) rest
 end
-
-theorem stepNthActiveFiber_eq (world : ResponsiveAdversarialWorld) (choice idx : Nat) (cs : List Fiber) :
-    stepNthActiveFiber world choice idx cs = stepNthActive (stepFiber world choice) idx cs := by
-  induction cs generalizing idx with
-  | nil => rfl
-  | cons f rest ih =>
-      simp only [stepNthActiveFiber, stepNthActive]
-      split
-      · rw [ih]
-      · split
-        · rfl
-        · rw [ih]
 
 /-- Run `n` small steps driven by an arbitrary adversarial scheduler `sched : Nat → Nat`. -/
 def runSteps (world : ResponsiveAdversarialWorld) (sched : Nat → Nat) : Nat → Nat → Fiber → Fiber
@@ -679,43 +641,31 @@ inductive StepOneActive (world : ResponsiveAdversarialWorld) : List Fiber → Li
       StepOneActive world cs cs' →
       StepOneActive world (c :: cs) (c :: cs')
 
-theorem stepNthActive_is_stepOne {world : ResponsiveAdversarialWorld}
+/-- `stepNthActiveFiber` always performs a valid `StepOneActive` step when `idx < countActive cs`. -/
+theorem stepNthActiveFiber_is_stepOne {world : ResponsiveAdversarialWorld}
     (choice : Nat) : ∀ (cs : List Fiber) (idx : Nat),
     idx < countActive cs →
-    StepOneActive world cs (stepNthActive (stepFiber world choice) idx cs) := by
+    StepOneActive world cs (stepNthActiveFiber world choice idx cs) := by
   intro cs
   induction cs with
   | nil => intro idx hlt; simp [countActive] at hlt
   | cons c rest ih =>
       intro idx hlt
-      simp only [stepNthActive]
+      simp only [stepNthActiveFiber]
       cases hd : c.isDone with
       | true =>
           simp only [↓reduceIte]
-          have hlt' : idx < countActive rest := by simpa [countActive, hd] using hlt
-          exact .there (ih idx hlt')
+          exact .there (ih idx (by simpa [countActive, hd] using hlt))
       | false =>
           simp only [Bool.false_eq_true, ↓reduceIte]
           cases idx with
-          | zero =>
-              simp only [beq_self_eq_true, ↓reduceIte]
-              exact .here choice hd
+          | zero => simp only [beq_self_eq_true, ↓reduceIte]; exact .here choice hd
           | succ n =>
               have hne : (n + 1 == 0) = false := by simp
-              simp only [hne, Bool.false_eq_true, ↓reduceIte]
-              have hsub : n + 1 - 1 = n := Nat.add_sub_cancel n 1
-              rw [hsub]
+              simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.add_sub_cancel]
               have hlt' : n < countActive rest := by
-                simp only [countActive, hd, Bool.false_eq_true, ↓reduceIte] at hlt
-                omega
+                simp only [countActive, hd, Bool.false_eq_true, ↓reduceIte] at hlt; omega
               exact .there (ih n hlt')
-
-/-- `stepNthActiveFiber` always performs a valid `StepOneActive` step when `idx < countActive cs`. -/
-theorem stepNthActiveFiber_is_stepOne {world : ResponsiveAdversarialWorld}
-    (choice : Nat) (cs : List Fiber) (idx : Nat) (hlt : idx < countActive cs) :
-    StepOneActive world cs (stepNthActiveFiber world choice idx cs) := by
-  rw [stepNthActiveFiber_eq]
-  exact stepNthActive_is_stepOne choice cs idx hlt
 
 theorem allFibersSafe_stepOne {world : ResponsiveAdversarialWorld} {okTy errTy : Ty} {b : Bool}
     {xs ys : List Fiber}
@@ -1408,56 +1358,5 @@ theorem effect_structured_concurrency
       AllSucceededAcquiresReleasedExactlyOnce tr ∧
       NoOrphanFibers (.done out tr) :=
   allSchedSafe_extract (effect_allSchedSafe world h_wf) sched 0
-
-/-! ### Concrete Stress Scenarios: Nested `race` Inside `bracket` Release & Failed Acquire -/
-
-/-- Scenario 1: `race(fastOk, bracket(acquire, slowUse, releaseWithNestedTimeout))`.
-    Demonstrates scoped interrupt shield: outer `race` cancels `bracket` while `release`
-    itself runs an inner `race(slowClose, closeTimeout)` that cancels `slowClose` without deadlock! -/
-def nestedRaceInReleaseExample : EffectProg :=
-  let okStrDec : Val → Option Val := fun v => match v with | .str s => some (.str s) | _ => none
-  let unitDec : Val → Option Val := fun _ => some .unit
-  let errStr : String → Val := fun msg => .str msg
-  let fastBranch := EffectProg.ext "fast.op" .unit okStrDec errStr
-  let releaseWithTimeout : Val → ExitCase → EffectProg := fun _ _ =>
-    EffectProg.race
-      (EffectProg.ext "close.timeout" .unit unitDec errStr)
-      [EffectProg.ext "close.slowConn" .unit unitDec errStr]
-  let bracketBranch :=
-    EffectProg.bracket 42
-      (EffectProg.ext "db.open" .unit okStrDec errStr)
-      (fun _ => EffectProg.ext "db.slowQuery" .unit okStrDec errStr)
-      releaseWithTimeout
-  EffectProg.race fastBranch [bracketBranch]
-
-theorem nestedRaceInRelease_wellFormed :
-    EffectWellFormed .str .str nestedRaceInReleaseExample := by
-  unfold nestedRaceInReleaseExample
-  refine .race (.ext ?_ ?_) ?_
-  · intro raw v h; cases raw <;> simp at h; subst h; exact rfl
-  · intro msg; exact rfl
-  · intro eff hm
-    simp at hm
-    subst hm
-    refine .bracket (resTy := .str) (.ext ?_ ?_) (fun _ _ => .ext ?_ ?_) (fun _ _ _ => .race (.ext ?_ ?_) ?_)
-    · intro raw v h; cases raw <;> simp at h; subst h; exact rfl
-    · intro msg; exact rfl
-    · intro raw v h; cases raw <;> simp at h; subst h; exact rfl
-    · intro msg; exact rfl
-    · intro raw v h; simp at h; subst h; trivial
-    · intro msg; exact rfl
-    · intro e' hm'; simp at hm'; subst hm'
-      refine .ext (fun _ v h => by simp at h; subst h; trivial) (fun _ => rfl)
-
-/-- Under ANY adversarial world and ANY interleaving schedule, `nestedRaceInReleaseExample`
-    converges cleanly with exact release balance and 0 orphan fibers! -/
-theorem nestedRaceInRelease_always_safe
-    (world : ResponsiveAdversarialWorld) (sched : Nat → Nat) :
-    ∃ (steps : Nat) (out : FiberOutcome) (tr : ExecTrace),
-      runSteps world sched 0 steps (initFiber world nestedRaceInReleaseExample) = .done out tr ∧
-      ResultHasType out .str .str ∧
-      AllSucceededAcquiresReleasedExactlyOnce tr ∧
-      NoOrphanFibers (.done out tr) :=
-  effect_structured_concurrency nestedRaceInRelease_wellFormed world sched
 
 end SoundTs

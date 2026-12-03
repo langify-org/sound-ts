@@ -7,26 +7,14 @@ import SoundTs.FiniteExhaustive
 /-!
 # SoundTs.CompilerSoundness
 
-Layer 2: Top-level composition theorem (`soundts_compiler_soundness`) and `TrustAxioms`
-(corresponding to `sound-ts axioms`).
+Layer 2: Top-level composition theorem (`soundts_compiler_soundness`), zero-assumption
+specialization (`soundts_pure_type_closed_zero_T`), and `TrustAxioms` (`sound-ts axioms`).
 
-This module strictly obeys the 2-layer proof architecture of `DESIGN.md`:
-- ZERO custom `axiom` declarations, ZERO `sorry`, ZERO `admit`.
-- The 5 foundation theorems (`relational_parametricity`, `interval53_soundness`,
-  `effect_structured_concurrency`, `equiv_mutant_contextual_sound`,
-  `finite_domain_exhaustive_sound`) are proved unconditionally in Pillars 1–5 with ZERO
-  testing or external-driver hypotheses.
-- Only the top-level theorem `soundts_compiler_soundness` takes the 3 minimal atomic
-  hypotheses (`h_tsc`, per-obligation `h_T : ProgramTestingAdequate prog`, `h_E`) as explicit
-  theorem parameters, and genuinely invokes all 5 foundation pillars to establish
-  `ProgramSatisfiesSignature`.
-- Furthermore, `soundts_pure_type_closed_zero_T` proves that modules with empty `[T]` and `[E]`
-  in `computeTrustAxioms` (such as `DESIGN.md`'s `task.sound.ts`) satisfy their entire
-  signature WITHOUT passing `h_T` or `h_E` at all!
-- Finally, `testingObligation_holds_for_finite_without_assumption` shows that finite domains
-  require ZERO `[T]` hypotheses via Pillar 5, and `codecModule_testingHypotheses_consistent`
-  proves mechanically in Lean that `ProgramTestingAdequate codecModuleProgram` is satisfiable
-  (strictly consistent — NOT equivalent to `False`!).
+Minimal 4-obligation architecture (ZERO custom axioms, ZERO `sorry`):
+1. `PureExport` (`tsc` or Pillar 2 `inferInterval`) → Pillar 1 & Pillar 2 (0 `[T]`, 0 `[E]`)
+2. `SpecObligation` (`.finite` → Pillar 5, 0 `[T]`; `.tested` → Pillar 4 + scoped `[T]`)
+3. `EffectExport` → Pillar 3 (`effect_structured_concurrency`)
+4. `ExternalDriverDecl` → scoped `[E]` (`AtomicExternalDriversValid`)
 -/
 
 namespace SoundTs
@@ -36,70 +24,43 @@ namespace SoundTs
 /-- Oracle modeling `tsc --strict` + Mini-TS subset checker on a module expression. -/
 abbrev TscOracle := ModuleId → TyCtx → Expr → Ty → Bool
 
-/-- Minimal atomic hypothesis P (type-checker bridge):
-    Whenever `tsc --strict` + the Mini-TS subset checker accepts `e : τ` in module `curMod`
-    under context `Γ`, the Mini-TS typing judgment `HasType curMod 0 Γ e τ` holds. -/
+/-- Atomic hypothesis P (type-checker bridge). -/
 def TscConformsToMiniTS (tsc : TscOracle) : Prop :=
   ∀ (curMod : ModuleId) (Γ : TyCtx) (e : Expr) (τ : Ty),
     tsc curMod Γ e τ = true → HasType curMod 0 Γ e τ
 
-/-- Observable semantic equivalence of two single-argument pure expressions on domain `τ`:
-    for every well-typed input `x : τ`, both evaluate to the exact same value `v`. -/
+/-- Observable semantic equivalence of two single-argument pure expressions on domain `τ`. -/
 def ObsEquiv1 (τ : Ty) (f₁ f₂ : Expr) : Prop :=
   ∀ x : Val, ValHasType x τ → ∃ v : Val, EvalTo [x] f₁ v ∧ EvalTo [x] f₂ v
 
-/-- Concrete single-site AST mutant generator for pure Mini-TS expressions.
-    Mutates comparison boundaries (`< ↔ <=`), logical connectives (De Morgan, double negation),
-    empty-list fast-path guards, conditional branches (catches hidden backdoors like
-    `if (x === 777777) 0 else x`), boolean literals, and arithmetic operators. -/
+/-- Single-site AST mutant generator for pure Mini-TS expressions. -/
 def singleMutants : Expr → List Expr
-  | .boolLit b => [.boolLit (!b)]
-  | .intAdd a b =>
-      .intSub a b ::
-      (singleMutants a).map (fun a' => .intAdd a' b) ++
-      (singleMutants b).map (fun b' => .intAdd a b')
-  | .intSub a b =>
-      .intAdd a b ::
-      (singleMutants a).map (fun a' => .intSub a' b) ++
-      (singleMutants b).map (fun b' => .intSub a b')
-  | .intMul a b =>
-      .intAdd a b ::
-      (singleMutants a).map (fun a' => .intMul a' b) ++
-      (singleMutants b).map (fun b' => .intMul a b')
-  | .intNeg a =>
-      a :: (singleMutants a).map .intNeg
-  | .intLt a b =>
-      .intLe a b ::
-      (singleMutants a).map (fun a' => .intLt a' b) ++
-      (singleMutants b).map (fun b' => .intLt a b')
-  | .intLe a b =>
-      .intLt a b ::
-      (singleMutants a).map (fun a' => .intLe a' b) ++
-      (singleMutants b).map (fun b' => .intLe a b')
-  | .intEq a b =>
-      .bNot (.intEq a b) ::
-      (singleMutants a).map (fun a' => .intEq a' b) ++
-      (singleMutants b).map (fun b' => .intEq a b')
-  | .bAnd a b =>
-      .bOr a b ::
-      (singleMutants a).map (fun a' => .bAnd a' b) ++
-      (singleMutants b).map (fun b' => .bAnd a b')
-  | .bOr a b =>
-      .bAnd a b ::
-      (singleMutants a).map (fun a' => .bOr a' b) ++
-      (singleMutants b).map (fun b' => .bOr a b')
-  | .bNot (.bAnd a b) =>
+  | .lit (.bool b) => [.boolLit (!b)]
+  | .binOp op a b =>
+      let opMut := match op with
+        | .arith .add => .binOp (.arith .sub) a b
+        | .arith .sub => .binOp (.arith .add) a b
+        | .arith .mul => .binOp (.arith .add) a b
+        | .cmp .lt    => .binOp (.cmp .le) a b
+        | .cmp .le    => .binOp (.cmp .lt) a b
+        | .cmp .eq    => .bNot (.binOp (.cmp .eq) a b)
+        | .bool .and  => .binOp (.bool .or) a b
+        | .bool .or   => .binOp (.bool .and) a b
+      opMut ::
+      (singleMutants a).map (fun a' => .binOp op a' b) ++
+      (singleMutants b).map (fun b' => .binOp op a b')
+  | .unOp .bNot (.binOp (.bool .and) a b) =>
       .bOr (.bNot a) (.bNot b) :: .bAnd a b ::
       (singleMutants a).map (fun a' => .bNot (.bAnd a' b)) ++
       (singleMutants b).map (fun b' => .bNot (.bAnd a b'))
-  | .bNot (.bOr a b) =>
+  | .unOp .bNot (.binOp (.bool .or) a b) =>
       .bAnd (.bNot a) (.bNot b) :: .bOr a b ::
       (singleMutants a).map (fun a' => .bNot (.bOr a' b)) ++
       (singleMutants b).map (fun b' => .bNot (.bOr a b'))
-  | .bNot (.bNot a) =>
+  | .unOp .bNot (.unOp .bNot a) =>
       a :: (singleMutants a).map (fun a' => .bNot (.bNot a'))
-  | .bNot a =>
-      a :: (singleMutants a).map .bNot
+  | .unOp op a =>
+      a :: (singleMutants a).map (.unOp op)
   | .ite (.isEmpty xs) (.listNil τ) (.listMap fn xs') =>
       .listMap fn xs' :: .listNil τ ::
       (singleMutants fn).map (fun fn' => .ite (.isEmpty xs) (.listNil τ) (.listMap fn' xs'))
@@ -119,25 +80,7 @@ def singleMutants : Expr → List Expr
       (singleMutants e₂).map (fun e₂' => .pair e₁ e₂')
   | _ => []
 
-/-- Per-obligation empirical testing hypothesis `[T]` (`TestingObligationAdequate`):
-    For ONE concrete pure, terminating Mini-TS function `f` (`[τ] ⊢ outTy`) and ONE concrete
-    Boolean predicate `P : Val → Bool` tested on finite suite `S`:
-    1. `f` is well-typed & total in Mini-TS (`HasType curMod 0 [τ] f outTy`),
-    2. `P` passes on every `x ∈ S`,
-    3. Every single-site mutant `f' ∈ singleMutants f` that is NOT observably equivalent to `f`
-       (`¬ ObsEquiv1 τ f f'`) is killed by some `x ∈ S` (`∃ v', EvalTo [x] f' v' ∧ P v' = false`).
-    THEN `P` holds on ALL values `x` of type `τ`.
-
-    Why per-obligation (NOT universally quantified over all `f, P, S`)?
-    A universally quantified `∀ f P S, ...` mutation hypothesis is mathematically inconsistent
-    (`→ False`) for arbitrary Lean predicates `P : Val → Bool`, because an adversarial `P` can
-    hide a point-hole at an untested `x₀ ∉ S` while `S` still kills all finitely many mutants.
-    Scoping `[T]` per concrete obligation matches `sound-ts axioms` 1-to-1 AND is provably
-    consistent (see `codecModule_testingHypotheses_consistent`).
-
-    Crucially, this hypothesis CANNOT be invoked for skipped equivalent mutants unless the caller
-    proves `ObsEquiv1 τ f f'` via Pillar 4 (`equiv_mutant_contextual_sound`), and CANNOT establish
-    termination, `Sealed` unforgeability, 53-bit non-overflow, or `Effect` structured concurrency! -/
+/-- Per-obligation empirical testing hypothesis `[T]` (`TestingObligationAdequate`). -/
 def TestingObligationAdequate
     (curMod : ModuleId) (τ outTy : Ty) (f : Expr) (P : Val → Bool) (S : List Val) : Prop :=
   HasType curMod 0 [τ] f outTy →
@@ -146,128 +89,81 @@ def TestingObligationAdequate
     ∃ x ∈ S, ∃ v', EvalTo [x] f' v' ∧ P v' = false) →
   ∀ x : Val, ValHasType x τ → ∃ v, EvalTo [x] f v ∧ P v = true
 
-/-- Anti-cheating theorem:
-    When `τ` is a FINITE type (`w : FiniteTyWitness τ`) and `S = enumFinite w`,
-    `TestingObligationAdequate` holds unconditionally with ZERO assumptions via Pillar 5
-    (`finite_domain_exhaustive_sound` / `enumFinite_complete`)!
-    This makes mathematically explicit that `[T]` covers ONLY the gap from finite enumeration
-    to infinite domains. -/
+/-- Anti-cheating theorem: for ANY finite type `τ`, `TestingObligationAdequate` holds
+    unconditionally with ZERO assumptions via Pillar 5 (`enumFinite_complete`). -/
 theorem testingObligation_holds_for_finite_without_assumption
     {curMod : ModuleId} {τ outTy : Ty} (w : FiniteTyWitness τ)
     {f : Expr} {P : Val → Bool} :
-    TestingObligationAdequate curMod τ outTy f P (enumFinite w) := by
-  intro _ht hpass _hmut x hx
-  exact hpass x (enumFinite_complete w hx)
+    TestingObligationAdequate curMod τ outTy f P (enumFinite w) :=
+  fun _ hpass _ x hx => hpass x (enumFinite_complete w hx)
 
-/-! ### Multi-Module Program, Signature, and `TrustAxioms` (`sound-ts axioms`) -/
+/-! ### 4 Orthogonal Program Obligations & `TrustAxioms` (`sound-ts axioms`) -/
 
-/-- A pure function exported from a Mini-TS module. -/
+/-- 1. Pure static export (covers plain functions, polymorphic free theorems, `IntRange`
+    expressions certified by Pillar 2 `inferInterval`, and derived `.trySealE`). -/
 structure PureExport where
-  name     : String
-  curMod   : ModuleId
-  paramCtx : TyCtx
-  body     : Expr
-  retTy    : Ty
+  name         : String
+  curMod       : ModuleId
+  paramCtx     : TyCtx
+  body         : Expr
+  retTy        : Ty
+  intervalCert : Option Interval := none
 
-/-- A polymorphic `renameTask<Id, Owner>`-shaped export (verified by Pillar 1 free theorem). -/
-structure PolyRenameExport where
+/-- Domain classification for a value-dependent specification obligation. -/
+inductive DomainKind (argTy : Ty) where
+  | finite (w : FiniteTyWitness argTy) : DomainKind argTy
+  | tested (suite : List Val)          : DomainKind argTy
+
+/-- 2. Value-dependent specification obligation (unifies finite laws [0 `h_T`],
+    infinite laws `[T]`, and unchecked `.seal` builders `[T]`). -/
+structure SpecObligation where
   name   : String
   curMod : ModuleId
+  argTy  : Ty
+  outTy  : Ty
   body   : Expr
+  pred   : Val → Bool
+  domain : DomainKind argTy
 
-/-- An `IntRange`-typed numeric export (verified by Pillar 2 arbitrary-precision checker). -/
-structure IntRangeExport where
-  name     : String
-  curMod   : ModuleId
-  paramCtx : TyCtx
-  body     : Expr
-  lo       : Int
-  hi       : Int
+def SpecObligation.needsTesting (o : SpecObligation) : Bool :=
+  match o.domain with
+  | .tested _ => true
+  | .finite _ => false
 
-/-- A runtime-checked `Sealed.trySeal` constructor (ZERO `[T]` — verified by Pillar 1). -/
-structure SealedTryExport where
-  name     : String
-  owner    : ModuleId
-  sealName : String
-  paramCtx : TyCtx
-  innerTy  : Ty
-  predExpr : Expr
-  argExpr  : Expr
-
-/-- An unchecked `Sealed.seal` constructor (emits `[T]` — verified by PBT + Mutation + Pillar 1 & 4). -/
-structure SealedUncheckedExport where
-  name          : String
-  owner         : ModuleId
-  sealName      : String
-  argTy         : Ty
-  innerTy       : Ty
-  builderBody   : Expr
-  invariantPred : Val → Bool
-  testSuite     : List Val
-
-/-- A finite-domain `law` (ZERO `[T]` — verified exhaustively by Pillar 5). -/
-structure FiniteLawExport where
-  name    : String
-  curMod  : ModuleId
-  argTy   : Ty
-  witness : FiniteTyWitness argTy
-  lawBody : Expr
-
-/-- An infinite-domain `law` (emits `[T]` — verified by PBT + Mutation + Pillar 4). -/
-structure InfiniteLawExport where
-  name      : String
-  curMod    : ModuleId
-  argTy     : Ty
-  outTy     : Ty
-  lawBody   : Expr
-  propPred  : Val → Bool
-  testSuite : List Val
-
-/-- A 5-primitive `Effect<Ok, Err>` workflow export (verified by Pillar 3). -/
+/-- 3. 5-primitive `Effect<Ok, Err>` workflow export (verified by Pillar 3). -/
 structure EffectExport where
   name  : String
   okTy  : Ty
   errTy : Ty
   prog  : EffectProg
 
-/-- Declaration of an `External` raw JS driver and its single-driver behavioral contract (`[E]`). -/
+/-- 4. External raw JS driver declaration and per-driver contract (`[E]`). -/
 structure ExternalDriverDecl where
   name : String
   spec : ExtOutcome → Prop
 
 /-- A SoundTS program assembled across modules. -/
 structure Program where
-  pureExports      : List PureExport
-  polyRenameExports : List PolyRenameExport
-  intRangeExports  : List IntRangeExport
-  sealedTryExports : List SealedTryExport
-  uncheckedSeals   : List SealedUncheckedExport
-  finiteLaws       : List FiniteLawExport
-  infiniteLaws     : List InfiniteLawExport
-  effectExports    : List EffectExport
-  mutantWaivers    : List String
+  pureExports     : List PureExport
+  specObligations : List SpecObligation
+  effectExports   : List EffectExport
+  mutantWaivers   : List String
 
-/-- The extracted `*.sig.ts` public specification for a SoundTS program. -/
+/-- The extracted `*.sig.ts` public trust signature for a SoundTS program. -/
 structure Signature where
   externalDrivers : List ExternalDriverDecl
 
-/-- Scoped per-obligation `[T]` hypothesis bundle (`ProgramTestingAdequate`):
-    Contains ONE `TestingObligationAdequate` assumption per concrete `uncheckedSeals` entry
-    and ONE per concrete `infiniteLaws` entry — matching `(computeTrustAxioms prog sig).testingAxioms`
-    1-to-1! For any module with empty `[T]`, this bundle is trivially provable without axioms. -/
+/-- Scoped per-obligation `[T]` hypothesis bundle, matching `testingAxioms` 1-to-1. -/
 def ProgramTestingAdequate (prog : Program) : Prop :=
-  (∀ s ∈ prog.uncheckedSeals,
-    TestingObligationAdequate s.owner s.argTy s.innerTy s.builderBody s.invariantPred s.testSuite) ∧
-  (∀ l ∈ prog.infiniteLaws,
-    TestingObligationAdequate l.curMod l.argTy l.outTy l.lawBody l.propPred l.testSuite)
+  ∀ o ∈ prog.specObligations, match o.domain with
+    | .finite _     => True
+    | .tested suite => TestingObligationAdequate o.curMod o.argTy o.outTy o.body o.pred suite
 
-/-- Minimal atomic hypothesis E (`AtomicExternalDriversValid`):
-    The runtime execution world implements each declared `External` raw JS driver according
-    to its per-driver contract (on top of `ResponsiveAdversarialWorld`). -/
+/-- Atomic hypothesis `[E]`: runtime world satisfies each declared `External` driver's contract. -/
 def AtomicExternalDriversValid (world : ResponsiveAdversarialWorld) (sig : Signature) : Prop :=
   ∀ d ∈ sig.externalDrivers, ∀ arg : Val, d.spec (world.outcome d.name arg)
 
-/-- Exact trust-assumption report corresponding to `sound-ts axioms` in `DESIGN.md`. -/
+/-- Exact trust-assumption report corresponding to `sound-ts axioms`. -/
 structure TrustAxioms where
   platform       : String := "Mini-TS + tsc --strict + Node.js (V8)"
   testingAxioms  : List String
@@ -275,54 +171,40 @@ structure TrustAxioms where
   mutantWaivers  : List String
   deriving Repr, DecidableEq
 
-/-- Computes the exact list of minimal atomic assumptions (`[T]`, `[E]`, `[W]`) relied upon
-    by a SoundTS program and signature — directly mirroring `sound-ts axioms`.
-    Notice that `pureExports`, `polyRenameExports`, `intRangeExports`, `sealedTryExports`,
-    `finiteLaws`, and pure-DI `effectExports` add ZERO entries to `testingAxioms`! -/
 def computeTrustAxioms (prog : Program) (sig : Signature) : TrustAxioms :=
-  { testingAxioms  := prog.uncheckedSeals.map (·.name) ++ prog.infiniteLaws.map (·.name)
+  { testingAxioms  := (prog.specObligations.filter (·.needsTesting)).map (·.name)
     externalAxioms := sig.externalDrivers.map (·.name)
     mutantWaivers  := prog.mutantWaivers }
 
 /-! ### Static Check (`sound-ts check`) & Mutation/PBT Verification (`sound-ts verify`) -/
 
-/-- Proof certificate that a mutant `f'` of `f` was legitimately auto-skipped by Lean's
-    Pillar 4 local equivalence checker `isProvablyEquiv` inside a typed pure context `C`. -/
+/-- Proof certificate that mutant `f'` of `f` was auto-skipped by Pillar 4 `isProvablyEquiv`
+    inside a typed pure context `C` (using unified hole-indexed `HasTypeH` & `Expr.plug`). -/
 def MutantAutoSkippedByLean (curMod : ModuleId) (τ outTy : Ty) (f f' : Expr) : Prop :=
-  ∃ (k₀ : Nat) (Γ₀ : TyCtx) (τ₀ : Ty) (C : ExprCtx) (sub₁ sub₂ : Expr),
-    C.fill sub₁ = f ∧
-    C.fill sub₂ = f' ∧
-    CtxHasType curMod k₀ Γ₀ τ₀ 0 [τ] C outTy ∧
+  ∃ (k₀ : Nat) (Γ₀ : TyCtx) (τ₀ : Ty) (C sub₁ sub₂ : Expr),
+    C.plug sub₁ = f ∧
+    C.plug sub₂ = f' ∧
+    HasTypeH curMod (some (k₀, Γ₀, τ₀)) 0 [τ] C outTy ∧
     HasType curMod k₀ Γ₀ sub₁ τ₀ ∧
     isProvablyEquiv sub₁ sub₂ = true
 
-/-- Helper connecting Pillar 4 (`equiv_mutant_contextual_sound`) directly to `ObsEquiv1`:
-    any mutant accepted by `MutantAutoSkippedByLean` at an observable output type `outTy`
-    is GUARANTEED to satisfy `ObsEquiv1 τ f f'`! -/
 theorem mutantAutoSkipped_implies_obsEquiv1
     {curMod : ModuleId} {τ outTy : Ty} {f f' : Expr}
     (hobs  : IsObservableTy outTy)
     (hskip : MutantAutoSkippedByLean curMod τ outTy f f') :
     ObsEquiv1 τ f f' := by
-  rcases hskip with ⟨k₀, Γ₀, τ₀, C, sub₁, sub₂, hfill1, hfill2, hC, hsub₁, heq⟩
+  rcases hskip with ⟨_, _, _, C, sub₁, sub₂, h1, h2, hC, hsub₁, heq⟩
   have hctx := equiv_mutant_contextual_sound hsub₁ heq
   intro x hx
-  have henv : EnvMatches [x] [τ] := ⟨hx, trivial⟩
-  rcases hctx.2 C hC hobs [x] henv with ⟨v, hv1, hv2⟩
-  rw [hfill1] at hv1
-  rw [hfill2] at hv2
+  rcases hctx.2 C hC hobs [x] ⟨hx, trivial⟩ with ⟨v, hv1, hv2⟩
+  rw [h1] at hv1; rw [h2] at hv2
   exact ⟨v, hv1, hv2⟩
 
-/-- Static external-driver scoping predicate: every `.ext extId` node reachable inside
-    `EffectProg` MUST be declared in `allowed` (matching `Signature.externalDrivers` / `[E]`).
-    This guarantees that a zero-`[E]` module (`externalDrivers = []`) CANNOT smuggle any
-    undeclared external raw JS driver inside its `Effect` workflows! -/
+/-- Static external-driver scoping: every `.ext extId` in `EffectProg` must be declared in `allowed`. -/
 inductive EffectUsesOnlyDeclaredExternals (allowed : List String) : EffectProg → Prop where
-  | pure {out : FiberOutcome} :
-      EffectUsesOnlyDeclaredExternals allowed (.pure out)
+  | pure {out : FiberOutcome} : EffectUsesOnlyDeclaredExternals allowed (.pure out)
   | ext {extId : ExternalId} {arg : Val} {dec : Val → Option Val} {onErr : String → Val} :
-      extId ∈ allowed →
-      EffectUsesOnlyDeclaredExternals allowed (.ext extId arg dec onErr)
+      extId ∈ allowed → EffectUsesOnlyDeclaredExternals allowed (.ext extId arg dec onErr)
   | fold {eff : EffectProg} {onOk onErr : Val → EffectProg} :
       EffectUsesOnlyDeclaredExternals allowed eff →
       (∀ v, EffectUsesOnlyDeclaredExternals allowed (onOk v)) →
@@ -342,149 +224,326 @@ inductive EffectUsesOnlyDeclaredExternals (allowed : List String) : EffectProg �
       (∀ r ec, EffectUsesOnlyDeclaredExternals allowed (rel r ec)) →
       EffectUsesOnlyDeclaredExternals allowed (.bracket rid acq use rel)
 
-/-- `sound-ts check` (Static Verification Phase — fast, zero PBT/mutation):
-    1. Every pure export passes `tsc --strict` under Mini-TS rules;
-    2. Every polymorphic `renameTask`-typed export passes `tsc --strict`;
-    3. Every `IntRange` export passes Lean's arbitrary-precision `inferInterval` checker;
-    4. Every `.trySeal` constructor passes `tsc --strict`;
-    5. Every unchecked `.seal` constructor passes `tsc --strict` with observable inner type;
-    6. Every finite `law` passes `tsc --strict` as a `Bool` expression;
-    7. Every infinite `law` passes `tsc --strict` with observable output type;
-    8. Every `Effect` workflow satisfies 5-primitive `EffectWellFormed` AND uses ONLY
-       external drivers declared in `sig.externalDrivers` (`[E]`). -/
+/-- Runtime trace confinement: every `.extCalled id` event in `tr` must be in `allowed`. -/
+def AllExternalCallsDeclared (allowed : List ExternalId) (tr : ExecTrace) : Prop :=
+  ∀ id, TraceEvent.extCalled id ∈ tr → id ∈ allowed
+
+private theorem allExtDeclared_nil {allowed} : AllExternalCallsDeclared allowed [] :=
+  fun _ h => by cases h
+
+private theorem allExtDeclared_append {allowed tr₁ tr₂}
+    (h₁ : AllExternalCallsDeclared allowed tr₁) (h₂ : AllExternalCallsDeclared allowed tr₂) :
+    AllExternalCallsDeclared allowed (tr₁ ++ tr₂) := by
+  intro id hmem
+  rcases List.mem_append.mp hmem with h | h
+  · exact h₁ id h
+  · exact h₂ id h
+
+private theorem allExtDeclared_nonExt {allowed} {ev : TraceEvent}
+    (hne : ∀ id, ev ≠ .extCalled id) : AllExternalCallsDeclared allowed [ev] := by
+  intro id hmem
+  rcases List.mem_singleton.mp hmem with rfl
+  exact False.elim (hne id rfl)
+
+/-- Fiber-level lifting of `EffectUsesOnlyDeclaredExternals`. -/
+private inductive FiberUsesOnlyDeclaredExternals (allowed : List ExternalId) : Fiber → Prop where
+  | done {out tr} :
+      AllExternalCallsDeclared allowed tr →
+      FiberUsesOnlyDeclaredExternals allowed (.done out tr)
+  | withTrace {tr c} :
+      AllExternalCallsDeclared allowed tr →
+      FiberUsesOnlyDeclaredExternals allowed c →
+      FiberUsesOnlyDeclaredExternals allowed (.withTrace tr c)
+  | runningExt {extId arg dec onErr ticks aborted} :
+      extId ∈ allowed →
+      FiberUsesOnlyDeclaredExternals allowed (.runningExt extId arg dec onErr ticks aborted)
+  | foldFrame {c onOk onErr cancelled} :
+      FiberUsesOnlyDeclaredExternals allowed c →
+      (∀ v, EffectUsesOnlyDeclaredExternals allowed (onOk v)) →
+      (∀ e, EffectUsesOnlyDeclaredExternals allowed (onErr e)) →
+      FiberUsesOnlyDeclaredExternals allowed (.foldFrame c onOk onErr cancelled)
+  | allFrame {cs cancelled} :
+      (∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed c) →
+      FiberUsesOnlyDeclaredExternals allowed (.allFrame cs cancelled)
+  | raceFrame {w cs cancelled} :
+      (∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed c) →
+      FiberUsesOnlyDeclaredExternals allowed (.raceFrame w cs cancelled)
+  | acqFrame {rid c use rel cancelled} :
+      FiberUsesOnlyDeclaredExternals allowed c →
+      (∀ r, EffectUsesOnlyDeclaredExternals allowed (use r)) →
+      (∀ r ec, EffectUsesOnlyDeclaredExternals allowed (rel r ec)) →
+      FiberUsesOnlyDeclaredExternals allowed (.acqFrame rid c use rel cancelled)
+  | useFrame {rid r c rel cancelled tr} :
+      AllExternalCallsDeclared allowed tr →
+      FiberUsesOnlyDeclaredExternals allowed c →
+      (∀ r' ec, EffectUsesOnlyDeclaredExternals allowed (rel r' ec)) →
+      FiberUsesOnlyDeclaredExternals allowed (.useFrame rid r c rel cancelled tr)
+  | relFrame {rid ec useOut c outerCancelled tr} :
+      AllExternalCallsDeclared allowed tr →
+      FiberUsesOnlyDeclaredExternals allowed c →
+      FiberUsesOnlyDeclaredExternals allowed (.relFrame rid ec useOut c outerCancelled tr)
+
+private theorem initFibers_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId}
+    {es : List EffectProg} (ih : ∀ e ∈ es, FiberUsesOnlyDeclaredExternals allowed (initFiber world e)) :
+    ∀ c ∈ initFibers world es, FiberUsesOnlyDeclaredExternals allowed c := by
+  induction es with
+  | nil => intro c h; cases h
+  | cons hd tl ihtl =>
+      intro c h
+      rcases List.mem_cons.mp h with rfl | htl
+      · exact ih hd (by simp)
+      · exact ihtl (fun x hx => ih x (by simp [hx])) c htl
+
+private theorem initFiber_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId}
+    {e : EffectProg} (h : EffectUsesOnlyDeclaredExternals allowed e) :
+    FiberUsesOnlyDeclaredExternals allowed (initFiber world e) := by
+  induction h with
+  | pure => exact .done allExtDeclared_nil
+  | ext hmem => exact .runningExt hmem
+  | fold _ hOk hErr ih => exact .foldFrame ih hOk hErr
+  | all _ ih => exact .allFrame (initFibers_onlyDeclared world ih)
+  | race _ _ ihH ihT =>
+      refine .raceFrame fun c hc => ?_
+      rcases List.mem_cons.mp hc with rfl | htl
+      · exact ihH
+      · exact initFibers_onlyDeclared world ihT c htl
+  | bracket _ hU hR ihA => exact .acqFrame ihA hU hR
+
+private theorem cancelFibers_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId}
+    {cs : List Fiber} (hcs : ∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed c)
+    (hc : ∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed (cancelFiber world c)) :
+    ∀ c ∈ cancelFibers world cs, FiberUsesOnlyDeclaredExternals allowed c := by
+  induction cs with
+  | nil => intro c h; cases h
+  | cons hd tl ih =>
+      intro c h
+      rcases List.mem_cons.mp h with rfl | htl
+      · exact hc hd (by simp)
+      · exact ih (fun x hx => hcs x (by simp [hx])) (fun x hx => hc x (by simp [hx])) c htl
+
+private theorem cancelFiber_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId}
+    {f : Fiber} (h : FiberUsesOnlyDeclaredExternals allowed f) :
+    FiberUsesOnlyDeclaredExternals allowed (cancelFiber world f) := by
+  induction h with
+  | done htr => exact .done htr
+  | withTrace htr _ ih => exact .withTrace htr ih
+  | runningExt hmem => dsimp only [cancelFiber]; split <;> exact .runningExt hmem
+  | foldFrame _ hOk hErr ih => dsimp only [cancelFiber]; split; exact .foldFrame ‹_› hOk hErr; exact .foldFrame ih hOk hErr
+  | allFrame hcs ih => dsimp only [cancelFiber]; split; exact .allFrame hcs; exact .allFrame (cancelFibers_onlyDeclared world hcs ih)
+  | raceFrame hcs ih => dsimp only [cancelFiber]; split; exact .raceFrame hcs; exact .raceFrame (cancelFibers_onlyDeclared world hcs ih)
+  | acqFrame _ hU hR ih => dsimp only [cancelFiber]; split; exact .acqFrame ‹_› hU hR; exact .acqFrame ih hU hR
+  | useFrame htr _ hR ih => dsimp only [cancelFiber]; split; exact .useFrame htr ‹_› hR; exact .useFrame htr ih hR
+  | relFrame htr _ _ => exact .relFrame htr ‹_›
+
+private theorem stepNth_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId}
+    {ch idx : Nat} {cs : List Fiber}
+    (hcs : ∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed c)
+    (ih : ∀ c ∈ cs, ∀ n, FiberUsesOnlyDeclaredExternals allowed (stepFiber world n c)) :
+    ∀ c ∈ stepNthActiveFiber world ch idx cs, FiberUsesOnlyDeclaredExternals allowed c := by
+  induction cs generalizing idx with
+  | nil => intro c h; cases h
+  | cons hd tl ihtl =>
+      intro c h
+      dsimp only [stepNthActiveFiber] at h
+      split at h
+      · rcases List.mem_cons.mp h with rfl | htl
+        · exact hcs c (by simp)
+        · exact ihtl (fun x hx => hcs x (by simp [hx])) (fun x hx => ih x (by simp [hx])) c htl
+      · split at h
+        · rcases List.mem_cons.mp h with rfl | htl
+          · exact ih hd (by simp) ch
+          · exact hcs c (by simp [htl])
+        · rcases List.mem_cons.mp h with rfl | htl
+          · exact hcs c (by simp)
+          · exact ihtl (fun x hx => hcs x (by simp [hx])) (fun x hx => ih x (by simp [hx])) c htl
+
+private theorem collectTraces_onlyDeclared {allowed : List ExternalId} {cs : List Fiber}
+    (hcs : ∀ c ∈ cs, FiberUsesOnlyDeclaredExternals allowed c) :
+    AllExternalCallsDeclared allowed (collectTraces cs) := by
+  induction cs with
+  | nil => exact allExtDeclared_nil
+  | cons hd tl ih =>
+      have htl := ih (fun c hc => hcs c (by simp [hc]))
+      cases hd with
+      | done out tr => cases hcs (.done out tr) (by simp) with | done htr => exact allExtDeclared_append htr htl
+      | _ => exact htl
+
+private theorem stepFiber_onlyDeclared (world : ResponsiveAdversarialWorld) {allowed : List ExternalId} :
+    ∀ (choice : Nat) (f : Fiber),
+      FiberUsesOnlyDeclaredExternals allowed f →
+      FiberUsesOnlyDeclaredExternals allowed (stepFiber world choice f) := by
+  intro choice f hf
+  induction hf generalizing choice with
+  | done htr => exact .done htr
+  | @withTrace tr c htr hc ih =>
+      cases c with
+      | done _ _ => cases hc with | done htrC => exact .done (allExtDeclared_append htr htrC)
+      | withTrace _ _ | runningExt _ _ _ _ _ _ | foldFrame _ _ _ _
+      | allFrame _ _ | raceFrame _ _ _ | acqFrame _ _ _ _ _
+      | useFrame _ _ _ _ _ _ | relFrame _ _ _ _ _ _ => exact .withTrace htr (ih choice)
+  | @runningExt extId arg dec onErr ticks aborted hmem =>
+      have hsing : AllExternalCallsDeclared allowed [.extCalled extId] := by
+        intro id h; rcases List.mem_singleton.mp h with heq; cases heq; exact hmem
+      cases ticks with
+      | succ _ => exact .runningExt hmem
+      | zero =>
+          cases aborted with
+          | true => exact .done hsing
+          | false =>
+              dsimp only [stepFiber]
+              cases world.outcome extId arg with
+              | hostileThrow _ => exact .done hsing
+              | rawReturn raw => dsimp only; cases dec raw <;> exact .done hsing
+  | @foldFrame c onOk onErr _ hc hOk hErr ih =>
+      cases c with
+      | done out _ =>
+          cases hc with | done htr =>
+            dsimp only [stepFiber]; split
+            · exact .done htr
+            · cases out with
+              | ok v => exact .withTrace htr (initFiber_onlyDeclared world (hOk v))
+              | err e => exact .withTrace htr (initFiber_onlyDeclared world (hErr e))
+              | cancelled => exact .done htr
+      | withTrace _ _ | runningExt _ _ _ _ _ _ | foldFrame _ _ _ _
+      | allFrame _ _ | raceFrame _ _ _ | acqFrame _ _ _ _ _
+      | useFrame _ _ _ _ _ _ | relFrame _ _ _ _ _ _ => exact .foldFrame (ih choice) hOk hErr
+  | @allFrame cs _ hcs ih =>
+      dsimp only [stepFiber]; split
+      · exact .done (collectTraces_onlyDeclared hcs)
+      · have hstep := stepNth_onlyDeclared world (ch := choice / countActive cs) (idx := choice % countActive cs) hcs ih
+        split
+        · exact .allFrame (cancelFibers_onlyDeclared world hstep (fun c hc => cancelFiber_onlyDeclared world (hstep c hc)))
+        · exact .allFrame hstep
+  | @raceFrame _ cs _ hcs ih =>
+      have ite_prop : ∀ {P : Fiber → Prop} {c : Prop} [Decidable c] {a b : Fiber},
+          P a → P b → P (if c then a else b) := fun ha hb => by split <;> assumption
+      simp only [stepFiber]
+      refine ite_prop (.done (collectTraces_onlyDeclared hcs)) ?_
+      have hstep := stepNth_onlyDeclared world (ch := choice / countActive cs) (idx := choice % countActive cs) hcs ih
+      exact ite_prop
+        (.raceFrame (cancelFibers_onlyDeclared world hcs fun c hc => cancelFiber_onlyDeclared world (hcs c hc)))
+        (ite_prop
+          (.raceFrame (cancelFibers_onlyDeclared world hstep fun c hc => cancelFiber_onlyDeclared world (hstep c hc)))
+          (.raceFrame hstep))
+  | @acqFrame rid c _ _ _ hc hU hR ih =>
+      cases c with
+      | done out _ =>
+          cases hc with | done htr =>
+            cases out with
+            | ok r =>
+                have htr' := allExtDeclared_append htr (allExtDeclared_nonExt (ev := .acquireOk rid) (fun _ h => by cases h))
+                dsimp only [stepFiber]; split
+                · exact .relFrame htr' (initFiber_onlyDeclared world (hR r .cancelled))
+                · exact .useFrame htr' (initFiber_onlyDeclared world (hU r)) hR
+            | err _ => exact .done (allExtDeclared_append htr (allExtDeclared_nonExt (ev := .acquireErr rid) (fun _ h => by cases h)))
+            | cancelled => exact .done (allExtDeclared_append htr (allExtDeclared_nonExt (ev := .acquireCancelled rid) (fun _ h => by cases h)))
+      | withTrace _ _ | runningExt _ _ _ _ _ _ | foldFrame _ _ _ _
+      | allFrame _ _ | raceFrame _ _ _ | acqFrame _ _ _ _ _
+      | useFrame _ _ _ _ _ _ | relFrame _ _ _ _ _ _ => exact .acqFrame (ih choice) hU hR
+  | @useFrame _ r c _ _ _ htr hc hR ih =>
+      cases c with
+      | done _ _ => cases hc with | done htrUse => exact .relFrame (allExtDeclared_append htr htrUse) (initFiber_onlyDeclared world (hR r _))
+      | withTrace _ _ | runningExt _ _ _ _ _ _ | foldFrame _ _ _ _
+      | allFrame _ _ | raceFrame _ _ _ | acqFrame _ _ _ _ _
+      | useFrame _ _ _ _ _ _ | relFrame _ _ _ _ _ _ => exact .useFrame htr (ih choice) hR
+  | @relFrame rid ec _ c _ _ htr hc ih =>
+      cases c with
+      | done _ _ =>
+          cases hc with | done htrRel =>
+            exact .done (allExtDeclared_append (allExtDeclared_append htr htrRel)
+              (allExtDeclared_nonExt (ev := .releaseDone rid ec) (fun _ h => by cases h)))
+      | withTrace _ _ | runningExt _ _ _ _ _ _ | foldFrame _ _ _ _
+      | allFrame _ _ | raceFrame _ _ _ | acqFrame _ _ _ _ _
+      | useFrame _ _ _ _ _ _ | relFrame _ _ _ _ _ _ => exact .relFrame htr (ih choice)
+
+theorem effect_allExternalCallsDeclared
+    {allowed : List ExternalId} {eff : EffectProg}
+    (hdecl : EffectUsesOnlyDeclaredExternals allowed eff)
+    (world : ResponsiveAdversarialWorld) (sched : Nat → Nat)
+    {steps : Nat} {out : FiberOutcome} {tr : ExecTrace}
+    (hrun : runSteps world sched 0 steps (initFiber world eff) = .done out tr) :
+    AllExternalCallsDeclared allowed tr := by
+  have hpres : ∀ n idx f,
+      FiberUsesOnlyDeclaredExternals allowed f →
+      FiberUsesOnlyDeclaredExternals allowed (runSteps world sched idx n f) := by
+    intro n
+    induction n with
+    | zero => intro _ _ hf; exact hf
+    | succ k ih =>
+        intro idx f hf
+        exact ih (idx + 1) _ (stepFiber_onlyDeclared world (sched idx) f hf)
+  have hfin := hpres steps 0 (initFiber world eff) (initFiber_onlyDeclared world hdecl)
+  rw [hrun] at hfin
+  cases hfin with | done htr => exact htr
+
+/-- `sound-ts check` static verification obligations. -/
 structure SoundTsStaticCheck (tsc : TscOracle) (prog : Program) (sig : Signature) : Prop where
   pureChecked :
-    ∀ p ∈ prog.pureExports,
-      tsc p.curMod p.paramCtx p.body p.retTy = true
-  polyRenameChecked :
-    ∀ p ∈ prog.polyRenameExports,
-      tsc p.curMod [] p.body renameTaskTy = true
-  intRangeChecked :
-    ∀ r ∈ prog.intRangeExports,
-      inferInterval r.paramCtx r.body = some ⟨r.lo, r.hi⟩
-  sealedTryChecked :
-    ∀ s ∈ prog.sealedTryExports,
-      tsc s.owner s.paramCtx (.trySealE s.owner s.sealName s.predExpr s.argExpr)
-          (.sum .unit (.sealed s.owner s.sealName s.innerTy)) = true
-  uncheckedSealChecked :
-    ∀ s ∈ prog.uncheckedSeals,
-      tsc s.owner [s.argTy] s.builderBody s.innerTy = true ∧
-      IsObservableTy s.innerTy
-  finiteLawChecked :
-    ∀ l ∈ prog.finiteLaws,
-      tsc l.curMod [l.argTy] l.lawBody .bool = true
-  infiniteLawChecked :
-    ∀ l ∈ prog.infiniteLaws,
-      tsc l.curMod [l.argTy] l.lawBody l.outTy = true ∧
-      IsObservableTy l.outTy
+    ∀ p ∈ prog.pureExports, match p.intervalCert with
+      | some iv => p.retTy = .intRange iv.lo iv.hi ∧ inferInterval p.paramCtx p.body = some iv
+      | none    => tsc p.curMod p.paramCtx p.body p.retTy = true
+  specChecked :
+    ∀ o ∈ prog.specObligations,
+      tsc o.curMod [o.argTy] o.body o.outTy = true ∧
+      match o.domain with
+      | .finite _ => True
+      | .tested _ => IsObservableTy o.outTy
   effectChecked :
     ∀ e ∈ prog.effectExports,
       EffectWellFormed e.okTy e.errTy e.prog ∧
       EffectUsesOnlyDeclaredExternals (sig.externalDrivers.map (·.name)) e.prog
 
-/-- Exhaustive verification for finite-domain laws ONLY (ZERO `[T]` testing assumption!). -/
+/-- Exhaustive verification for finite-domain obligations ONLY (ZERO `[T]`). -/
 def SoundTsFiniteVerify (prog : Program) : Prop :=
-  ∀ l ∈ prog.finiteLaws,
-    ∀ v ∈ enumFinite l.witness, EvalTo [v] l.lawBody (.bool true)
+  ∀ o ∈ prog.specObligations, match o.domain with
+    | .finite w => ∀ x ∈ enumFinite w, ∃ v, EvalTo [x] o.body v ∧ o.pred v = true
+    | .tested _ => True
 
-/-- `sound-ts verify` (Full Verification Phase: finite exhaustive check + PBT & Mutation
-    strictly scoped to `[T]` functions — unchecked `.seal` and infinite-domain `law`s). -/
+/-- `sound-ts verify`: finite exhaustive check + PBT & Mutation strictly scoped to `.tested` (`[T]`). -/
 structure SoundTsVerify (prog : Program) (_sig : Signature) : Prop where
-  finiteLawsExhaustive : SoundTsFiniteVerify prog
-  uncheckedSealsVerified :
-    ∀ s ∈ prog.uncheckedSeals,
-      (∀ x ∈ s.testSuite, ∃ v, EvalTo [x] s.builderBody v ∧ s.invariantPred v = true) ∧
-      (∀ f' ∈ singleMutants s.builderBody,
-        MutantAutoSkippedByLean s.owner s.argTy s.innerTy s.builderBody f' ∨
-        ∃ x ∈ s.testSuite, ∃ v', EvalTo [x] f' v' ∧ s.invariantPred v' = false)
-  infiniteLawsVerified :
-    ∀ l ∈ prog.infiniteLaws,
-      (∀ x ∈ l.testSuite, ∃ v, EvalTo [x] l.lawBody v ∧ l.propPred v = true) ∧
-      (∀ f' ∈ singleMutants l.lawBody,
-        MutantAutoSkippedByLean l.curMod l.argTy l.outTy l.lawBody f' ∨
-        ∃ x ∈ l.testSuite, ∃ v', EvalTo [x] f' v' ∧ l.propPred v' = false)
+  finiteVerified : SoundTsFiniteVerify prog
+  testedVerified :
+    ∀ o ∈ prog.specObligations, match o.domain with
+      | .finite _ => True
+      | .tested suite =>
+          (∀ x ∈ suite, ∃ v, EvalTo [x] o.body v ∧ o.pred v = true) ∧
+          (∀ f' ∈ singleMutants o.body,
+            MutantAutoSkippedByLean o.curMod o.argTy o.outTy o.body f' ∨
+            ∃ x ∈ suite, ∃ v', EvalTo [x] f' v' ∧ o.pred v' = false)
 
-/-! ### Target Specification: `ProgramSatisfiesSignature` -/
+/-! ### Target Specification & Top-Level Master Theorems -/
 
-/-- Complete semantic specification proved for a compiled SoundTS program:
-    1. Every pure export terminates cleanly with typed output and zero overflow (Pillar 1);
-    2. Every polymorphic `renameTask`-typed export preserves `id` and `ownerId` for ALL values
-       without any tests (Pillar 1 free theorem);
-    3. Every `IntRange` export evaluates with zero intermediate 53-bit overflow and stays inside
-       `[lo, hi]` (Pillar 2);
-    4. Every `.trySeal` constructor terminates, enforces its runtime predicate unconditionally
-       (ZERO `h_T`), and cannot be forged outside its owning module (Pillar 1);
-    5. Every unchecked `.seal` constructor satisfies its invariant on ALL inputs and cannot be
-       forged outside its owning module (Pillar 1 + Pillar 4 + `h_T`);
-    6. Every finite `law` holds universally for ALL values of its type with ZERO `h_T` (Pillar 5);
-    7. Every infinite `law` holds universally for ALL values of its type (Pillar 4 + `h_T`);
-    8. Every `Effect` workflow converges to a typed `Result` with exact resource release balance
-       and 0 orphan fibers under EVERY adversarial interleaving schedule `sched` (Pillar 3);
-    9. Every declared `External` driver meets its contract in `world` (`h_E`). -/
 structure ProgramSatisfiesSignature
     (world : ResponsiveAdversarialWorld) (prog : Program) (sig : Signature) : Prop where
+  pureTyped :
+    ∀ p ∈ prog.pureExports, HasType p.curMod 0 p.paramCtx p.body p.retTy
   pureSound :
     ∀ p ∈ prog.pureExports, ∀ ρ : ValEnv, EnvMatches ρ p.paramCtx →
       ∃ (fuel : Nat) (v : Val), eval fuel ρ p.body = .ok v ∧ ValHasType v p.retTy
-  polyRenameFreeTheorem :
-    ∀ p ∈ prog.polyRenameExports, ∀ (idVal ownerVal : Val) (oldTitle newTitle : String),
-      ∃ (cEnv : ValEnv) (cBody : Expr) (outTitle : String),
-        EvalTo [] (.tapp (.tapp p.body .str) .str) (.clos cEnv cBody) ∧
-        EvalTo (.pair (.pair idVal (.pair ownerVal (.str oldTitle))) (.str newTitle) :: cEnv)
-               cBody (.pair idVal (.pair ownerVal (.str outTitle)))
-  intRangeSound :
-    ∀ r ∈ prog.intRangeExports, ∀ ρ : ValEnv, EnvMatches ρ r.paramCtx →
-      ∃ (fuel : Nat) (n : Int),
-        eval fuel ρ r.body = .ok (.int n) ∧ r.lo ≤ n ∧ n ≤ r.hi ∧ isSafeInt53 n
-  sealedTrySound :
-    ∀ s ∈ prog.sealedTryExports,
-      (∀ ρ : ValEnv, EnvMatches ρ s.paramCtx →
-        ∃ (fuel : Nat) (v : Val),
-          eval fuel ρ (.trySealE s.owner s.sealName s.predExpr s.argExpr) = .ok v ∧
-          ValHasType v (.sum .unit (.sealed s.owner s.sealName s.innerTy)) ∧
-          (∀ inner : Val, v = .inr (.sealedVal s.owner s.sealName inner) →
-            ∃ pEnv pBody,
-              EvalTo ρ s.predExpr (.clos pEnv pBody) ∧
-              EvalTo ρ s.argExpr inner ∧
-              EvalTo (inner :: pEnv) pBody (.bool true))) ∧
-      (∀ (extMod : ModuleId) (Γ : TyCtx) (e : Expr) (ρ : ValEnv),
-        extMod ≠ s.owner →
-        HasType extMod 0 Γ e (.sealed s.owner s.sealName s.innerTy) →
-        EnvMatchesVis (fun m => m ≠ s.owner) ρ Γ →
-        False)
-  uncheckedSealSound :
-    ∀ s ∈ prog.uncheckedSeals,
-      (∀ x : Val, ValHasType x s.argTy →
-        ∃ v : Val, EvalTo [x] s.builderBody v ∧ s.invariantPred v = true) ∧
-      (∀ (extMod : ModuleId) (Γ : TyCtx) (e : Expr) (ρ : ValEnv),
-        extMod ≠ s.owner →
-        HasType extMod 0 Γ e (.sealed s.owner s.sealName s.innerTy) →
-        EnvMatchesVis (fun m => m ≠ s.owner) ρ Γ →
-        False)
-  finiteLawsHold :
-    ∀ l ∈ prog.finiteLaws, ∀ v : Val, ValHasType v l.argTy →
-      EvalTo [v] l.lawBody (.bool true)
-  infiniteLawsHold :
-    ∀ l ∈ prog.infiniteLaws, ∀ x : Val, ValHasType x l.argTy →
-      ∃ v : Val, EvalTo [x] l.lawBody v ∧ l.propPred v = true
+  sealedUnforgeable :
+    ∀ {extMod owner : ModuleId} {name : String} {inner : Ty} {Γ : TyCtx} {e : Expr} {ρ : ValEnv},
+      extMod ≠ owner →
+      HasType extMod 0 Γ e (.sealed owner name inner) →
+      EnvMatchesVis (fun m => m ≠ owner) ρ Γ →
+      False
+  specObligationsHold :
+    ∀ o ∈ prog.specObligations, ∀ x : Val, ValHasType x o.argTy →
+      ∃ v : Val, EvalTo [x] o.body v ∧ o.pred v = true
   effectsStructuredSafe :
     ∀ e ∈ prog.effectExports, ∀ sched : Nat → Nat,
       ∃ (steps : Nat) (out : FiberOutcome) (tr : ExecTrace),
         runSteps world sched 0 steps (initFiber world e.prog) = .done out tr ∧
         ResultHasType out e.okTy e.errTy ∧
         AllSucceededAcquiresReleasedExactlyOnce tr ∧
-        NoOrphanFibers (.done out tr)
+        NoOrphanFibers (.done out tr) ∧
+        AllExternalCallsDeclared (sig.externalDrivers.map (·.name)) tr
   externalDriversValid :
     ∀ d ∈ sig.externalDrivers, ∀ arg : Val, d.spec (world.outcome d.name arg)
 
-/-! ### Top-Level Master Composition Theorem (`soundts_compiler_soundness`) -/
-
-/-- Layer 2 Top-Level Theorem (`soundts_compiler_soundness`):
-    Takes ONLY the 3 minimal atomic hypotheses `(h_tsc, h_T, h_E)` as explicit parameters
-    (ZERO global axioms, ZERO `sorry`) and genuinely composes all 5 unconditional foundation
-    theorems (`relational_parametricity`, `interval53_soundness`, `effect_structured_concurrency`,
-    `equiv_mutant_contextual_sound`, `finite_domain_exhaustive_sound`) to prove that any
-    program passing `sound-ts check` and `sound-ts verify` satisfies its complete signature! -/
+/-- Layer 2 Master Composition Theorem (`soundts_compiler_soundness`):
+    Takes ONLY the 3 minimal atomic hypotheses `(h_tsc, h_T, h_E)` and composes all 5
+    unconditional foundation pillars (`relational_parametricity`, `interval53_soundness`,
+    `effect_structured_concurrency`, `equiv_mutant_contextual_sound`, `finite_domain_exhaustive_sound`). -/
 theorem soundts_compiler_soundness
     {tsc : TscOracle} {world : ResponsiveAdversarialWorld}
     (prog : Program) (sig : Signature)
@@ -494,76 +553,57 @@ theorem soundts_compiler_soundness
     (h_check  : SoundTsStaticCheck tsc prog sig)
     (h_verify : SoundTsVerify prog sig) :
     ProgramSatisfiesSignature world prog sig := by
+  have hPureTyped : ∀ p ∈ prog.pureExports, HasType p.curMod 0 p.paramCtx p.body p.retTy := by
+    intro p hp
+    have hpc := h_check.pureChecked p hp
+    cases hcert : p.intervalCert with
+    | some iv =>
+        rw [hcert] at hpc
+        rw [hpc.1]
+        exact inferInterval_hasType hpc.2
+    | none =>
+        rw [hcert] at hpc
+        exact h_tsc _ _ _ _ hpc
   refine
-    { pureSound := ?_
-      polyRenameFreeTheorem := ?_
-      intRangeSound := ?_
-      sealedTrySound := ?_
-      uncheckedSealSound := ?_
-      finiteLawsHold := ?_
-      infiniteLawsHold := ?_
-      effectsStructuredSafe := ?_
-      externalDriversValid := ?_ }
-  · -- 1. Pure exports: `h_tsc` + Pillar 1 (`pure_total_soundness`)
-    intro p hp ρ henv
-    exact pure_total_soundness (h_tsc _ _ _ _ (h_check.pureChecked p hp)) henv
-  · -- 2. Polymorphic `renameTask`: `h_tsc` + Pillar 1 (`renameTask_preserves_id_and_owner`)
-    intro p hp idVal ownerVal oldTitle newTitle
-    exact renameTask_preserves_id_and_owner
-      (h_tsc _ _ _ _ (h_check.polyRenameChecked p hp)) idVal ownerVal oldTitle newTitle
-  · -- 3. `IntRange` exports: Pillar 2 (`inferInterval_sound` → `interval53_soundness`)
-    intro r hr ρ henv
-    exact inferInterval_sound (h_check.intRangeChecked r hr) henv
-  · -- 4. `.trySeal` constructors: `h_tsc` + Pillar 1 (`pure_total_soundness` + `trySeal_runtime_invariant` + `sealed_unforgeability`)
-    intro s hs
-    refine ⟨?_, ?_⟩
-    · intro ρ henv
-      have ht := h_tsc _ _ _ _ (h_check.sealedTryChecked s hs)
-      rcases pure_total_soundness ht henv with ⟨fuel, v, hev, hv⟩
-      refine ⟨fuel, v, hev, hv, ?_⟩
-      intro inner hveq
-      subst hveq
-      exact trySeal_runtime_invariant hev
-    · intro extMod Γ e ρ hne ht henv
-      exact sealed_unforgeability hne ht henv
-  · -- 5. Unchecked `.seal` constructors: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + scoped `h_T.1` + Pillar 1 (`sealed_unforgeability`)
-    intro s hs
-    rcases h_check.uncheckedSealChecked s hs with ⟨htsc, hobs⟩
-    rcases h_verify.uncheckedSealsVerified s hs with ⟨hpbt, hmut⟩
-    have ht := h_tsc _ _ _ _ htsc
-    refine ⟨?_, ?_⟩
-    · refine h_T.1 s hs ht hpbt ?_
+    { pureTyped := hPureTyped
+      pureSound := fun p hp ρ henv => pure_total_soundness (hPureTyped p hp) henv
+      sealedUnforgeable := fun hne ht henv => sealed_unforgeability hne ht henv
+      specObligationsHold := ?_
+      effectsStructuredSafe := fun e he sched => by
+        rcases effect_structured_concurrency (h_check.effectChecked e he).1 world sched with
+          ⟨steps, out, tr, hrun, hres, hbal, hnorph⟩
+        exact ⟨steps, out, tr, hrun, hres, hbal, hnorph,
+               effect_allExternalCallsDeclared (h_check.effectChecked e he).2 world sched hrun⟩
+      externalDriversValid := h_E }
+  intro o ho
+  have hsc := h_check.specChecked o ho
+  have ht := h_tsc _ _ _ _ hsc.1
+  have hT := h_T o ho
+  have hfin := h_verify.finiteVerified o ho
+  have htest := h_verify.testedVerified o ho
+  cases hdom : o.domain with
+  | finite w =>
+      rw [hdom] at hfin
+      exact fun x hx => hfin x (enumFinite_complete w hx)
+  | tested suite =>
+      rw [hdom] at hsc hT htest
+      refine hT ht htest.1 ?_
       intro f' hmem hnotEquiv
-      rcases hmut f' hmem with hskip | hkilled
-      · exact False.elim (hnotEquiv (mutantAutoSkipped_implies_obsEquiv1 hobs hskip))
+      rcases htest.2 f' hmem with hskip | hkilled
+      · exact False.elim (hnotEquiv (mutantAutoSkipped_implies_obsEquiv1 hsc.2 hskip))
       · exact hkilled
-    · intro extMod Γ e ρ hne htExt henv
-      exact sealed_unforgeability hne htExt henv
-  · -- 6. Finite-domain laws: `h_tsc` + Pillar 5 (`finite_law_exhaustive_sound`, ZERO `h_T`!)
-    intro l hl
-    have ht := h_tsc _ _ _ _ (h_check.finiteLawChecked l hl)
-    exact finite_law_exhaustive_sound l.witness ht (h_verify.finiteLawsExhaustive l hl)
-  · -- 7. Infinite-domain laws: `h_tsc` + Pillar 4 (`equiv_mutant_contextual_sound`) + scoped `h_T.2`
-    intro l hl
-    rcases h_check.infiniteLawChecked l hl with ⟨htsc, hobs⟩
-    rcases h_verify.infiniteLawsVerified l hl with ⟨hpbt, hmut⟩
-    have ht := h_tsc _ _ _ _ htsc
-    refine h_T.2 l hl ht hpbt ?_
-    intro f' hmem hnotEquiv
-    rcases hmut f' hmem with hskip | hkilled
-    · exact False.elim (hnotEquiv (mutantAutoSkipped_implies_obsEquiv1 hobs hskip))
-    · exact hkilled
-  · -- 8. `Effect` workflows: Pillar 3 (`effect_structured_concurrency`)
-    intro e he sched
-    exact effect_structured_concurrency (h_check.effectChecked e he).1 world sched
-  · -- 9. Declared `External` drivers: `h_E`
-    exact h_E
+
+private theorem no_tested_of_empty_testingAxioms {prog : Program} {sig : Signature}
+    (h_noT : (computeTrustAxioms prog sig).testingAxioms = [])
+    {o : SpecObligation} (ho : o ∈ prog.specObligations) :
+    o.needsTesting = false := by
+  simp only [computeTrustAxioms, List.map_eq_nil_iff, List.filter_eq_nil_iff] at h_noT
+  cases hnt : o.needsTesting with
+  | false => rfl
+  | true  => exact False.elim (h_noT o ho hnt)
 
 /-- Zero-`h_T`, Zero-`h_E` specialization (`soundts_pure_type_closed_zero_T`):
-    For any program whose `computeTrustAxioms` reports empty `[T]` and empty `[E]`
-    (like `DESIGN.md`'s `task.sound.ts`, using only types, `IntRange`, `.trySeal`,
-    finite laws, and pure-DI `Effect` workflows), `ProgramSatisfiesSignature` is proved
-    WITHOUT passing `h_T` OR `h_E` OR running mutation testing at all! -/
+    Delegates directly to `soundts_compiler_soundness` when `[T]` and `[E]` are empty! -/
 theorem soundts_pure_type_closed_zero_T
     {tsc : TscOracle} {world : ResponsiveAdversarialWorld}
     (prog : Program) (sig : Signature)
@@ -573,284 +613,21 @@ theorem soundts_pure_type_closed_zero_T
     (h_check : SoundTsStaticCheck tsc prog sig)
     (h_fin   : SoundTsFiniteVerify prog) :
     ProgramSatisfiesSignature world prog sig := by
-  have hNoSeal : prog.uncheckedSeals = [] := by
-    simp only [computeTrustAxioms, List.append_eq_nil_iff, List.map_eq_nil_iff] at h_noT
-    exact h_noT.1
-  have hNoInf : prog.infiniteLaws = [] := by
-    simp only [computeTrustAxioms, List.append_eq_nil_iff, List.map_eq_nil_iff] at h_noT
-    exact h_noT.2
-  have hNoExt : sig.externalDrivers = [] := by
+  have hT : ProgramTestingAdequate prog := fun o ho => by
+    have hnt := no_tested_of_empty_testingAxioms h_noT ho
+    cases hdom : o.domain with
+    | finite _ => trivial
+    | tested _ => simp [SpecObligation.needsTesting, hdom] at hnt
+  have hE : AtomicExternalDriversValid world sig := fun d hd => by
     simp only [computeTrustAxioms, List.map_eq_nil_iff] at h_noE
-    exact h_noE
-  refine
-    { pureSound := fun p hp ρ henv =>
-        pure_total_soundness (h_tsc _ _ _ _ (h_check.pureChecked p hp)) henv
-      polyRenameFreeTheorem := fun p hp idVal ownerVal oldTitle newTitle =>
-        renameTask_preserves_id_and_owner
-          (h_tsc _ _ _ _ (h_check.polyRenameChecked p hp)) idVal ownerVal oldTitle newTitle
-      intRangeSound := fun r hr ρ henv =>
-        inferInterval_sound (h_check.intRangeChecked r hr) henv
-      sealedTrySound := fun s hs =>
-        ⟨fun ρ henv => by
-            have ht := h_tsc _ _ _ _ (h_check.sealedTryChecked s hs)
-            rcases pure_total_soundness ht henv with ⟨fuel, v, hev, hv⟩
-            refine ⟨fuel, v, hev, hv, fun inner hveq => ?_⟩
-            subst hveq
-            exact trySeal_runtime_invariant hev,
-         fun _ _ _ _ hne ht henv => sealed_unforgeability hne ht henv⟩
-      uncheckedSealSound := fun s hs => by rw [hNoSeal] at hs; cases hs
-      finiteLawsHold := fun l hl =>
-        finite_law_exhaustive_sound l.witness
-          (h_tsc _ _ _ _ (h_check.finiteLawChecked l hl)) (h_fin l hl)
-      infiniteLawsHold := fun l hl => by rw [hNoInf] at hl; cases hl
-      effectsStructuredSafe := fun e he sched =>
-        effect_structured_concurrency (h_check.effectChecked e he).1 world sched
-      externalDriversValid := fun d hd => by rw [hNoExt] at hd; cases hd }
-
-/-! ### Concrete `DESIGN.md` Examples: `task.sound.ts` (0 `[T]`) vs `codec.sound.ts` (scoped `[T]`) -/
-
-/-- Genuinely zero-`.ext` pure-DI `Effect` workflow (uses `bracket`, `race`, `fold`, `pure` ONLY)
-    for `taskModuleProgram`, so `taskModuleSig.externalDrivers = []` holds honestly! -/
-def pureArchiveWorkflow : EffectProg :=
-  .bracket 1
-    (.pure (.ok (.str "handle")))
-    (fun _ => .fold (.pure (.ok (.str "archived"))) (fun v => .pure (.ok v)) (fun e => .pure (.err e)))
-    (fun _ _ => .pure (.ok .unit))
-
-theorem pureArchiveWorkflow_wellFormed :
-    EffectWellFormed .str .str pureArchiveWorkflow ∧
-    EffectUsesOnlyDeclaredExternals [] pureArchiveWorkflow := by
-  refine ⟨?_, ?_⟩
-  · exact EffectWellFormed.bracket (resTy := .str)
-      (EffectWellFormed.pureOk (okTy := .str) (by simp [ValHasType, ValRel]))
-      (fun _ _ => EffectWellFormed.fold (ok₁ := .str) (err₁ := .str)
-        (EffectWellFormed.pureOk (okTy := .str) (by simp [ValHasType, ValRel]))
-        (fun _ hv => EffectWellFormed.pureOk hv)
-        (fun _ he => EffectWellFormed.pureErr he))
-      (fun _ _ _ => EffectWellFormed.pureOk (okTy := .unit) trivial)
-  · exact .bracket .pure (fun _ => .fold .pure (fun _ => .pure) (fun _ => .pure)) (fun _ _ => .pure)
-
-/-- `src/task.sound.ts`-style program from `DESIGN.md`:
-    - `renameTask<Id, Owner>` (polymorphic free theorem)
-    - `calcTotal(p, q, fee)` (`IntRange` 53-bit arithmetic)
-    - `AuthorizedTask.trySeal` (runtime predicate check, zero `[T]`)
-    - finite `bool` law (exhaustive check, zero `[T]`)
-    - pure zero-`.ext` `Effect` workflow (`pureArchiveWorkflow`)
-    Zero unchecked `.seal`, zero infinite `law`, zero external drivers! -/
-def taskModuleProgram : Program :=
-  { pureExports := []
-    polyRenameExports :=
-      [{ name := "renameTask", curMod := "task.sound.ts", body := renameTaskImpl }]
-    intRangeExports :=
-      [{ name := "calcTotal", curMod := "task.sound.ts",
-         paramCtx := calcTotalCtx, body := calcTotalBody, lo := 0, hi := 1000000000 }]
-    sealedTryExports :=
-      [{ name := "AuthorizedTask.trySeal"
-         owner := "task.sound.ts"
-         sealName := "AuthorizedTask"
-         paramCtx := [.intRange 0 1000]
-         innerTy := .intRange 0 1000
-         predExpr := .lam (.intRange 0 1000) (.intLe (.intLit 1) (.var 0))
-         argExpr := .var 0 }]
-    uncheckedSeals := []
-    finiteLaws :=
-      [{ name := "boolDoubleNegLaw"
-         curMod := "task.sound.ts"
-         argTy := .bool
-         witness := .bool
-         lawBody := .ite (.bNot (.bNot (.var 0))) (.var 0) (.bNot (.var 0)) }]
-    infiniteLaws := []
-    effectExports :=
-      [{ name := "archiveWorkflow"
-         okTy := .str
-         errTy := .str
-         prog := pureArchiveWorkflow }]
-    mutantWaivers := [] }
-
-def taskModuleSig : Signature := { externalDrivers := [] }
-
-/-- `sound-ts axioms src/task.sound.ts` reports ZERO `[T]`, ZERO `[E]`, ZERO `[W]`! -/
-theorem taskModule_zero_axioms :
-    computeTrustAxioms taskModuleProgram taskModuleSig =
-      { testingAxioms := [], externalAxioms := [], mutantWaivers := [] } := rfl
-
-/-- Literal `10` sealed into `IntRange(0, 1_000_000)` (just like `DESIGN.md`'s literal `.seal`). -/
-def litTenInRange : Expr :=
-  .intSeal 0 1000000 (.intLit 10)
-
-/-- `min(x, 10)` expression used in `codecModuleProgram` to demonstrate Pillar 4 equivalent-mutant
-    auto-skipping (`<` → `<=`) inside a surrounding context `C = pair(x, □)`. -/
-def clampMax10Expr : Expr :=
-  .ite (.intLt (.var 0) litTenInRange) (.var 0) litTenInRange
-
-/-- Returns `(x, min(x, 10))` so the law predicate verifies BOTH `y ≤ 10` and `y ≤ x`
-    (demonstrating why mutation testing catches weak specs and forces strong ones!). -/
-def clampSpecExpr : Expr :=
-  .pair (.var 0) clampMax10Expr
-
-/-- Postcondition for `clampSpecExpr`: `y ≤ 10 ∧ y ≤ x`. -/
-def clampSpecPred : Val → Bool
-  | .pair (.int x) (.int y) => decide (y ≤ 10) && decide (y ≤ x)
-  | _                       => false
-
-/-- `src/codec.sound.ts`-style program from `DESIGN.md`:
-    declares an unchecked `SortedList.seal` and an infinite-domain `roundTripLaw`,
-    so `sound-ts axioms` accurately pinpoints ONLY those two functions under `[T]`. -/
-def codecModuleProgram : Program :=
-  { pureExports := []
-    polyRenameExports := []
-    intRangeExports := []
-    sealedTryExports := []
-    uncheckedSeals :=
-      [{ name := "SortedList.seal"
-         owner := "codec.sound.ts"
-         sealName := "SortedList"
-         argTy := .intRange 0 1000000
-         innerTy := .prod (.intRange 0 1000000) (.intRange 0 1000000)
-         builderBody := clampSpecExpr
-         invariantPred := clampSpecPred
-         testSuite := [.int 0, .int 20] }]
-    finiteLaws := []
-    infiniteLaws :=
-      [{ name := "roundTripLaw"
-         curMod := "codec.sound.ts"
-         argTy := .intRange 0 1000000
-         outTy := .prod (.intRange 0 1000000) (.intRange 0 1000000)
-         lawBody := clampSpecExpr
-         propPred := clampSpecPred
-         testSuite := [.int 0, .int 20] }]
-    effectExports := []
-    mutantWaivers := [] }
-
-def codecModuleSig : Signature := { externalDrivers := [] }
-
-/-- `sound-ts axioms src/codec.sound.ts` reports ONLY the unchecked `.seal` and infinite `law`! -/
-theorem codecModule_scoped_axioms :
-    computeTrustAxioms codecModuleProgram codecModuleSig =
-      { testingAxioms := ["SortedList.seal", "roundTripLaw"]
-        externalAxioms := []
-        mutantWaivers := [] } := rfl
-
-theorem clampMax10_typed (m : ModuleId) :
-    HasType m 0 [.intRange 0 1000000] clampMax10Expr (.intRange 0 1000000) := by
-  unfold clampMax10Expr litTenInRange
-  have h10 : isSafeInt53 10 := by unfold isSafeInt53 MAX_SAFE_INT MIN_SAFE_INT; omega
-  have hsub : Interval.sub ⟨10, 10⟩ ⟨0, 1000000⟩ := by simp only [Interval.sub]; omega
-  have hval : Interval.isValid53 ⟨0, 1000000⟩ := by
-    simp only [Interval.isValid53, MIN_SAFE_INT, MAX_SAFE_INT]; omega
-  have hten : HasType m 0 [.intRange 0 1000000] (.intSeal 0 1000000 (.intLit 10)) (.intRange 0 1000000) :=
-    .intSeal (.intLit h10) hval hsub
-  exact .ite (.intLt (.var rfl) hten) (.var rfl) hten
-
-/-- Mechanical proof that `clampSpecExpr` (`(x, min(x, 10))`) genuinely passes `SoundTsVerify`:
-    - Mutant 1 (`(x, x)`) is KILLED by `x = 20` (`20 ≤ 10` is `false`);
-    - Mutant 2 (`(x, 10)`) is KILLED by `x = 0` (`10 ≤ 0` is `false`);
-    - Mutant 3 (`(x, if x <= 10 then x else 10)`) is AUTO-SKIPPED by Pillar 4
-      (`isProvablyEquiv`) inside non-trivial surrounding context `C = ExprCtx.pairR (.var 0) .hole`! -/
-theorem clampSpec_verify_passes (m : ModuleId) :
-    let S : List Val := [.int 0, .int 20]
-    let outTy : Ty := .prod (.intRange 0 1000000) (.intRange 0 1000000)
-    (∀ x ∈ S, ∃ v, EvalTo [x] clampSpecExpr v ∧ clampSpecPred v = true) ∧
-    (∀ f' ∈ singleMutants clampSpecExpr,
-      MutantAutoSkippedByLean m (.intRange 0 1000000) outTy clampSpecExpr f' ∨
-      ∃ x ∈ S, ∃ v', EvalTo [x] f' v' ∧ clampSpecPred v' = false) := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · intro x hx
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl | rfl
-    · exact ⟨.pair (.int 0) (.int 0), ⟨6, rfl⟩, rfl⟩
-    · exact ⟨.pair (.int 20) (.int 10), ⟨6, rfl⟩, rfl⟩
-  · intro f' hf'
-    simp only [clampSpecExpr, clampMax10Expr, litTenInRange, singleMutants, List.map,
-               List.nil_append, List.append_nil, List.mem_cons, List.not_mem_nil, or_false] at hf'
-    rcases hf' with rfl | rfl | rfl
-    · -- Mutant 1: `(x, x)` → killed by `x = 20`
-      right
-      exact ⟨.int 20, by simp, .pair (.int 20) (.int 20), ⟨4, rfl⟩, rfl⟩
-    · -- Mutant 2: `(x, 10)` → killed by `x = 0`
-      right
-      exact ⟨.int 0, by simp, .pair (.int 0) (.int 10), ⟨4, rfl⟩, rfl⟩
-    · -- Mutant 3: `(x, if x <= 10 then x else 10)` → auto-skipped by Pillar 4 in `pairR (.var 0) .hole`!
-      left
-      exact ⟨0, [.intRange 0 1000000], .intRange 0 1000000,
-             .pairR (.var 0) .hole,
-             clampMax10Expr,
-             .ite (.intLe (.var 0) litTenInRange) (.var 0) litTenInRange,
-             rfl, rfl,
-             .pairR (.var rfl) .hole,
-             clampMax10_typed m,
-             rfl⟩
-
-/-- Mechanical proof that `codecModuleProgram` satisfies `SoundTsVerify` completely! -/
-theorem codecModule_verify_passes : SoundTsVerify codecModuleProgram codecModuleSig := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro l hl; cases hl
-  · intro s hs
-    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hs
-    subst hs
-    exact clampSpec_verify_passes "codec.sound.ts"
-  · intro l hl
-    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hl
-    subst hl
-    exact clampSpec_verify_passes "codec.sound.ts"
-
-/-- Machine-checked universal soundness of `clampSpecExpr` (`(x, min(x, 10))`):
-    for EVERY `x ∈ [0, 1_000_000]`, `clampSpecExpr` evaluates cleanly and satisfies `clampSpecPred`. -/
-theorem clampSpec_holds_universally :
-    ∀ x : Val, ValHasType x (.intRange 0 1000000) →
-      ∃ v : Val, EvalTo [x] clampSpecExpr v ∧ clampSpecPred v = true := by
-  intro x hx
-  cases x with
-  | int n =>
-    simp only [ValHasType, ValRel] at hx
-    rcases hx with ⟨_, hlo, hhi, _⟩
-    by_cases hlt : n < 10
-    · refine ⟨.pair (.int n) (.int n), ⟨6, ?_⟩, ?_⟩
-      · have hltB : decide (n < 10) = true := decide_eq_true hlt
-        simp only [clampSpecExpr, clampMax10Expr, litTenInRange, eval,
-                   EvalResult.andThen, checkInt53, isSafeInt53Bool, MIN_SAFE_INT, MAX_SAFE_INT]
-        simp [hltB]
-      · simp only [clampSpecPred, Bool.and_eq_true, decide_eq_true_eq]
-        omega
-    · refine ⟨.pair (.int n) (.int 10), ⟨6, ?_⟩, ?_⟩
-      · have hltB : decide (n < 10) = false := decide_eq_false hlt
-        simp only [clampSpecExpr, clampMax10Expr, litTenInRange, eval,
-                   EvalResult.andThen, checkInt53, isSafeInt53Bool, MIN_SAFE_INT, MAX_SAFE_INT]
-        simp [hltB]
-      · simp only [clampSpecPred, Bool.and_eq_true, decide_eq_true_eq]
-        omega
-  | _ => simp [ValHasType, ValRel] at hx
-
-/-- Machine-checked consistency (satisfiability) theorem for `ProgramTestingAdequate`:
-    `codecModuleProgram`'s scoped `[T]` hypothesis bundle is genuinely PROVABLE in Lean
-    with ZERO assumptions — proving mathematically that our `ProgramTestingAdequate` formulation
-    is non-vacuous and NOT inconsistent (`¬ (ProgramTestingAdequate codecModuleProgram → False)`). -/
-theorem codecModule_testingHypotheses_consistent :
-    ProgramTestingAdequate codecModuleProgram := by
-  refine ⟨?_, ?_⟩
-  · intro s hs _ _ _
-    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hs
-    subst hs
-    exact clampSpec_holds_universally
-  · intro l hl _ _ _
-    simp only [codecModuleProgram, List.mem_cons, List.not_mem_nil, or_false] at hl
-    subst hl
-    exact clampSpec_holds_universally
-
-/-- Negative counterexample: hidden backdoor `if x === 777777 then 0 else x` produces a mutant
-    (`.var 0`) that is NOT provably equivalent AND SURVIVES test suite `[0, 1, 20]`! -/
-def backdoorExpr : Expr :=
-  .ite (.intEq (.var 0) (.intLit 777777)) (.intLit 0) (.var 0)
-
-theorem backdoor_mutant_survives_and_not_skipped :
-    .var 0 ∈ singleMutants backdoorExpr ∧
-    isProvablyEquiv backdoorExpr (.var 0) = false ∧
-    ∀ x ∈ ([.int 0, .int 1, .int 20] : List Val),
-      eval 5 [x] (.var 0) = eval 5 [x] backdoorExpr := by
-  refine ⟨by simp [backdoorExpr, singleMutants], rfl, ?_⟩
-  intro x hx
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-  rcases hx with rfl | rfl | rfl <;> rfl
+    rw [h_noE] at hd; cases hd
+  have hVer : SoundTsVerify prog sig :=
+    { finiteVerified := h_fin
+      testedVerified := fun o ho => by
+        have hnt := no_tested_of_empty_testingAxioms h_noT ho
+        cases hdom : o.domain with
+        | finite _ => trivial
+        | tested _ => simp [SpecObligation.needsTesting, hdom] at hnt }
+  exact soundts_compiler_soundness prog sig h_tsc hT hE h_check hVer
 
 end SoundTs

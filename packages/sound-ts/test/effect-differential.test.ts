@@ -49,6 +49,24 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
     );
   });
 
+  it("defensively snapshots caller arrays and results in Effect.all, Effect.race, and Effect.pure", async () => {
+    const allList = [Effect.ok(1)];
+    const allEff = Effect.all(allList);
+    allList.push(Effect.err("mutated" as never));
+    assert.deepEqual(await runEffect(allEff), { ok: true, value: [1] });
+
+    const raceList: [typeof allEff, ...typeof allEff[]] = [Effect.ok([1])];
+    const raceEff = Effect.race(raceList);
+    raceList.length = 0;
+    assert.deepEqual(await runEffect(raceEff), { ok: true, value: [1] });
+
+    const mutRes: { ok: boolean; value?: number; error?: string } = { ok: true, value: 42 };
+    const pureEff = Effect.pure(mutRes as { readonly ok: true; readonly value: number });
+    mutRes.ok = false;
+    mutRes.error = "mutated";
+    assert.deepEqual(await runEffect(pureEff), { ok: true, value: 42 });
+  });
+
   it("bracket still runs release even if an outer-JS use callback throws synchronously", async () => {
     let released = false;
     let exitKind = "";
@@ -109,11 +127,12 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
       effectOracle: {
         req: {
           prog: {
-            kind: "bracket",
-            rid: 42,
-            acquire: { kind: "ext", extId: "db.open", arg: "open" },
-            use: { kind: "pureOk", val: "used" },
-            release: { kind: "pureOk", val: "closed" },
+            bracket: {
+              rid: 42,
+              acquire: { ext: { extId: "db.open", arg: "open" } },
+              use: { pureOk: { val: "used" } },
+              release: { pureOk: { val: "closed" } },
+            },
           },
           world: [
             { extId: "db.open", normalLatency: 1, abortLatency: 1, throwsError: true, payload: "ECONNREFUSED", abortMessage: "aborted" },
@@ -176,21 +195,24 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
         effectOracle: {
           req: {
             prog: {
-              kind: "race",
-              head: { kind: "ext", extId: "fast.op", arg: "go" },
-              tail: [
-                {
-                  kind: "bracket",
-                  rid: 42,
-                  acquire: { kind: "ext", extId: "db.open", arg: "open" },
-                  use: { kind: "ext", extId: "db.slowQuery", arg: "q" },
-                  release: {
-                    kind: "race",
-                    head: { kind: "ext", extId: "close.timeout", arg: "t" },
-                    tail: [{ kind: "ext", extId: "close.slowConn", arg: "c" }],
+              race: {
+                head: { ext: { extId: "fast.op", arg: "go" } },
+                tail: [
+                  {
+                    bracket: {
+                      rid: 42,
+                      acquire: { ext: { extId: "db.open", arg: "open" } },
+                      use: { ext: { extId: "db.slowQuery", arg: "q" } },
+                      release: {
+                        race: {
+                          head: { ext: { extId: "close.timeout", arg: "t" } },
+                          tail: [{ ext: { extId: "close.slowConn", arg: "c" } }],
+                        },
+                      },
+                    },
                   },
-                },
-              ],
+                ],
+              },
             },
             world: [
               { extId: "fast.op", normalLatency: 3, abortLatency: 1, throwsError: false, payload: "fast_winner", abortMessage: "aborted" },
@@ -299,17 +321,19 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
       effectOracle: {
         req: {
           prog: {
-            kind: "all",
-            effs: [
-              {
-                kind: "bracket",
-                rid: 7,
-                acquire: { kind: "pureOk", val: "res" },
-                use: { kind: "ext", extId: "slow.use", arg: "u" },
-                release: { kind: "pureErr", err: "release_failed" },
-              },
-              { kind: "ext", extId: "fast.fail", arg: "f" },
-            ],
+            all: {
+              effs: [
+                {
+                  bracket: {
+                    rid: 7,
+                    acquire: { pureOk: { val: "res" } },
+                    use: { ext: { extId: "slow.use", arg: "u" } },
+                    release: { pureErr: { err: "release_failed" } },
+                  },
+                },
+                { ext: { extId: "fast.fail", arg: "f" } },
+              ],
+            },
           },
           world: [
             { extId: "slow.use", normalLatency: 10, abortLatency: 1, throwsError: false, payload: "ok", abortMessage: "aborted" },
@@ -387,7 +411,36 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
     );
     assert.equal(out1.kind, "cancelled");
     assert.equal(useCalled, false);
-    assert.equal(releaseExit, "");
+    // R2 parity with Effect.lean:400-405: acquire actually returned "res" before abort took effect,
+    // so bracket MUST skip `use` AND still run `release(res, { kind: "cancelled" })` (zero leak)!
+    assert.equal(releaseExit, "cancelled");
+
+    // R2: Effect.gen inside bracket acquire also releases acquired resource if signal aborts right at completion
+    const ctrlGen = new AbortController();
+    let genUseCalled = false;
+    let genReleaseExit = "";
+    const genAcq = Effect.gen(function* () {
+      const h = yield* Effect.ok("gen_handle");
+      ctrlGen.abort();
+      return h;
+    });
+    const outGen = await runEffectWithSignal(
+      Effect.bracket(
+        genAcq,
+        () => {
+          genUseCalled = true;
+          return Effect.ok("used");
+        },
+        (_r, exit) => {
+          genReleaseExit = exit.kind;
+          return Effect.ok(undefined);
+        },
+      ),
+      ctrlGen.signal,
+    );
+    assert.equal(outGen.kind, "cancelled");
+    assert.equal(genUseCalled, false);
+    assert.equal(genReleaseExit, "cancelled");
 
     // Now test abort flipping AFTER acquire succeeded (during release): must return cancelled!
     const ctrl2 = new AbortController();
@@ -476,5 +529,48 @@ describe("V8 5-Primitive Effect Runtime & Lean Differential Oracle Tests", () =>
     });
     assert.deepEqual(await runEffect(errEff), { ok: false, error: "stop_here" });
     assert.equal(reachedAfterErr, false);
+  });
+
+  it("R3: Effect.all and Effect.race cancel siblings and await sibling release even on outer-JS sync throw", async () => {
+    const makeSlowBracket = (onRelease: () => void) =>
+      Effect.bracket(
+        Effect.ok("res"),
+        () =>
+          external({
+            name: "r3.slow",
+            fn: async (sig) => {
+              await delayWithAbort(200, sig);
+              return "slow";
+            },
+            decode: Decode.string,
+            onError: (e) => e.message,
+          })(),
+        () => {
+          onRelease();
+          return Effect.ok(undefined);
+        },
+      );
+
+    const syncBoom = Effect.fold(
+      Effect.ok("x"),
+      () => {
+        throw new Error("sync boom in sibling");
+      },
+      () => Effect.ok("unreachable"),
+    );
+
+    let allSiblingReleased = false;
+    await assert.rejects(
+      runEffect(Effect.all([syncBoom, makeSlowBracket(() => { allSiblingReleased = true; })])),
+      /sync boom in sibling/,
+    );
+    assert.equal(allSiblingReleased, true, "Effect.all must cancel & await sibling release before rejecting");
+
+    let raceSiblingReleased = false;
+    await assert.rejects(
+      runEffect(Effect.race([syncBoom, makeSlowBracket(() => { raceSiblingReleased = true; })])),
+      /sync boom in sibling/,
+    );
+    assert.equal(raceSiblingReleased, true, "Effect.race must cancel & await sibling release before rejecting");
   });
 });

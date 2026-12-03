@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import SoundTs.Kernel.MiniTsSpec
 import SoundTs.Kernel.RawAst
+import SoundTs.Kernel.TsType
 import SoundTs.Kernel.CoreAst
 import SoundTs.Kernel.Elaborate
 import SoundTs.Kernel.Checker

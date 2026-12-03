@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SoundTS CLI (`sound-ts check`, `sound-ts axioms`, `sound-ts grammar`)
 // Thin frontend over Lean `sound-ts-kernel` + `tsc --strict` (including mutual `*.sound.ts` <-> `*.sig.ts`
-// value AND exported-type equivalence verification).
+// value AND exported-type equivalence verification reusing the initial `ts.Program`).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -9,13 +9,23 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
   DEFAULT_COMPILER_OPTIONS,
+  createSoundTsProgram,
   dumpFiles,
   invokeKernel,
+  safeRealPath,
   type CheckResponseIR,
   type DiagnosticIR,
-  type GeneratedSigIR,
   type ModuleAxiomsIR,
 } from "./bridge.ts";
+import {
+  emitSigFile,
+  verifySigGate,
+  type ExportedTypeSigIR,
+  type GeneratedSigIR,
+} from "./siggen.ts";
+
+export type { ExportedTypeSigIR, GeneratedSigIR };
+export { verifySigGate };
 
 export interface CheckRunResult {
   readonly ok: boolean;
@@ -32,15 +42,11 @@ export interface CheckOptions {
   readonly compilerOptions?: ts.CompilerOptions;
 }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const runtimePath = path.resolve(__dirname, "./runtime.ts");
-
 export function collectTsFiles(targets: readonly string[]): string[] {
   const out: string[] = [];
   function visit(p: string): void {
     const abs = path.resolve(p);
-    const stat = fs.statSync(abs);
-    if (stat.isDirectory()) {
+    if (fs.statSync(abs).isDirectory()) {
       for (const entry of fs.readdirSync(abs)) {
         if (entry === "node_modules" || entry === ".lake" || entry === "dist") continue;
         visit(path.join(abs, entry));
@@ -70,11 +76,12 @@ function formatTscDiagnostics(diags: readonly ts.Diagnostic[]): string[] {
 }
 
 /** In-memory `tsc --strict` cross-check proving that every generated `*.sig.ts` has the
-    EXACT same exported value surface AND exported type/interface definitions as its `*.sound.ts`
-    (excluding `__External_*` stamps), using a proper `CompilerHost.resolveModuleNames` resolver. */
+    EXACT same exported value surface AND exported type definitions as its `*.sound.ts`
+    (excluding `__External_*` stamps), reusing `oldProgram` to avoid reparsing libs/sources. */
 export function verifySigEquivalenceInMemory(
   sigFiles: readonly GeneratedSigIR[],
   compilerOptions: ts.CompilerOptions,
+  oldProgram?: ts.Program,
 ): string[] {
   if (sigFiles.length === 0) return [];
   const virtualFiles = new Map<string, string>();
@@ -82,62 +89,37 @@ export function verifySigEquivalenceInMemory(
 
   for (let i = 0; i < sigFiles.length; i += 1) {
     const sig = sigFiles[i]!;
-    virtualFiles.set(path.resolve(sig.sigFilePath), sig.content);
-    rootNames.push(path.resolve(sig.sigFilePath));
+    const sigPath = safeRealPath(sig.sigFilePath);
+    virtualFiles.set(sigPath, sig.content);
+    rootNames.push(sigPath);
 
-    const harnessPath = path.join(path.dirname(sig.sigFilePath), `__soundts_sig_equiv_${i}.ts`);
-    const implRel = `./${path.basename(sig.sourceFilePath)}`;
-    const sigRel = `./${path.basename(sig.sigFilePath)}`;
+    const harnessPath = path.join(path.dirname(sigPath), `__soundts_sig_equiv_${i}.ts`);
+    // R6: Bring the module's own imports + exported types into harness scope so constrained generic
+    // type aliases (`export type Box<T extends Base> = ...`) resolve cleanly without colliding with Impl/Sig.
+    const sigImports = sig.content.split("\n").filter((l) => l.startsWith("import "));
+    const exportedTypeNames = sig.exportedTypes.map((et) => et.name);
+    const localTypeImport = exportedTypeNames.length > 0
+      ? [`import type { ${exportedTypeNames.join(", ")} } from ${JSON.stringify(`./${path.basename(sig.sigFilePath)}`)};`]
+      : [];
     const lines: string[] = [
-      `import type * as Impl from ${JSON.stringify(implRel)};`,
-      `import type * as Sig from ${JSON.stringify(sigRel)};`,
-      `type CleanSig = Omit<typeof Sig, \`__External_\${string}\`>;`,
-      `export const _valImplToSig = (x: typeof Impl): CleanSig => x;`,
-      `export const _valSigToImpl = (x: CleanSig): typeof Impl => x;`,
+      ...sigImports,
+      ...localTypeImport,
+      `import type * as __SoundTsImpl from ${JSON.stringify(`./${path.basename(sig.sourceFilePath)}`)};`,
+      `import type * as __SoundTsSig from ${JSON.stringify(`./${path.basename(sig.sigFilePath)}`)};`,
+      `type __SoundTsCleanSig = Omit<typeof __SoundTsSig, \`__External_\${string}\`>;`,
+      `export const _valImplToSig = (x: typeof __SoundTsImpl): __SoundTsCleanSig => x;`,
+      `export const _valSigToImpl = (x: __SoundTsCleanSig): typeof __SoundTsImpl => x;`,
+      ...sig.exportedTypes.map((et, tIdx) => {
+        const ref = `${et.name}${et.typeParamArgs}`;
+        const aTy = `__SoundTsImpl.${ref}`, bTy = `__SoundTsSig.${ref}`;
+        return `export const _ty_${tIdx} = ${et.typeParamDecl}(a: ${aTy}, b: ${bTy}): readonly [${bTy}, ${aTy}] => [a, b];`;
+      }),
     ];
-    for (let tIdx = 0; tIdx < sig.exportedTypes.length; tIdx += 1) {
-      const et = sig.exportedTypes[tIdx]!;
-      const decl = et.typeParamDecl;
-      const args = et.typeParamArgs;
-      lines.push(
-        `export const _ty_${tIdx} = ${decl}(a: Impl.${et.name}${args}, b: Sig.${et.name}${args}): readonly [Sig.${et.name}${args}, Impl.${et.name}${args}] => [a, b];`,
-      );
-    }
     virtualFiles.set(harnessPath, lines.join("\n"));
     rootNames.push(harnessPath);
   }
 
-  const baseHost = ts.createCompilerHost(compilerOptions);
-  const host: ts.CompilerHost = {
-    ...baseHost,
-    fileExists(fileName) {
-      return virtualFiles.has(path.resolve(fileName)) || baseHost.fileExists(fileName);
-    },
-    readFile(fileName) {
-      return virtualFiles.get(path.resolve(fileName)) ?? baseHost.readFile(fileName);
-    },
-    getSourceFile(fileName, languageVersion, onError, shouldCreate) {
-      const v = virtualFiles.get(path.resolve(fileName));
-      if (v !== undefined) return ts.createSourceFile(fileName, v, languageVersion);
-      return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreate);
-    },
-    resolveModuleNameLiterals(moduleLiterals, containingFile, redirectedReference, options) {
-      return moduleLiterals.map((lit) => {
-        if (lit.text === "sound-ts") {
-          return {
-            resolvedModule: {
-              resolvedFileName: runtimePath,
-              extension: ts.Extension.Ts,
-              isExternalLibraryImport: false,
-            },
-          };
-        }
-        return ts.resolveModuleName(lit.text, containingFile, options, host, undefined, redirectedReference);
-      });
-    },
-  };
-
-  const prog = ts.createProgram(rootNames, compilerOptions, host);
+  const prog = createSoundTsProgram(rootNames, compilerOptions, virtualFiles, oldProgram);
   return formatTscDiagnostics(ts.getPreEmitDiagnostics(prog));
 }
 
@@ -146,35 +128,52 @@ export function runSoundTsCheck(
   options: CheckOptions = {},
 ): CheckRunResult {
   const compilerOptions: ts.CompilerOptions = options.compilerOptions ?? DEFAULT_COMPILER_OPTIONS;
-  const filesList = collectTsFiles(targets);
-  const { files, program } = dumpFiles(filesList, compilerOptions);
+  const { files, typeTable, program } = dumpFiles(collectTsFiles(targets), compilerOptions);
 
   const rawResp = invokeKernel<{
     readonly check?: { readonly res: CheckResponseIR };
     readonly error?: { readonly message: string };
-  }>({ check: { req: { files } } });
+  }>({ check: { req: { files, typeTable } } });
 
   if (rawResp.error) throw new Error(`Lean kernel error: ${rawResp.error.message}`);
   if (!rawResp.check) throw new Error("Unexpected response from Lean kernel");
 
   const res = rawResp.check.res;
   const kernelDiagnostics: DiagnosticIR[] = [...res.diagnostics];
-
   const tscDiags = formatTscDiagnostics(ts.getPreEmitDiagnostics(program));
-  if (res.ok && tscDiags.length === 0 && (options.verifySigTypes ?? true)) {
-    const equivDiags = verifySigEquivalenceInMemory(res.sigFiles, compilerOptions);
-    tscDiags.push(...equivDiags);
+
+  const allSigFiles: GeneratedSigIR[] = [];
+  if (res.ok && tscDiags.length === 0) {
+    const checker = program.getTypeChecker();
+    const sfByRealPath = new Map(program.getSourceFiles().map((s) => [safeRealPath(s.fileName), s]));
+    for (const ax of res.axioms) {
+      const sf = sfByRealPath.get(ax.filePath) ?? program.getSourceFile(ax.filePath);
+      if (!sf) {
+        kernelDiagnostics.push({
+          filePath: ax.filePath,
+          code: "SOUNDTS_SIG_GATE_MISSING_SOURCE",
+          message: `Unable to locate SourceFile for ${ax.filePath} during signature generation.`,
+          span: { line: 1, col: 1 },
+        });
+        continue;
+      }
+      const sig = emitSigFile(sf, checker, ax);
+      kernelDiagnostics.push(...verifySigGate(sf, sig, ax));
+      allSigFiles.push(sig);
+    }
+    if (kernelDiagnostics.length === 0 && (options.verifySigTypes ?? true)) {
+      tscDiags.push(...verifySigEquivalenceInMemory(allSigFiles, compilerOptions, program));
+    }
   }
 
-  const targetSigFiles = res.sigFiles.filter((s) => s.isTargetFile);
-  if (res.ok && tscDiags.length === 0) {
+  const targetSigFiles = allSigFiles.filter((s) => s.isTargetFile);
+  const targetAxioms = res.axioms.filter((a) => a.isTargetFile);
+  if (kernelDiagnostics.length === 0 && tscDiags.length === 0) {
     for (const sig of targetSigFiles) {
       if (options.writeSig) {
         fs.writeFileSync(sig.sigFilePath, sig.content, "utf8");
       } else if (options.checkSigDiff) {
-        const existing = fs.existsSync(sig.sigFilePath)
-          ? fs.readFileSync(sig.sigFilePath, "utf8")
-          : "";
+        const existing = fs.existsSync(sig.sigFilePath) ? fs.readFileSync(sig.sigFilePath, "utf8") : "";
         if (existing !== sig.content) {
           kernelDiagnostics.push({
             filePath: sig.sigFilePath,
@@ -192,7 +191,7 @@ export function runSoundTsCheck(
     kernelDiagnostics,
     tscDiagnostics: tscDiags,
     sigFiles: targetSigFiles,
-    axioms: res.axioms,
+    axioms: targetAxioms,
   };
 }
 
@@ -205,46 +204,42 @@ export function getGrammarReport(): string {
 }
 
 export function formatAxioms(mod: ModuleAxiomsIR, displayPath = mod.filePath): string {
-  const tStr =
-    mod.testingAxioms.length === 0 ? "none (trySeal / types only)" : mod.testingAxioms.join(", ");
-  const eStr = mod.externalAxioms.length === 0 ? "none" : mod.externalAxioms.join(", ");
-  const wStr = mod.mutantWaivers.length === 0 ? "none" : mod.mutantWaivers.join(", ");
+  const fmt = (xs: readonly string[], empty: string) => (xs.length === 0 ? empty : xs.join(", "));
   return [
     `Trusted assumptions (axioms) used by ${displayPath}:`,
     `  [P] ${mod.platform}`,
-    `  [T] ScopedPBTMutation: ${tStr}`,
-    `  [E] External: ${eStr}`,
-    `  [W] Mutant waivers: ${wStr}`,
+    `  [T] ScopedPBTMutation: ${fmt(mod.testingAxioms, "none (trySeal / types only)")}`,
+    `  [E] External: ${fmt(mod.externalAxioms, "none")}`,
+    `  [W] Mutant waivers: ${fmt(mod.mutantWaivers, "none")}`,
   ].join("\n");
 }
 
+function printErrors(result: CheckRunResult): void {
+  for (const d of result.kernelDiagnostics) {
+    console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
+  }
+  for (const d of result.tscDiagnostics) console.error(d);
+}
+
 function main(argv: readonly string[]): void {
-  const cmd = argv[0];
-  const rest = argv.slice(1);
+  const [cmd, ...rest] = argv;
+  const targets = rest.filter((a) => !a.startsWith("--"));
+  const paths = targets.length > 0 ? targets : ["."];
   if (cmd === "check") {
-    const writeSig = rest.includes("--write-sig");
-    const checkSigDiff = rest.includes("--check-sig");
-    const targets = rest.filter((a) => !a.startsWith("--"));
-    const result = runSoundTsCheck(targets.length > 0 ? targets : ["."], { writeSig, checkSigDiff });
-    for (const d of result.kernelDiagnostics) {
-      console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
-    }
-    for (const d of result.tscDiagnostics) console.error(d);
+    const result = runSoundTsCheck(paths, {
+      writeSig: rest.includes("--write-sig"),
+      checkSigDiff: rest.includes("--check-sig"),
+    });
+    printErrors(result);
     if (!result.ok) process.exit(1);
     console.log(`sound-ts check passed (${result.sigFiles.length} *.sound.ts module(s)).`);
   } else if (cmd === "axioms") {
-    const targets = rest.filter((a) => !a.startsWith("--"));
-    const result = runSoundTsCheck(targets.length > 0 ? targets : ["."]);
+    const result = runSoundTsCheck(paths);
     if (!result.ok) {
-      for (const d of result.kernelDiagnostics) {
-        console.error(`${d.filePath}:${d.span.line}:${d.span.col} [${d.code}] ${d.message}`);
-      }
-      for (const d of result.tscDiagnostics) console.error(d);
+      printErrors(result);
       process.exit(1);
     }
-    for (const ax of result.axioms) {
-      console.log(formatAxioms(ax, path.relative(process.cwd(), ax.filePath)));
-    }
+    for (const ax of result.axioms) console.log(formatAxioms(ax, path.relative(process.cwd(), ax.filePath)));
   } else if (cmd === "grammar") {
     console.log(getGrammarReport());
   } else {

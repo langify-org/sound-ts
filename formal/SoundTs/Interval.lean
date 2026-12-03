@@ -3,9 +3,6 @@
 
 Exact arbitrary-precision integer interval arithmetic for IEEE-754 53-bit safe integers
 (`±(2^53 - 1) = ±9007199254740991`).
-
-All interval endpoint computations run in Lean's arbitrary-precision `Int` (matching
-`bigint` in the TS checker), so the analyzer itself can never overflow.
 -/
 
 namespace SoundTs
@@ -26,14 +23,23 @@ def isSafeInt53Bool (n : Int) : Bool :=
 
 theorem isSafeInt53Bool_iff (n : Int) :
     isSafeInt53Bool n = true ↔ isSafeInt53 n := by
-  unfold isSafeInt53Bool isSafeInt53
-  simp
+  simp [isSafeInt53Bool, isSafeInt53]
 
 /-- Closed integer interval `[lo, hi]`. -/
 structure Interval where
   lo : Int
   hi : Int
   deriving Repr, DecidableEq
+
+/-- Mini-TS binary integer arithmetic operators (`+`, `-`, `*`; no `/`, `%`, `**`, bitwise). -/
+inductive ArithOp where
+  | add | sub | mul
+  deriving Repr, DecidableEq
+
+def ArithOp.eval : ArithOp → Int → Int → Int
+  | .add, x, y => x + y
+  | .sub, x, y => x - y
+  | .mul, x, y => x * y
 
 namespace Interval
 
@@ -47,8 +53,7 @@ def isValid53Bool (iv : Interval) : Bool :=
 
 theorem isValid53Bool_iff (iv : Interval) :
     iv.isValid53Bool = true ↔ iv.isValid53 := by
-  unfold isValid53Bool isValid53
-  simp
+  simp [isValid53Bool, isValid53]
 
 /-- Membership of an integer in a closed interval. -/
 def contains (iv : Interval) (n : Int) : Prop :=
@@ -64,40 +69,20 @@ def subBool (a b : Interval) : Bool :=
 
 theorem subBool_iff (a b : Interval) :
     a.subBool b = true ↔ a.sub b := by
-  unfold subBool sub
-  simp
+  simp [subBool, sub]
 
-/-- Any member of a valid 53-bit interval is itself a 53-bit safe integer. -/
 theorem contains_safe53 {iv : Interval} {n : Int}
     (hv : iv.isValid53) (hc : iv.contains n) : isSafeInt53 n := by
-  unfold isValid53 at hv
-  unfold contains at hc
-  unfold isSafeInt53
-  omega
+  unfold isValid53 at hv; unfold contains at hc; unfold isSafeInt53; omega
 
-/-- Sub-interval membership monotonicity. -/
 theorem sub_contains {a b : Interval} {n : Int}
     (hsub : a.sub b) (hc : a.contains n) : b.contains n := by
-  unfold sub at hsub
-  unfold contains at hc ⊢
-  omega
+  unfold sub at hsub; unfold contains at hc ⊢; omega
 
-/-- Singleton interval `[n, n]`. -/
-def singleton (n : Int) : Interval := ⟨n, n⟩
+def add (a b : Interval) : Interval := ⟨a.lo + b.lo, a.hi + b.hi⟩
+def subOp (a b : Interval) : Interval := ⟨a.lo - b.hi, a.hi - b.lo⟩
+def neg (a : Interval) : Interval := ⟨-a.hi, -a.lo⟩
 
-/-- Interval addition `[a.lo + b.lo, a.hi + b.hi]`. -/
-def add (a b : Interval) : Interval :=
-  ⟨a.lo + b.lo, a.hi + b.hi⟩
-
-/-- Interval subtraction `[a.lo - b.hi, a.hi - b.lo]`. -/
-def subOp (a b : Interval) : Interval :=
-  ⟨a.lo - b.hi, a.hi - b.lo⟩
-
-/-- Interval negation `[-a.hi, -a.lo]`. -/
-def neg (a : Interval) : Interval :=
-  ⟨-a.hi, -a.lo⟩
-
-/-- Exact arbitrary-precision interval multiplication over the 4 corner products. -/
 def mul (a b : Interval) : Interval :=
   let p1 := a.lo * b.lo
   let p2 := a.lo * b.hi
@@ -105,125 +90,95 @@ def mul (a b : Interval) : Interval :=
   let p4 := a.hi * b.hi
   ⟨min (min p1 p2) (min p3 p4), max (max p1 p2) (max p3 p4)⟩
 
-/-- Interval join (hull) for branches. -/
-def join (a b : Interval) : Interval :=
-  ⟨min a.lo b.lo, max a.hi b.hi⟩
-
-/-- Checked 53-bit addition: returns `some iv` iff `iv` is a valid 53-bit interval. -/
-def add53 (a b : Interval) : Option Interval :=
-  let r := add a b
+def checked53 (r : Interval) : Option Interval :=
   if r.isValid53Bool then some r else none
 
-/-- Checked 53-bit subtraction. -/
-def sub53 (a b : Interval) : Option Interval :=
-  let r := subOp a b
-  if r.isValid53Bool then some r else none
-
-/-- Checked 53-bit multiplication. -/
-def mul53 (a b : Interval) : Option Interval :=
-  let r := mul a b
-  if r.isValid53Bool then some r else none
-
-/-- Checked 53-bit negation. -/
-def neg53 (a : Interval) : Option Interval :=
-  let r := neg a
-  if r.isValid53Bool then some r else none
-
-theorem singleton_contains (n : Int) : (singleton n).contains n := by
-  simp only [singleton, contains]
-  omega
+def neg53 (a : Interval) : Option Interval := checked53 (neg a)
 
 theorem add_contains {a b : Interval} {x y : Int}
-    (hx : a.contains x) (hy : b.contains y) :
-    (add a b).contains (x + y) := by
-  simp only [contains, add] at hx hy ⊢
-  omega
+    (hx : a.contains x) (hy : b.contains y) : (add a b).contains (x + y) := by
+  simp only [contains, add] at hx hy ⊢; omega
 
 theorem subOp_contains {a b : Interval} {x y : Int}
-    (hx : a.contains x) (hy : b.contains y) :
-    (subOp a b).contains (x - y) := by
-  simp only [contains, subOp] at hx hy ⊢
-  omega
+    (hx : a.contains x) (hy : b.contains y) : (subOp a b).contains (x - y) := by
+  simp only [contains, subOp] at hx hy ⊢; omega
 
 theorem neg_contains {a : Interval} {x : Int}
-    (hx : a.contains x) :
-    (neg a).contains (-x) := by
-  simp only [contains, neg] at hx ⊢
-  omega
+    (hx : a.contains x) : (neg a).contains (-x) := by
+  simp only [contains, neg] at hx ⊢; omega
 
 private theorem mul_bound_one_var {x c d y : Int} (hy1 : c ≤ y) (hy2 : y ≤ d) :
     min (x * c) (x * d) ≤ x * y ∧ x * y ≤ max (x * c) (x * d) := by
   by_cases hx : 0 ≤ x
-  · have h1 : x * c ≤ x * y := Int.mul_le_mul_of_nonneg_left hy1 hx
-    have h2 : x * y ≤ x * d := Int.mul_le_mul_of_nonneg_left hy2 hx
-    constructor
-    · exact Int.le_trans (Int.min_le_left _ _) h1
-    · exact Int.le_trans h2 (Int.le_max_right _ _)
+  · exact ⟨Int.le_trans (Int.min_le_left _ _) (Int.mul_le_mul_of_nonneg_left hy1 hx),
+           Int.le_trans (Int.mul_le_mul_of_nonneg_left hy2 hx) (Int.le_max_right _ _)⟩
   · have hx' : x ≤ 0 := by omega
-    have h1 : x * d ≤ x * y := Int.mul_le_mul_of_nonpos_left hx' hy2
-    have h2 : x * y ≤ x * c := Int.mul_le_mul_of_nonpos_left hx' hy1
-    constructor
-    · exact Int.le_trans (Int.min_le_right _ _) h1
-    · exact Int.le_trans h2 (Int.le_max_left _ _)
+    exact ⟨Int.le_trans (Int.min_le_right _ _) (Int.mul_le_mul_of_nonpos_left hx' hy2),
+           Int.le_trans (Int.mul_le_mul_of_nonpos_left hx' hy1) (Int.le_max_left _ _)⟩
 
 private theorem mul_bound_left_var {a b x y : Int} (hx1 : a ≤ x) (hx2 : x ≤ b) :
     min (a * y) (b * y) ≤ x * y ∧ x * y ≤ max (a * y) (b * y) := by
-  have h := mul_bound_one_var (x := y) hx1 hx2
-  simpa [Int.mul_comm] using h
+  simpa [Int.mul_comm] using mul_bound_one_var (x := y) hx1 hx2
 
-/-- Fundamental theorem of arbitrary-precision interval multiplication:
-    for all `x ∈ a` and `y ∈ b`, `x * y ∈ mul a b`. -/
+/-- Fundamental theorem of arbitrary-precision interval multiplication. -/
 theorem mul_contains {a b : Interval} {x y : Int}
-    (hx : a.contains x) (hy : b.contains y) :
-    (mul a b).contains (x * y) := by
+    (hx : a.contains x) (hy : b.contains y) : (mul a b).contains (x * y) := by
   unfold contains at hx hy
   have h1 := mul_bound_one_var (x := x) hy.1 hy.2
   have hlo := mul_bound_left_var (y := b.lo) hx.1 hx.2
   have hhi := mul_bound_left_var (y := b.hi) hx.1 hx.2
   unfold contains mul
   constructor
-  · have hmin_lo : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ x * b.lo := by
-      have ha : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ a.lo * b.lo :=
-        Int.le_trans (Int.min_le_left _ _) (Int.min_le_left _ _)
-      have hb : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ a.hi * b.lo :=
-        Int.le_trans (Int.min_le_right _ _) (Int.min_le_left _ _)
-      exact Int.le_trans (Int.le_min.mpr ⟨ha, hb⟩) hlo.1
-    have hmin_hi : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ x * b.hi := by
-      have ha : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ a.lo * b.hi :=
-        Int.le_trans (Int.min_le_left _ _) (Int.min_le_right _ _)
-      have hb : min (min (a.lo * b.lo) (a.lo * b.hi)) (min (a.hi * b.lo) (a.hi * b.hi)) ≤ a.hi * b.hi :=
-        Int.le_trans (Int.min_le_right _ _) (Int.min_le_right _ _)
-      exact Int.le_trans (Int.le_min.mpr ⟨ha, hb⟩) hhi.1
-    exact Int.le_trans (Int.le_min.mpr ⟨hmin_lo, hmin_hi⟩) h1.1
-  · have hmax_lo : x * b.lo ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) := by
-      have ha : a.lo * b.lo ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) :=
-        Int.le_trans (Int.le_max_left _ _) (Int.le_max_left _ _)
-      have hb : a.hi * b.lo ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) :=
-        Int.le_trans (Int.le_max_left _ _) (Int.le_max_right _ _)
-      exact Int.le_trans hlo.2 (Int.max_le.mpr ⟨ha, hb⟩)
-    have hmax_hi : x * b.hi ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) := by
-      have ha : a.lo * b.hi ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) :=
-        Int.le_trans (Int.le_max_right _ _) (Int.le_max_left _ _)
-      have hb : a.hi * b.hi ≤ max (max (a.lo * b.lo) (a.lo * b.hi)) (max (a.hi * b.lo) (a.hi * b.hi)) :=
-        Int.le_trans (Int.le_max_right _ _) (Int.le_max_right _ _)
-      exact Int.le_trans hhi.2 (Int.max_le.mpr ⟨ha, hb⟩)
-    exact Int.le_trans h1.2 (Int.max_le.mpr ⟨hmax_lo, hmax_hi⟩)
+  · exact Int.le_trans (Int.le_min.mpr
+      ⟨Int.le_trans (Int.le_min.mpr
+        ⟨Int.le_trans (Int.min_le_left _ _) (Int.min_le_left _ _),
+         Int.le_trans (Int.min_le_right _ _) (Int.min_le_left _ _)⟩) hlo.1,
+       Int.le_trans (Int.le_min.mpr
+        ⟨Int.le_trans (Int.min_le_left _ _) (Int.min_le_right _ _),
+         Int.le_trans (Int.min_le_right _ _) (Int.min_le_right _ _)⟩) hhi.1⟩) h1.1
+  · exact Int.le_trans h1.2 (Int.max_le.mpr
+      ⟨Int.le_trans hlo.2 (Int.max_le.mpr
+        ⟨Int.le_trans (Int.le_max_left _ _) (Int.le_max_left _ _),
+         Int.le_trans (Int.le_max_left _ _) (Int.le_max_right _ _)⟩),
+       Int.le_trans hhi.2 (Int.max_le.mpr
+        ⟨Int.le_trans (Int.le_max_right _ _) (Int.le_max_left _ _),
+         Int.le_trans (Int.le_max_right _ _) (Int.le_max_right _ _)⟩)⟩)
 
-theorem join_contains_left {a b : Interval} {x : Int} (hx : a.contains x) :
-    (join a b).contains x := by
-  simp only [contains, join] at hx ⊢
-  omega
+theorem checked53_ok {r iv : Interval} (h : checked53 r = some iv) :
+    r = iv ∧ iv.isValid53 := by
+  unfold checked53 at h
+  split at h
+  · rename_i hv; injection h with heq; subst heq
+    exact ⟨rfl, (isValid53Bool_iff _).mp hv⟩
+  · cases h
 
-theorem join_contains_right {a b : Interval} {x : Int} (hx : b.contains x) :
-    (join a b).contains x := by
-  simp only [contains, join] at hx ⊢
-  omega
-
-theorem join_valid53 {a b : Interval} (ha : a.isValid53) (hb : b.isValid53) :
-    (join a b).isValid53 := by
-  simp only [isValid53, join] at ha hb ⊢
-  omega
+theorem neg53_sound {a iv : Interval} {x : Int}
+    (h : neg53 a = some iv) (hx : a.contains x) :
+    iv.contains (-x) ∧ isSafeInt53 (-x) := by
+  rcases checked53_ok h with ⟨heq, hval⟩
+  have hc : iv.contains (-x) := heq ▸ neg_contains hx
+  exact ⟨hc, contains_safe53 hval hc⟩
 
 end Interval
+
+def ArithOp.interval : ArithOp → Interval → Interval → Interval
+  | .add => Interval.add
+  | .sub => Interval.subOp
+  | .mul => Interval.mul
+
+def ArithOp.interval53 (op : ArithOp) (a b : Interval) : Option Interval :=
+  Interval.checked53 (op.interval a b)
+
+theorem ArithOp.interval53_sound {op : ArithOp} {a b iv : Interval} {x y : Int}
+    (h : op.interval53 a b = some iv) (hx : a.contains x) (hy : b.contains y) :
+    iv.contains (op.eval x y) ∧ isSafeInt53 (op.eval x y) := by
+  rcases Interval.checked53_ok h with ⟨heq, hval⟩
+  have hc : iv.contains (op.eval x y) := by
+    rw [← heq]
+    cases op with
+    | add => exact Interval.add_contains hx hy
+    | sub => exact Interval.subOp_contains hx hy
+    | mul => exact Interval.mul_contains hx hy
+  exact ⟨hc, Interval.contains_safe53 hval hc⟩
 
 end SoundTs

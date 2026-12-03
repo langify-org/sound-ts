@@ -1,151 +1,166 @@
 /-!
 # SoundTs.Kernel.MiniTsSpec
 
-Single declarative source of truth for the Mini-TS whitelist grammar.
-Both the Lean whitelist elaborator (`Elaborate.lean`) and `sound-ts grammar`
-read directly from the tables in this module, so adding a safe construct
-requires updating ONE place (plus its elaboration case and test).
+Single declarative source of truth for the Mini-TS whitelist grammar and typed operator/method
+specifications. Both `Elaborate.lean` and `sound-ts grammar` read directly from these tables.
 -/
 
 namespace SoundTs.Kernel
 
-/-- Allowed pure binary operators in Mini-TS (`ts.SyntaxKind` name → symbol).
-    Operators NOT in this list (`/`, `%`, `**`, bitwise, `==`, `!=`, `=`, `in`, etc.)
-    are automatically rejected (fail-closed). -/
-def allowedBinaryOps : List (String × String) :=
-  [ ("PlusToken", "+")
-  , ("MinusToken", "-")
-  , ("AsteriskToken", "*")
-  , ("EqualsEqualsEqualsToken", "===")
-  , ("ExclamationEqualsEqualsToken", "!==")
-  , ("LessThanToken", "<")
-  , ("LessThanEqualsToken", "<=")
-  , ("GreaterThanToken", ">")
-  , ("GreaterThanEqualsToken", ">=")
-  , ("AmpersandAmpersandToken", "&&")
-  , ("BarBarToken", "||")
+/-! ### 1. Typed Operator & Method Whitelist Specifications -/
+
+inductive BinOpRule where
+  | numStrOrBigInt -- `+`: both num, both str, or both bigint (blocks `"" + T` / `"" + obj`!)
+  | numOrBigInt    -- `-`, `*`, `<`, `<=`, `>`, `>=`: both num or both bigint
+  | boolOnly       -- `&&`, `||`: strict boolean on both sides
+  | eqRule         -- `===`, `!==`: no type params; both primEq or either nullish
+  deriving Repr, DecidableEq
+
+structure BinOpSpec where
+  syntaxKind : String
+  sym        : String
+  rule       : BinOpRule
+  deriving Repr, DecidableEq
+
+inductive UnOpRule where
+  | numOrBigInt -- unary `-`
+  | boolOnly    -- unary `!`
+  deriving Repr, DecidableEq
+
+structure UnOpSpec where
+  syntaxKind : String
+  sym        : String
+  rule       : UnOpRule
+  deriving Repr, DecidableEq
+
+structure MethodSpec where
+  name    : String
+  minArgs : Nat
+  maxArgs : Nat
+  boolRet : Bool := false -- Axiom 4: predicate callback must return strict `boolean`
+  deriving Repr, DecidableEq
+
+/-- Allowed pure binary operators in Mini-TS with mandatory type rules (drift impossible!). -/
+def allowedBinaryOps : List BinOpSpec :=
+  [ { syntaxKind := "PlusToken",                    sym := "+",   rule := .numStrOrBigInt }
+  , { syntaxKind := "MinusToken",                   sym := "-",   rule := .numOrBigInt }
+  , { syntaxKind := "AsteriskToken",                sym := "*",   rule := .numOrBigInt }
+  , { syntaxKind := "LessThanToken",                sym := "<",   rule := .numOrBigInt }
+  , { syntaxKind := "LessThanEqualsToken",          sym := "<=",  rule := .numOrBigInt }
+  , { syntaxKind := "GreaterThanToken",             sym := ">",   rule := .numOrBigInt }
+  , { syntaxKind := "GreaterThanEqualsToken",       sym := ">=",  rule := .numOrBigInt }
+  , { syntaxKind := "AmpersandAmpersandToken",      sym := "&&",  rule := .boolOnly }
+  , { syntaxKind := "BarBarToken",                  sym := "||",  rule := .boolOnly }
+  , { syntaxKind := "EqualsEqualsEqualsToken",      sym := "===", rule := .eqRule }
+  , { syntaxKind := "ExclamationEqualsEqualsToken", sym := "!==", rule := .eqRule }
   ]
 
-/-- Allowed pure prefix unary operators (`ts.SyntaxKind` name → symbol).
-    `++`, `--`, `typeof`, `delete`, `~`, unary `+` are automatically rejected. -/
-def allowedUnaryOps : List (String × String) :=
-  [ ("MinusToken", "-")
-  , ("ExclamationToken", "!")
+/-- Allowed pure prefix unary operators with mandatory type rules. -/
+def allowedUnaryOps : List UnOpSpec :=
+  [ { syntaxKind := "MinusToken",       sym := "-", rule := .numOrBigInt }
+  , { syntaxKind := "ExclamationToken", sym := "!", rule := .boolOnly }
   ]
 
-/-- Parametricity-safe pure methods on `readonly T[]` / `ReadonlyArray<T>`.
-    Notes:
-    - Methods are ONLY allowed in direct call position `arr.method(...)` (no method tear-off!).
-    - `reduce` / `reduceRight` MUST receive 2 arguments (explicit initial value, never throws on `[]`).
-    - `.with(...)` is excluded (throws `RangeError` on out-of-bounds index). -/
-def parametricArrayMethods : List String :=
-  [ "map", "filter", "reduce", "reduceRight", "every", "some", "find"
-  , "findIndex", "slice", "concat", "flatMap", "flat", "at", "toReversed"
+/-- Purely parametric, total methods on `readonly T[]` (direct call position ONLY).
+    `Array.isArray`-inspecting methods (`concat`, `flat`, `flatMap`) live in `Arr.*` pure helpers
+    (see `SoundTs.Layered.isArray_impossible_in_layer0`); partial/value-inspecting methods are excluded. -/
+def allowedArrayMethods : List MethodSpec :=
+  [ { name := "map",        minArgs := 1, maxArgs := 1 }
+  , { name := "filter",     minArgs := 1, maxArgs := 1, boolRet := true }
+  , { name := "every",      minArgs := 1, maxArgs := 1, boolRet := true }
+  , { name := "some",       minArgs := 1, maxArgs := 1, boolRet := true }
+  , { name := "find",       minArgs := 1, maxArgs := 1, boolRet := true }
+  , { name := "findIndex",  minArgs := 1, maxArgs := 1, boolRet := true }
+  , { name := "reduce",     minArgs := 2, maxArgs := 2 }
+  , { name := "slice",      minArgs := 0, maxArgs := 2 }
+  , { name := "at",         minArgs := 1, maxArgs := 1 }
+  , { name := "toReversed", minArgs := 0, maxArgs := 0 }
   ]
 
-/-- Pure array methods that inspect element equality/stringification/ordering:
-    - `includes`, `indexOf`, `join`: allowed ONLY when array element type has NO type parameter!
-    - `toSorted`: allowed ONLY with an explicit comparator `(a, b) => number` (1 argument)! -/
-def valueInspectingArrayMethods : List String :=
-  [ "includes", "indexOf", "join", "toSorted" ]
+/-- Pure total methods on `string` (direct call position ONLY). -/
+def allowedStringMethods : List MethodSpec :=
+  [ { name := "slice",       minArgs := 0, maxArgs := 2 }
+  , { name := "startsWith",  minArgs := 1, maxArgs := 2 }
+  , { name := "endsWith",    minArgs := 1, maxArgs := 2 }
+  , { name := "includes",    minArgs := 1, maxArgs := 2 }
+  , { name := "trim",        minArgs := 0, maxArgs := 0 }
+  , { name := "split",       minArgs := 1, maxArgs := 2 }
+  , { name := "toLowerCase", minArgs := 0, maxArgs := 0 }
+  , { name := "toUpperCase", minArgs := 0, maxArgs := 0 }
+  ]
 
-/-- All allowed array method names (union of parametric and value-inspecting tables). -/
-def allowedArrayMethods : List String :=
-  parametricArrayMethods ++ valueInspectingArrayMethods
+def allowedBuiltinProps : List String := ["length"]
 
-/-- Allowed pure methods on `string` (direct call position `str.method(...)` ONLY!). -/
-def allowedStringMethods : List String :=
-  [ "slice", "startsWith", "endsWith", "includes", "trim", "split", "toLowerCase", "toUpperCase" ]
-
-/-- Allowed pure properties on `readonly T[]` and `string`. -/
-def allowedBuiltinProps : List String :=
-  [ "length" ]
-
-/-- Prototype / reflection member names ALWAYS forbidden on property access (defense-in-depth
-    on top of `ownProps` whitelist, blocking `fn.constructor.call(...)` RCE and `Object.prototype` leaks). -/
 def forbiddenProtoProps : List String :=
   [ "constructor", "prototype", "__proto__", "call", "apply", "bind"
   , "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"
   ]
 
-/-- Allowed ambient global value identifiers in `*.sound.ts`.
-    EVERYTHING ELSE (`Object`, `Array`, `JSON`, `Math`, `Date`, `Proxy`, `Reflect`,
-    `eval`, `fetch`, `globalThis`, `console`, `process`, etc.) is rejected automatically
-    as unbound unless explicitly imported! -/
-def allowedAmbientValues : List String :=
-  [ "undefined" ]
+def allowedAmbientValues : List String := ["undefined"]
+def allowedAmbientTypes  : List String := ["ReadonlyArray", "Readonly"]
 
-/-- Allowed ambient global type identifiers in `*.sound.ts` (immutable types only).
-    `AbortSignal` (exposes `reason: any` and `throwIfAborted()`), `Array<T>`, `Map<K,V>`,
-    `Set<T>`, `ReadonlyMap`, `ReadonlySet`, `Object`, `Function`, `Record<K,V>` are all excluded. -/
-def allowedAmbientTypes : List String :=
-  [ "ReadonlyArray", "Readonly" ]
+def allowedPrimTypeKeywords : List String :=
+  ["StringKeyword", "NumberKeyword", "BooleanKeyword", "BigIntKeyword",
+   "UndefinedKeyword", "NullKeyword", "VoidKeyword", "NeverKeyword"]
 
-/-- Allowed `Effect.*` namespace members (5 core primitives + `ok`/`err`/`gen`). -/
 def allowedEffectMembers : List String :=
-  [ "pure", "ok", "err", "fold", "all", "race", "bracket", "gen" ]
+  ["pure", "ok", "err", "fold", "all", "race", "bracket", "gen"]
 
-/-- Allowed `Decode.*` namespace members (parametricity-safe declarative decoders).
-    Notice `runDecoder` is intentionally EXCLUDED (outer `.ts` entrypoints only). -/
 def allowedDecodeMembers : List String :=
-  [ "string", "number", "boolean", "undefined", "null", "literal"
-  , "array", "object", "union", "sealed", "parseJson"
-  ]
+  ["string", "number", "boolean", "undefined", "null", "literal", "array", "object", "union", "sealed", "parseJson"]
 
-/-- Allowed `sound-ts` runtime imports inside `*.sound.ts`.
-    Notice `runEffect`, `runEffectWithSignal`, `runDecoder`, and `inspectEffectTag` are
-    intentionally EXCLUDED (allowed only in outer `.ts` entrypoints/tests). -/
+def allowedArrMembers : List String :=
+  ["concat", "flatMap", "flat"]
+
 def allowedSoundTsValueImports : List String :=
-  [ "Sealed", "IntRange", "Effect", "Decode", "external", "law", "deepEqual", "repeat" ]
+  ["Sealed", "IntRange", "Effect", "Decode", "Arr", "external", "law", "deepEqual", "repeat"]
 
-/-- Allowed `sound-ts` type imports inside `*.sound.ts`. -/
 def allowedSoundTsTypeImports : List String :=
-  [ "Infer", "Effect", "Result", "ExitCase", "Decoder", "SealedValue", "IntRangeValue", "External" ]
+  ["Infer", "Effect", "Result", "ExitCase", "Decoder", "SealedValue", "OpaqueBrand", "IntRangeValue", "External"]
 
 /-- Maximum Cartesian-product cardinality for exhaustive finite-domain `law` verification (zero `[T]`). -/
 def finiteCardinalityLimit : Nat := 1024
 
 /-- Human- and AI-readable Mini-TS grammar report emitted by `sound-ts grammar`. -/
 def renderGrammarReport : String :=
-  let binOps := String.intercalate "  " (allowedBinaryOps.map (·.2))
-  let unOps := String.intercalate "  " (allowedUnaryOps.map (·.2))
-  let arrM := String.intercalate ", " allowedArrayMethods
-  let strM := String.intercalate ", " allowedStringMethods
-  let effM := String.intercalate ", " (allowedEffectMembers.map (fun m => s!"Effect.{m}"))
-  let decM := String.intercalate ", " (allowedDecodeMembers.map (fun m => s!"Decode.{m}"))
+  let binOps := String.intercalate "  " (allowedBinaryOps.map (·.sym))
+  let unOps  := String.intercalate "  " (allowedUnaryOps.map (·.sym))
+  let arrM   := String.intercalate ", " (allowedArrayMethods.map (·.name))
+  let strM   := String.intercalate ", " (allowedStringMethods.map (·.name))
+  let effM   := String.intercalate ", " (allowedEffectMembers.map (fun m => s!"Effect.{m}"))
+  let decM   := String.intercalate ", " (allowedDecodeMembers.map (fun m => s!"Decode.{m}"))
   let valImp := String.intercalate ", " allowedSoundTsValueImports
-  let tyImp := String.intercalate ", " allowedSoundTsTypeImports
-  let ambTy := String.intercalate ", " allowedAmbientTypes
+  let tyImp  := String.intercalate ", " allowedSoundTsTypeImports
+  let ambTy  := String.intercalate ", " allowedAmbientTypes
   String.intercalate "\n"
     [ "SoundTS Mini-TS Whitelist Grammar (generated from formal/SoundTs/Kernel/MiniTsSpec.lean):"
     , ""
-    , "  Imports (strict boundary whitelist):"
+    , "  Imports (strict one-way boundary whitelist):"
     , "    value imports: ONLY `sound-ts`, `*.sound.ts`, or `*.raw.ts` (usable ONLY as `external({ fn })`)"
     , "    type imports:  ONLY `sound-ts` or `*.sound.ts` (never `*.raw.ts` or `*.sig.ts`)"
-    , "    (named imports only; `export ... from` re-exports, npm, and `node:*` imports are forbidden)"
+    , "    (named imports only; `export ... from`, npm, and `node:*` imports are forbidden)"
     , ""
-    , "  Top-level declarations:"
-    , "    export type / type (acyclic — no recursive types), export interface / interface (readonly, no `?`),"
-    , "    function / export function (no overloads, no recursion, no optional/default params),"
-    , "    const / export const (no forward TDZ refs), export { ... },"
-    , "    Sealed(name, pred), Sealed.opaque(name), Sealed.withSeal(name, pred) (unique top-level names),"
-    , "    IntRange(name, min, max), external({ name, fn, decode, onError }), law(fn)"
+    , "  Top-level declarations (strict define-before-use lexical DAG — no recursion, cyclic types, or TDZ):"
+    , "    type / export type (no `interface`, no recursive types),"
+    , "    function / export function (no overloads, no recursion, no optional/default/rest params),"
+    , "    const / export const (simple identifier binding only; no `export { ... }`),"
+    , "    Sealed(name, pred?) (+ module-local `Sealed.seal(Brand, expr)`),"
+    , "    IntRange(name, min, max) (+ `IntRange.seal(Brand, expr)`), external({ name, fn, decode, onError }), law(fn)"
     , ""
     , "  Statements (inside functions & Effect.gen):"
-    , "    const x = expr (flat object destructuring on records, or fixed-tuple destructuring only),"
-    , "    if (bool) { ... } else { ... }, switch (...) { case ... }, return expr"
-    , "    (ALL loops, let/var, reassignment, throw, try/catch/finally, unused Effect rejected)"
+    , "    const x = expr (simple identifier only; no destructuring), if (bool) { ... } else { ... }, return expr"
+    , "    (ALL loops, switch/break, let/var, reassignment, throw, try/catch/finally, unused Effect rejected)"
     , ""
     , "  Expressions:"
-    , "    literals, identifiers (scoped whitelist), template literals (primitive interpolations only),"
+    , "    literals (no template literals `${...}`), identifiers (define-before-use scope),"
     , "    readonly object/array literals, declared property access (no prototype/reflection or method tear-off),"
     , "    array numeric index or fixed-tuple literal index, pure calls, arrow functions, ternary (bool ? t : f),"
     , "    yield* (inside Effect.gen only)"
-    , s!"    binary ops: {binOps} (`===`/`!==` forbidden on type params & objects; `&&`/`||`/`!` require boolean)"
+    , s!"    binary ops: {binOps} (`+` strictly same-type num/str/bigint; `===`/`!==` forbidden on type params & objects; `&&`/`||`/`!` require boolean)"
     , s!"    unary ops:  {unOps}"
     , ""
-    , "  Types (fail-closed acyclic whitelist):"
-    , "    boolean, string, number, bigint, undefined, void, never, unknown, literals,"
+    , "  Types (fail-closed define-before-use whitelist):"
+    , "    boolean, string, number, bigint, undefined, void, never, null, literals,"
     , "    unions (|), intersections (&), readonly T[], readonly [...], { readonly k: T } (no `?`),"
     , "    function types (x: A) => B (no method syntax, no `?`), typeof X, type references"
     , s!"    ambient types: {ambTy}"
@@ -155,7 +170,7 @@ def renderGrammarReport : String :=
     , s!"    sound-ts types:  {tyImp}"
     , s!"    Effect members:  {effM}"
     , s!"    Decode members:  {decM}"
-    , s!"    array methods:   {arrM} (`reduce`/`reduceRight` require 2 args; `toSorted` requires comparator)"
+    , s!"    array methods:   {arrM} (purely parametric total subset only)"
     , s!"    string methods:  {strM}"
     ]
 

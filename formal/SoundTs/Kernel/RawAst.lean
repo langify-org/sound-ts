@@ -3,131 +3,123 @@ import Lean.Data.Json
 /-!
 # SoundTs.Kernel.RawAst
 
-Generic, SoundTS-agnostic TypeScript AST + minimal `TypeChecker` fact JSON schema dumped by
-the thin `packages/sound-ts/src/bridge.ts` adapter.
+Minimal JSON wire schema and field accessors for TypeScript's mechanically dumped AST (`dumpNode`)
+and interned `typeTable` (`internType`) from `packages/sound-ts/src/bridge.ts`.
 
-The TypeScript bridge performs ZERO SoundTS policy decisions (NO finiteness calculation,
-NO forbidden-property lists, NO SoundTS brand-stripping): it walks every `ts.Node`
-uniformly with `ts.forEachChild` and attaches raw TypeScript `TypeChecker` facts.
-All syntax/type whitelisting, `RawTsNode → CoreExpr / CoreType` lowering, scope resolution,
-Cartesian-product finiteness, 53-bit forward interval proofs, `*.sig.ts` emission, and
-transitive `axioms` computation happen in Lean.
+`Elaborate.lean` walks raw `Json` AST nodes directly in ONE pass into 7-ctor `CoreTerm` /
+`CoreModule` — ZERO intermediate `Surf*` AST duplication!
 -/
 
 namespace SoundTs.Kernel
 
-open Lean (Json ToJson FromJson toJson fromJson?)
+open Lean (Json ToJson FromJson fromJson?)
 
-/-- Source location for diagnostics and Phase 3 mutant span targeting. -/
+/-- Source location for diagnostics and mutant span targeting. -/
 structure SpanIR where
   line : Nat := 1
   col  : Nat := 1
   deriving Repr, DecidableEq, ToJson, FromJson
 
-/-- Minimal TypeScript `TypeChecker` facts attached mechanically by `bridge.ts`. -/
+/-- Raw property fact mechanically extracted from a `ts.Type` object property (zero SoundTS policy). -/
+structure RawTsProp where
+  name           : String
+  tyId           : Nat
+  isMutable      : Bool := false
+  fromRuntime    : Bool := false
+  fromDefaultLib : Bool := false
+  deriving Repr, DecidableEq, FromJson
+
+/-- Mechanically interned `ts.Type` node stored once per unique `ts.Type` in `CheckRequestIR.typeTable`.
+    Decoded once into unified `MiniTy` in `TsType.lean`. -/
+inductive RawTsType where
+  | prim    (kind : String)
+  | numLit  (text : String)
+  | strLit  (text : String)
+  | boolLit (val : Bool)
+  | tparam  (baseId : Option Nat := none)
+  | union   (members : List Nat)
+  | inter   (members : List Nat)
+  | tuple   (isReadonly : Bool) (isFixed : Bool) (elems : List Nat)
+  | array   (isReadonly : Bool) (elemId : Nat)
+  | fn      (sigs : List (List Nat × Nat))
+  | record  (origin : String) (symName : String) (typeArgs : List Nat) (props : List RawTsProp)
+  | other
+  deriving Repr, DecidableEq, FromJson
+
+instance : Inhabited RawTsType := ⟨.other⟩
+
+/-- Minimal per-node `TypeChecker` reference pointing into `CheckRequestIR.typeTable`. -/
 structure RawTypeMeta where
-  typeText          : String := ""
-  isArray           : Bool := false       -- ALL union branches are array/tuple
-  hasArrayLike      : Bool := false       -- ANY union branch is array/tuple
-  isMutableArray    : Bool := false       -- inferred mutable `T[]` (not `ReadonlyArray`)
-  isTuple           : Bool := false       -- fixed-length non-rest tuple
-  tupleLen          : Option Nat := none  -- exact length when `isTuple` is true
-  elemHasTypeParam  : Bool := false       -- array element type contains a type parameter
-  isString          : Bool := false       -- ALL union branches are string-like
-  hasStringLike     : Bool := false       -- ANY union branch is string-like
-  isNumber          : Bool := false       -- ALL union branches are number-like
-  isBoolean         : Bool := false       -- ALL union branches are boolean-like
-  isTemplateSafe    : Bool := false       -- ALL union branches are string | number | boolean (no type params)
-  isPrimitiveEq     : Bool := false       -- safe primitive for `===`/`!==`
-  isUndefinedOrNull : Bool := false       -- literal `undefined` or `null` type
-  hasTypeParam      : Bool := false       -- contains a type parameter (recursive through arrays/tuples/objects)
-  isEffect          : Bool := false       -- is or contains `sound-ts` `Effect` (verified against runtime path)
-  ownProps          : List String := []   -- declared own properties on record/interface/union/intersection types
-  rangeBounds       : Option (Int × Int) := none   -- from `IntRangeValue` `[RANGE_META]`
-  brandBounds       : Option (Int × Int) := none   -- from `IntRangeBrand` `{ min, max }`
-  soundTsSymbol     : String := ""        -- canonical symbol name if originating from `sound-ts`
-  deriving Repr, DecidableEq, ToJson, FromJson
+  tyId          : Nat := 0
+  ctxTyId       : Option Nat := none
+  typeText      : String := ""
+  soundTsSymbol : String := ""
+  callArgPairs  : List (Nat × Nat) := []
+  deriving Repr, DecidableEq, FromJson
 
-/-- Generic TypeScript AST node dumped mechanically by `ts.forEachChild`. -/
-inductive RawTsNode where
-  | mk
-      (kind               : String)
-      (text               : String)
-      (line               : Nat)
-      (col                : Nat)
-      (flags              : List String)
-      (op                 : String)
-      (resolvedImport     : String)
-      (resolvedImportKind : String)
-      (typeMeta           : Option RawTypeMeta)
-      (children           : List RawTsNode)
-  deriving Repr
+/-- Raw JSON AST accessors shared directly by `Elaborate.lean`. -/
+def jField? (j : Json) (k : String) : Option Json :=
+  match j.getObjVal? k with
+  | .ok .null => none
+  | .ok v     => some v
+  | .error _  => none
 
-def RawTsNode.kind : RawTsNode → String | .mk k _ _ _ _ _ _ _ _ _ => k
-def RawTsNode.text : RawTsNode → String | .mk _ t _ _ _ _ _ _ _ _ => t
-def RawTsNode.line : RawTsNode → Nat | .mk _ _ l _ _ _ _ _ _ _ => l
-def RawTsNode.col : RawTsNode → Nat | .mk _ _ _ c _ _ _ _ _ _ => c
-def RawTsNode.flags : RawTsNode → List String | .mk _ _ _ _ fl _ _ _ _ _ => fl
-def RawTsNode.op : RawTsNode → String | .mk _ _ _ _ _ op _ _ _ _ => op
-def RawTsNode.resolvedImport : RawTsNode → String | .mk _ _ _ _ _ _ ri _ _ _ => ri
-def RawTsNode.resolvedImportKind : RawTsNode → String | .mk _ _ _ _ _ _ _ rik _ _ => rik
-def RawTsNode.typeMeta : RawTsNode → Option RawTypeMeta | .mk _ _ _ _ _ _ _ _ tm _ => tm
-def RawTsNode.children : RawTsNode → List RawTsNode | .mk _ _ _ _ _ _ _ _ _ ch => ch
-def RawTsNode.span (n : RawTsNode) : SpanIR := { line := n.line, col := n.col }
-def RawTsNode.hasFlag (n : RawTsNode) (f : String) : Bool := n.flags.any (· == f)
+def jStr (j : Json) (k : String) : String :=
+  match jField? j k with | some (.str s) => s | _ => ""
 
-mutual
-  def encodeRawTsNode : RawTsNode → Json
-    | .mk k t l c fl op ri rik tm ch =>
-        Json.mkObj
-          [ ("kind", Lean.toJson k)
-          , ("text", Lean.toJson t)
-          , ("line", Lean.toJson l)
-          , ("col", Lean.toJson c)
-          , ("flags", Lean.toJson fl)
-          , ("op", Lean.toJson op)
-          , ("resolvedImport", Lean.toJson ri)
-          , ("resolvedImportKind", Lean.toJson rik)
-          , ("typeMeta", Lean.toJson tm)
-          , ("children", Json.arr (encodeRawTsNodeList ch).toArray)
-          ]
+def jBool (j : Json) (k : String) : Bool :=
+  match jField? j k with | some (.bool b) => b | _ => false
 
-  def encodeRawTsNodeList : List RawTsNode → List Json
-    | [] => []
-    | x :: xs => encodeRawTsNode x :: encodeRawTsNodeList xs
-end
+def jArr (j : Json) (k : String) : List Json :=
+  match jField? j k with | some (.arr xs) => xs.toList | _ => []
 
-instance : ToJson RawTsNode := ⟨encodeRawTsNode⟩
+def jHas (j : Json) (k : String) : Bool := (jField? j k).isSome
+def jKind (j : Json) : String := jStr j "kind"
 
-private partial def decodeRawTsNode (j : Json) : Except String RawTsNode := do
-  let kind ← j.getObjValAs? String "kind"
-  let text := (j.getObjValAs? String "text").toOption.getD ""
-  let line := (j.getObjValAs? Nat "line").toOption.getD 1
-  let col := (j.getObjValAs? Nat "col").toOption.getD 1
-  let flags := (j.getObjValAs? (List String) "flags").toOption.getD []
-  let op := (j.getObjValAs? String "op").toOption.getD ""
-  let ri := (j.getObjValAs? String "resolvedImport").toOption.getD ""
-  let rik := (j.getObjValAs? String "resolvedImportKind").toOption.getD ""
-  let tm : Option RawTypeMeta :=
-    match j.getObjVal? "typeMeta" with
-    | .ok Json.null => none
-    | .ok tj => (fromJson? (α := RawTypeMeta) tj).toOption
-    | .error _ => none
-  let ch ← match j.getObjValAs? (Array Json) "children" with
-    | .ok arr => arr.toList.mapM decodeRawTsNode
-    | .error _ => pure []
-  return .mk kind text line col flags op ri rik tm ch
+def jSpan (j : Json) : SpanIR :=
+  match jField? j "span" with
+  | some sj => match fromJson? (α := SpanIR) sj with | .ok sp => sp | .error _ => {}
+  | none    => {}
 
-instance : FromJson RawTsNode := ⟨decodeRawTsNode⟩
+def jMeta (j : Json) : Option RawTypeMeta :=
+  (jField? j "tm").bind fun mj => match fromJson? (α := RawTypeMeta) mj with | .ok m => some m | .error _ => none
 
-/-- Single TypeScript source file dumped by `bridge.ts`. -/
+def jMods (j : Json) : List String :=
+  (jArr j "modifiers").map fun m =>
+    let k := jKind m
+    let base := if k.endsWith "Keyword" then (k.dropEnd 7).toString else k
+    base.toLower
+
+def jStrArr (j : Json) (k : String) : List String :=
+  (jArr j k).filterMap fun | .str s => some s | _ => none
+
+def jInstPairs (j : Json) : List (Nat × Nat) :=
+  match jField? j "instPairs" with
+  | some pj => match fromJson? (α := List (Nat × Nat)) pj with | .ok ps => ps | .error _ => []
+  | none    => []
+
+def jIdentText? (j : Json) : Option String :=
+  if jKind j == "Identifier" then some (jStr j "text") else none
+
+def jStaticKey? (n : Json) : Option String :=
+  match jKind n with
+  | "Identifier" | "StringLiteral" | "NumericLiteral" | "NoSubstitutionTemplateLiteral" => some (jStr n "text")
+  | _ => none
+
 structure RawTsFile where
   filePath     : String
-  sigFilePath  : String := ""
   isSoundFile  : Bool
   isTargetFile : Bool := true
   waivers      : List String := []
-  root         : RawTsNode
-  deriving Repr, ToJson, FromJson
+  items        : List Json
+
+instance : FromJson RawTsFile where
+  fromJson? j := do
+    let filePath     ← j.getObjValAs? String "filePath"
+    let isSoundFile  ← j.getObjValAs? Bool "isSoundFile"
+    let isTargetFile := match j.getObjValAs? Bool "isTargetFile" with | .ok b => b | .error _ => true
+    let waivers      := jStrArr j "waivers"
+    let rawItems     ← j.getObjValAs? (Array Json) "items"
+    pure { filePath, isSoundFile, isTargetFile, waivers, items := rawItems.toList }
 
 end SoundTs.Kernel
