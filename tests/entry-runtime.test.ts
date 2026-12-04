@@ -1,208 +1,119 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Sealed, Secret, Shape, boundary, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, boundary, type Infer } from "sound-ts";
 
-const AdminUser = Sealed(
-  "AdminUser",
-  Shape.record({ role: Shape.str, name: Shape.str }),
-  (u): boolean => u.role === "admin" && u.name !== "",
-);
+const AdminUser = Brand("AdminUser", Shape.record({ role: Shape.str, name: Shape.str }));
 type AdminUser = Infer<typeof AdminUser>;
 
-const AuthorizedTask = Sealed(
-  "AuthorizedTask",
-  Shape.record({ assignee: Shape.brand(AdminUser), title: Shape.str }),
-  (t): boolean => t.assignee.role === "admin" && t.title !== "",
-);
-type AuthorizedTask = Infer<typeof AuthorizedTask>;
+const NonEmptyName = Brand("NonEmptyName", Shape.str);
+type NonEmptyName = Infer<typeof NonEmptyName>;
 
-// Notice zero duplicate parameter type annotations — TypeScript infers (task: AuthorizedTask, prefix: string) from Shape tuple!
-const runTask = boundary(
-  [Shape.brand(AuthorizedTask), Shape.str],
-  (task, prefix): string => `${prefix}:${task.assignee.name}:${task.title}`,
-);
+const OtherName = Brand("OtherName", Shape.str);
+type OtherName = Infer<typeof OtherName>;
 
-const echoTask = boundary(
-  [Shape.brand(AuthorizedTask)],
-  (task): AuthorizedTask => task,
-);
+const UserId = Opaque("UserId", Shape.str);
+type UserId = Infer<typeof UserId>;
 
-const optBoundary = boundary(
-  [Shape.opt(Shape.str), Shape.big],
-  (label, count): { readonly label: string | undefined; readonly count: bigint } => ({
+const OrderId = Opaque("OrderId", Shape.str);
+type OrderId = Infer<typeof OrderId>;
+
+const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+type Money = Infer<typeof Money>;
+
+const ApiKey = Secret("ApiKey", Shape.str);
+type ApiKey = Infer<typeof ApiKey>;
+
+const DbToken = Secret("DbToken", Shape.str);
+type DbToken = Infer<typeof DbToken>;
+
+const handleUser = boundary(
+  [Shape.record({ role: Shape.str, name: Shape.str }), Shape.opt(Shape.str)],
+  (raw, label): { readonly admin: AdminUser; readonly label: string | undefined } => ({
+    admin: AdminUser.wrap(raw),
     label,
-    count: count + 1n,
   }),
 );
 
-describe("SoundTS v0.1 Stateless Runtime Boundary & Shape Hardening", () => {
-  it("accepts valid branded arguments and enforces contract via stateless re-validation", () => {
-    const admin = AdminUser.trySeal({ role: "admin", name: "alice" });
-    assert.ok(admin !== undefined);
-    const task = AuthorizedTask.trySeal({ assignee: admin, title: "deploy" });
-    assert.ok(task !== undefined);
-    assert.equal(runTask(task, "RUN"), "RUN:alice:deploy");
+describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
+  it("supports erased Brand (owner, all) with transparent carrier access and nominal spread protection", () => {
+    const admin = AdminUser.wrap({ role: "admin", name: "alice" });
+    assert.equal(admin.role, "admin");
+    assert.equal(admin.name, "alice");
 
-    const optRes = optBoundary(undefined, 41n);
-    assert.deepEqual(optRes, { label: undefined, count: 42n });
-    assert.ok(Object.isFrozen(optRes));
-  });
+    const plain: { readonly role: string; readonly name: string } = admin;
+    assert.equal(plain.name, "alice");
 
-  it("defeats outer forgery via direct Brand.seal, fake duplicate Sealed, and `as any` casts", () => {
-    // Attack 1: Outer unchecked JS/TS calls AdminUser.seal directly with a guest record
-    const forgedAdmin = AdminUser.seal({ role: "guest", name: "mallory" });
-    const forgedTask = AuthorizedTask.seal({ assignee: forgedAdmin, title: "pwn" });
-    assert.throws(() => runTask(forgedTask, "RUN"), TypeError);
-
-    // Attack 2: Outer creates a fake Sealed with the same tag name and permissive predicate
-    const FakeAdmin = Sealed(
-      "AdminUser",
-      Shape.record({ role: Shape.str, name: Shape.str }),
-      (): boolean => true,
-    );
-    const fakeAdminVal = FakeAdmin.trySeal({ role: "guest", name: "mallory" });
-    assert.ok(fakeAdminVal !== undefined);
-    assert.throws(
-      () => runTask({ assignee: fakeAdminVal, title: "pwn" } as unknown as AuthorizedTask, "RUN"),
-      TypeError,
-    );
-
-    // Attack 3: Raw untyped object / null / wrong arity / extra key
-    assert.throws(
-      () => runTask({ assignee: { role: "guest", name: "bob" }, title: "x" } as unknown as AuthorizedTask, "RUN"),
-      TypeError,
-    );
-    assert.throws(() => (runTask as (...a: unknown[]) => unknown)(null, "RUN"), TypeError);
-    assert.throws(() => (runTask as (...a: unknown[]) => unknown)(), TypeError);
-    assert.throws(
-      () =>
-        runTask(
-          { assignee: { role: "admin", name: "alice", extra: "bad" }, title: "x" } as unknown as AuthorizedTask,
-          "RUN",
-        ),
-      TypeError,
-    );
-  });
-
-  it("deep-clones and deep-freezes boundary return values (closes M4 mutable aliasing)", () => {
-    // Even if inner function constructs a fresh mutable nested record, boundary deep-freezes it!
-    const makeMutable = boundary([Shape.str], (name) => {
-      const inner = { role: "admin", name };
-      return Object.freeze({ assignee: inner, title: "shallow-outer" });
-    });
-    const returned = makeMutable("alice");
-    assert.ok(Object.isFrozen(returned));
-    assert.ok(Object.isFrozen(returned.assignee));
-    assert.throws(() => {
-      (returned.assignee as { role: string }).role = "guest";
-    }, TypeError);
-
-    // And echoTask returns a deep-frozen copy
-    const admin = AdminUser.trySeal({ role: "admin", name: "alice" })!;
-    const task = AuthorizedTask.trySeal({ assignee: admin, title: "deploy" })!;
-    const out = echoTask(task);
-    assert.ok(Object.isFrozen(out));
-    assert.ok(Object.isFrozen(out.assignee));
-  });
-
-  it("hardens trySeal against lone surrogates, getters, Proxy traps, cycles, symbols, prototypes", () => {
-    // Lone UTF-16 surrogate
-    assert.equal(AdminUser.trySeal({ role: "admin", name: "\uD800" }), undefined);
-
-    // Getter TOCTOU trap
-    let calls = 0;
-    const getterTrap = {
-      get role(): string {
-        calls += 1;
-        return calls === 1 ? "admin" : "guest";
-      },
-      name: "alice",
-    };
-    assert.equal(AdminUser.trySeal(getterTrap), undefined);
-
-    // Proxy returning different values on repeated get (defeated by data-descriptor check + clone-before-pred)
-    let flip = false;
-    const proxyTrap = new Proxy(
-      { role: "admin", name: "alice" },
-      {
-        getOwnPropertyDescriptor(target, prop) {
-          if (prop === "role") {
-            flip = !flip;
-            return { value: flip ? "admin" : "guest", enumerable: true, writable: true, configurable: true };
-          }
-          return Reflect.getOwnPropertyDescriptor(target, prop);
-        },
-      },
-    );
-    const sealedProxy = AdminUser.trySeal(proxyTrap);
-    if (sealedProxy !== undefined) {
-      // Because it was cloned & frozen before pred ran, repeated reads are invariant!
-      assert.equal(sealedProxy.role, "admin");
-      assert.equal(sealedProxy.role, "admin");
-      assert.ok(Object.isFrozen(sealedProxy));
-    }
-
-    // Cyclic object
-    const cyclic: Record<string, unknown> = { role: "admin" };
-    cyclic["name"] = cyclic;
-    assert.equal(AdminUser.trySeal(cyclic), undefined);
-
-    // Hidden symbol property
-    const withSym = { role: "admin", name: "alice", [Symbol("secret")]: 1 };
-    assert.equal(AdminUser.trySeal(withSym), undefined);
-
-    // Non-plain prototype
-    class FakeUser {
-      role = "admin";
-      name = "alice";
-    }
-    assert.equal(AdminUser.trySeal(new FakeUser()), undefined);
-
-    // Excess key and missing key
-    assert.equal(AdminUser.trySeal({ role: "admin", name: "alice", extra: 1 }), undefined);
-    assert.equal(AdminUser.trySeal({ role: "admin" }), undefined);
-
-    // Shape construction guards
-    assert.throws(() => Shape.opt(Shape.opt(Shape.str)), TypeError);
-    assert.throws(() => Sealed("BadOpt", Shape.opt(Shape.str), () => true), TypeError);
-    assert.throws(
-      () => Shape.record(Object.defineProperty({}, "__proto__", { value: Shape.str, enumerable: true })),
-      TypeError,
-    );
-  });
-
-  it("enforces TypeScript nominal spread prevention at compile time", () => {
-    const admin = AdminUser.trySeal({ role: "admin", name: "alice" });
-    assert.ok(admin !== undefined);
-    const acceptAdmin = (u: AdminUser): string => u.name;
-    assert.equal(acceptAdmin(admin), "alice");
+    const tagged = NonEmptyName.wrap("alice");
+    assert.equal(typeof tagged, "string");
+    assert.equal(tagged + "!", "alice!");
+    const rawStr: string = tagged;
+    assert.equal(rawStr, "alice");
 
     const spreadObj = { ...admin };
-    // @ts-expect-error Spread strips SealedNominalMarker and must NOT satisfy AdminUser
+    // @ts-expect-error Spread strips BrandNominalMarker and must NOT satisfy AdminUser
     const _forged1: AdminUser = spreadObj;
     // @ts-expect-error Raw structural object must NOT satisfy AdminUser
     const _forged2: AdminUser = { role: "admin", name: "alice" };
+    // @ts-expect-error Raw string must NOT satisfy NonEmptyName
+    const _forged3: NonEmptyName = "alice";
+    // @ts-expect-error Distinct Brand tags must NOT be interchangeable
+    const _forged4: OtherName = tagged;
     void _forged1;
     void _forged2;
+    void _forged3;
+    void _forged4;
   });
 
-  it("supports erased Reader-Free Secret with opaque TS phantom type and outer conceal/reveal", () => {
-    const ApiKey = Secret("ApiKey", Shape.str);
-    type ApiKey = Infer<typeof ApiKey>;
-    const DbToken = Secret("DbToken", Shape.str);
-    type DbToken = Infer<typeof DbToken>;
+  it("supports erased Opaque (owner, owner) blocking cross-tag and carrier ops without .unwrap", () => {
+    const uid = UserId.wrap("u-100");
+    const oid = OrderId.wrap("o-200");
+    const money = Money.wrap({ cents: 500n });
 
+    // Completely erased at runtime
+    assert.equal(typeof uid, "string");
+    assert.equal(UserId.unwrap(uid), "u-100");
+    assert.equal(OrderId.unwrap(oid), "o-200");
+    assert.equal(Money.unwrap(money).cents, 500n);
+
+    // Compile-time opacity checks on UserId, OrderId, and record-backed Money
+    // @ts-expect-error OpaqueValue<"UserId", string> must NOT be assignable to string
+    const _leakedStr: string = uid;
+    // @ts-expect-error Raw string must NOT be assignable to UserId without .wrap
+    const _rawUid: UserId = "u-100";
+    // @ts-expect-error UserId and OrderId must NOT be interchangeable
+    const _wrongId: OrderId = uid;
+    // @ts-expect-error OrderId.unwrap must reject UserId
+    const _wrongUnwrap = OrderId.unwrap(uid);
+    // @ts-expect-error Operator '+' cannot inspect Opaque UserId without .unwrap
+    const _concat = uid + "x";
+    // @ts-expect-error Comparing UserId === OrderId is rejected by TypeScript
+    const _crossEq = uid === oid;
+    // @ts-expect-error Comparing UserId to carrier string literal is rejected
+    const _litEq = uid === "u-100";
+    // @ts-expect-error Template literal cannot implicitly stringify Opaque UserId
+    const _tmpl = `id:${uid}`;
+    // @ts-expect-error Direct property access on record-backed Opaque requires .unwrap
+    const _cents = money.cents;
+    void _leakedStr;
+    void _rawUid;
+    void _wrongId;
+    void _wrongUnwrap;
+    void _concat;
+    void _crossEq;
+    void _litEq;
+    void _tmpl;
+    void _cents;
+  });
+
+  it("supports erased Reader-Free Secret (none, none) with opaque TS phantom type and outer conceal/reveal", () => {
     const concealed = ApiKey.conceal("sk-live-12345");
     assert.equal(ApiKey.reveal(concealed), "sk-live-12345");
-    // Completely erased at runtime: raw primitive string with zero wrapper object
     assert.equal(typeof concealed, "string");
 
-    // Boundary validates carrier primitive and preserves secret pass-through
     const passSecret = boundary([Shape.secret(ApiKey)], (k): ApiKey => k);
     const out = passSecret(concealed);
     assert.equal(ApiKey.reveal(out), "sk-live-12345");
 
-    // Runtime guards on conceal, Secret, Shape.secret, and boundary
     assert.throws(() => ApiKey.conceal("\uD800"), TypeError);
     assert.throws(() => ApiKey.conceal(123 as unknown as string), TypeError);
     assert.throws(() => passSecret(123 as unknown as ApiKey), TypeError);
@@ -211,7 +122,6 @@ describe("SoundTS v0.1 Stateless Runtime Boundary & Shape Hardening", () => {
     assert.throws(() => Secret("BadOpt", Shape.opt(Shape.str) as unknown as Shape<string>), TypeError);
     assert.throws(() => Shape.secret({} as unknown as typeof ApiKey), TypeError);
 
-    // Compile-time opacity checks: SecretValue is NOT assignable to its carrier or another Secret
     // @ts-expect-error SecretValue<"ApiKey", string> must NOT be assignable to string
     const _leakedStr: string = concealed;
     // @ts-expect-error Raw string must NOT be assignable to ApiKey without conceal
@@ -230,5 +140,63 @@ describe("SoundTS v0.1 Stateless Runtime Boundary & Shape Hardening", () => {
     void _concat;
     void _tmpl;
     void _cmp;
+  });
+
+  it("validates, deep-clones, and deep-freezes boundary arguments and return values against host hazards", () => {
+    const res = handleUser({ role: "admin", name: "alice" }, undefined);
+    assert.deepEqual(res, { admin: { role: "admin", name: "alice" }, label: undefined });
+    assert.ok(Object.isFrozen(res));
+    assert.ok(Object.isFrozen(res.admin));
+    assert.throws(() => {
+      (res.admin as { role: string }).role = "guest";
+    }, TypeError);
+
+    // Deep-freezes nested mutable records returned from inside boundary
+    const makeMutable = boundary([Shape.str], (name) => {
+      const inner = { cents: 42n, label: name };
+      return Object.freeze({ box: inner });
+    });
+    const ret = makeMutable("alice");
+    assert.ok(Object.isFrozen(ret));
+    assert.ok(Object.isFrozen(ret.box));
+
+    // Rejects wrong arity, null, extra/missing keys, wrong types, lone surrogates, getters, cycles, symbols, prototypes
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(null, undefined), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)({ role: "admin", name: "a", extra: 1 }, undefined), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)({ role: "admin" }, undefined), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)({ role: "admin", name: 123n }, undefined), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)({ role: "admin", name: "\uD800" }, undefined), TypeError);
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)({ role: "admin", name: "a" }, null), TypeError);
+
+    const getterTrap = {
+      get role(): string {
+        return "admin";
+      },
+      name: "alice",
+    };
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(getterTrap, undefined), TypeError);
+
+    const cyclic: Record<string, unknown> = { role: "admin" };
+    cyclic["name"] = cyclic;
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(cyclic, undefined), TypeError);
+
+    const withSym = { role: "admin", name: "alice", [Symbol("s")]: 1 };
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(withSym, undefined), TypeError);
+
+    class FakeUser {
+      role = "admin";
+      name = "alice";
+    }
+    assert.throws(() => (handleUser as (...a: unknown[]) => unknown)(new FakeUser(), undefined), TypeError);
+
+    // Descriptor construction guards
+    assert.throws(() => Shape.opt(Shape.opt(Shape.str)), TypeError);
+    assert.throws(() => Brand("BadOpt", Shape.opt(Shape.str)), TypeError);
+    assert.throws(() => Opaque("BadOpt", Shape.opt(Shape.str)), TypeError);
+    assert.throws(
+      () => Shape.record(Object.defineProperty({}, "__proto__", { value: Shape.str, enumerable: true })),
+      TypeError,
+    );
   });
 });

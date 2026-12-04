@@ -3,7 +3,7 @@ import SoundTs.Model.Types
 import SoundTs.Model.Project
 import SoundTs.Model.Cert
 import SoundTs.Ts.Cst
-import SoundTs.Frontend.SafeIr
+import SoundTs.Frontend.Ir
 import SoundTs.Frontend.Extract
 import SoundTs.Frontend.Elaborate
 import SoundTs.Cli.Manifest

@@ -9,10 +9,8 @@ import SoundTs.Cli.Oracle
   SoundTs/Cli/Main.lean (`sound-ts-kernel` CLI Binary)
   =====================================================
   JSON-over-stdin/stdout kernel executing:
-  - `check`: `decodeTsProjectSnapshot` → `extractProject` → `checkProject` + manifest report (`verifiedProject_sound`).
-  - `eval`: `SoundTs.evalProjectExport` (Term-seam oracle running `VerifiedProject.eval`).
-  - `validate`: `SoundTs.validateProjectBrand` (Value-seam oracle running `checkDataRel`).
-  - `validateBoundary`: `SoundTs.validateProjectBoundary` (Value-seam oracle for `boundary` args).
+  - `check`: `decodeTsProjectSnapshot` → `extractProject` → `checkProject` + manifest report.
+  - `eval`: `SoundTs.evalProjectExport` (Term-seam & Non-Interference oracle via `VerifiedProject.eval`).
 -/
 
 open Lean (Json ToJson toJson)
@@ -62,17 +60,6 @@ private def handleRequest (input : String) : Json :=
                   | "eval" =>
                       match evalProjectExport verified (getStrOpt j "rootMod") (getStrOpt j "exportName") (getArrOpt j "args") with
                       | .ok valJ => Json.mkObj [("ok", Json.bool true), ("value", valJ)]
-                      | .error e => Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]
-                  | "validate" =>
-                      let valJ := (j.getObjVal? "value").toOption.getD Json.null
-                      match validateProjectBrand verified (getStrOpt j "brandTag") valJ with
-                      | .ok (valid, stage) =>
-                          Json.mkObj [("ok", Json.bool true), ("valid", Json.bool valid), ("stage", Json.str stage)]
-                      | .error e => Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]
-                  | "validateBoundary" =>
-                      match validateProjectBoundary verified (getStrOpt j "rootMod") (getStrOpt j "exportName") (getArrOpt j "args") with
-                      | .ok (valid, stage) =>
-                          Json.mkObj [("ok", Json.bool true), ("valid", Json.bool valid), ("stage", Json.str stage)]
                       | .error e => Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]
                   | other =>
                       Json.mkObj [("ok", Json.bool false), ("error", Json.str s!"Unknown kind '{other}'")]

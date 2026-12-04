@@ -1,12 +1,12 @@
 import SoundTs.Ts.Cst
-import SoundTs.Frontend.SafeIr
+import SoundTs.Frontend.Ir
 
 /-!
   SoundTs/Frontend/Extract.lean
   ==============================
-  Pure, total, wildcard-free CST → `RawProject` extractor for SoundTS v0.1.
+  Pure, total, wildcard-free CST → `RawProject` extractor for SoundTS.
 
-  Imports ONLY `SoundTs.Ts.Cst` and `SoundTs.Frontend.SafeIr`.
+  Imports ONLY `SoundTs.Ts.Cst` and `SoundTs.Frontend.Ir`.
   ZERO `Residual.*`, ZERO `SoundTs.Model.*`, ZERO `Lean.Data.Json`, ZERO `IO`,
   ZERO `partial def`, ZERO `sorry`.
 -/
@@ -313,19 +313,18 @@ mutual
             | some "big"  => pure (.prim "bigint")
             | some "bool" => pure (.prim "boolean")
             | some other  => fail fp "E_SYNTAX" s!"Unsupported Shape primitive 'Shape.{other}'." sp
-            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
         | "CallExpression", [callee, lp, argsNode, rp] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
-              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
             let some method := matchShapeMember? callee
-              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
             let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
             match hArgs : args with
             | [a] =>
                 have hlt : sizeOf a < sizeOf args := by rw [hArgs]; simp; omega
                 match method with
                 | "opt"    => pure (.opt (← extractShape fp a))
-                | "brand"  => pure (.brand (← expectIdent fp (unwrapParens a).1 "Shape.brand"))
                 | "secret" => pure (.secret (← expectIdent fp (unwrapParens a).1 "Shape.secret"))
                 | "record" =>
                     let ⟨a', ha'⟩ := unwrapParens a
@@ -342,9 +341,9 @@ mutual
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
         | _, _ =>
-            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
     | other =>
-        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." other.span
+        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." other.span
   termination_by sizeOf n
 
   private def extractShapeFields (fp : String) :
@@ -444,14 +443,14 @@ mutual
                 | [argNode] =>
                     have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
                     have : sizeOf argNode < sizeOf argsNode := by omega
-                    if meth == "trySeal" then pure (.trySeal bName (← extractExpr fp argNode) (toSpan sp))
-                    else if meth == "seal" then pure (.seal bName (← extractExpr fp argNode) (toSpan sp))
+                    if meth == "wrap" then pure (.wrap bName (← extractExpr fp argNode) (toSpan sp))
+                    else if meth == "unwrap" then pure (.unwrap bName (← extractExpr fp argNode) (toSpan sp))
                     else fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
                 | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
             | .leaf "Identifier" _ _ none false => do
                 let fnName ← expectIdent fp callee "Call target"
                 pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
-            | _ => fail fp "E_SYNTAX" "Only direct calls to named functions or Brand.trySeal/seal are supported." sp
+            | _ => fail fp "E_SYNTAX" "Only direct calls to named functions or Brand/Opaque .wrap/.unwrap are supported." sp
         | "CallExpression", _ =>
             fail fp "E_SYNTAX" "Optional or generic calls are not supported in v0.1." sp
         | _, _ => fail fp "E_SYNTAX" s!"Unsupported expression ({k})." sp
@@ -686,7 +685,8 @@ private def isReservedBuilderCall (n : TsCstNode) : Bool :=
   match (unwrapParens n).1 with
   | .branch "CallExpression" _ (callee :: _) =>
       let c := (unwrapParens callee).1
-      isIdentRaw "Sealed" c || isIdentRaw "Secret" c || isIdentRaw "boundary" c
+      isIdentRaw "Brand" c || isIdentRaw "Opaque" c || isIdentRaw "Secret" c ||
+      isIdentRaw "boundary" c || isIdentRaw "Sealed" c
   | _ => false
 
 private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan)
@@ -694,23 +694,21 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
   match (unwrapParens initNode).1 with
   | .branch "CallExpression" _ [callee, lp, argsNode, rp] => do
       guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
-        fp "Malformed Sealed/Secret/boundary declaration (generics and '?.' are forbidden)." sp
-      if isIdentRaw "Sealed" callee then
-        let ⟨args, _⟩ ← splitCommaList fp true argsNode "Sealed"
+        fp "Malformed Brand/Opaque/Secret/boundary declaration (generics and '?.' are forbidden)." sp
+      if isIdentRaw "Brand" callee then
+        let ⟨args, _⟩ ← splitCommaList fp true argsNode "Brand"
         match args with
-        | [tagArg, shapeArg, predArg] => do
-            let tag ← expectStringLit fp (unwrapParens tagArg).1 "Sealed tag"
-            let shape ← extractShape fp shapeArg
-            let (params, retTy?, predBody) ← extractArrow fp "Sealed predicate" (unwrapParens predArg).1
-            match params with
-            | [(paramName, paramTy?)] => do
-                if let some rt := retTy? then
-                  match rt with
-                  | .prim "boolean" => pure ()
-                  | _ => fail fp "E_SYNTAX" "Sealed predicate return type annotation must be 'boolean'." sp
-                pure (.brandDecl exported name tag shape paramName paramTy? predBody (toSpan sp))
-            | _ => fail fp "E_SYNTAX" "Sealed predicate must be a 1-parameter arrow function." sp
-        | _ => fail fp "E_SYNTAX" "Sealed(...) requires exactly 3 arguments: (tag, shape, pred)." sp
+        | [tagArg, shapeArg] => do
+            pure (.brandDecl false exported name (← expectStringLit fp (unwrapParens tagArg).1 "Brand tag")
+              (← extractShape fp shapeArg) (toSpan sp))
+        | _ => fail fp "E_SYNTAX" "Brand(...) requires exactly 2 arguments: (tag, shape)." sp
+      else if isIdentRaw "Opaque" callee then
+        let ⟨args, _⟩ ← splitCommaList fp true argsNode "Opaque"
+        match args with
+        | [tagArg, shapeArg] => do
+            pure (.brandDecl true exported name (← expectStringLit fp (unwrapParens tagArg).1 "Opaque tag")
+              (← extractShape fp shapeArg) (toSpan sp))
+        | _ => fail fp "E_SYNTAX" "Opaque(...) requires exactly 2 arguments: (tag, shape)." sp
       else if isIdentRaw "Secret" callee then
         let ⟨args, _⟩ ← splitCommaList fp true argsNode "Secret"
         match args with
@@ -734,11 +732,13 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
               | fail fp "E_SYNTAX" "boundary(...) arrow function requires an explicit return type annotation." sp
             pure (.fnDecl exported true name (← zipBoundaryParams fp sp shapes arrowParams) retTy body (toSpan sp))
         | _ => fail fp "E_SYNTAX" "boundary(...) requires exactly 2 arguments: ([shapes...], fn)." sp
+      else if isIdentRaw "Sealed" callee then
+        fail fp "E_SYNTAX" "Legacy 'Sealed(...)' is not supported; use 'Brand(tag, shape)' or 'Opaque(tag, shape)'." sp
       else
         fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
   | _ =>
       if isReservedBuilderCall initNode then
-        fail fp "E_SYNTAX" "Malformed Sealed/Secret/boundary declaration (generics and '?.' are forbidden)." sp
+        fail fp "E_SYNTAX" "Malformed Brand/Opaque/Secret/boundary declaration (generics and '?.' are forbidden)." sp
       else
         fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
 
@@ -758,7 +758,7 @@ private def extractTopConst (fp : String) (exported : Bool) (sp : TsSpan) (cs : 
           guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
             fp "Top-level 'const' requires a plain identifier and initializer." sp
           guardSyntax (!isReservedBuilderCall initNode)
-            fp "Sealed/Secret/boundary declarations cannot have a type annotation on the variable." sp
+            fp "Brand/Opaque/Secret/boundary declarations cannot have a type annotation on the variable." sp
           pure (.valDecl exported (← expectIdent fp nameNode "Top-level const")
             (← extractType fp tyNode) (← extractExpr fp initNode) (toSpan sp))
       | _ => fail fp "E_SYNTAX" "Top-level 'const' requires a plain identifier and initializer." sp

@@ -4,10 +4,8 @@ import SoundTs.Model.Cert
 /-!
   SoundTs/Cli/Oracle.lean
   ========================
-  Differential test oracles (JS↔JSON test wire format):
-  - `evalProjectExport`: Term-seam oracle running `VerifiedProject.eval`.
-  - `validateProjectBrand` / `validateProjectBoundary`: Value-seam oracles running `decodeDataVal`
-    + `checkDataRel` (proved `↔ Rel` by `checkDataRel_iff_rel`).
+  Differential test oracle (JS↔JSON wire format):
+  - `evalProjectExport`: Term-seam & Non-Interference oracle running computable `VerifiedProject.eval`.
 -/
 
 namespace SoundTs
@@ -100,7 +98,7 @@ end
 @[reducible] def encodeDataVal (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : Json :=
   encodeOptBaseVal d.opt d.base v
 
-/-! ## 2. Term-Seam (`eval`) & Value-Seam (`validate`) Differential Oracles -/
+/-! ## 2. Term-Seam & Non-Interference Differential Oracle (`evalProjectExport`) -/
 
 private def applySemFn (ret : DataTy) :
     (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret.toRTy) →
@@ -125,38 +123,5 @@ def evalProjectExport (p : VerifiedProject) (rootMod exportName : String) (args 
   | .val d, v =>
       if args.isEmpty then .ok (encodeDataVal d v)
       else .error s!"Export '{exportName}' is not a function."
-
-def validateProjectBrand (p : VerifiedProject) (brandTag : String) (valJ : Json) :
-    Except String (Bool × String) := do
-  let some cb := p.decls.find? (fun b => b.info.tag == brandTag)
-    | .error s!"Unknown brand tag '{brandTag}'."
-  let d : DataTy := .plain (.brand cb.info.tag cb.info.carrier)
-  match decodeDataVal d valJ with
-  | .error _ => .ok (false, "shape")
-  | .ok v    =>
-      if checkDataRel p.decls d v then .ok (true, "ok")
-      else .ok (false, "predicate")
-
-private def validateArgList (p : VerifiedProject) : List DataTy → List Json → Bool × String
-  | [], [] => (true, "ok")
-  | d :: ds, j :: js =>
-      match decodeDataVal d j with
-      | .error _ => (false, "shape")
-      | .ok v =>
-          if checkDataRel p.decls d v then validateArgList p ds js
-          else (false, "predicate")
-  | _, _ => (false, "arity")
-
-def validateProjectBoundary (p : VerifiedProject) (rootMod exportName : String) (args : List Json) :
-    Except String (Bool × String) := do
-  let some i := (List.finRange p.numMods).find? (fun i => (p.dag.impl i).base.modName == rootMod)
-    | .error s!"Sound module '{rootMod}' not found."
-  let cm := p.dag.impl i
-  match cm.surface.exports.find? (fun e => e.1 == exportName) with
-  | some (_, .fn f) =>
-      if f.isBoundary then .ok (validateArgList p f.params args)
-      else .error s!"Export '{exportName}' is an internal function, not wrapped in boundary(...)."
-  | some (_, .val _) => .error s!"Export '{exportName}' is not a function."
-  | none => .error s!"Export '{exportName}' not found in '{rootMod}'."
 
 end SoundTs

@@ -34,18 +34,19 @@ private def allowedAxioms : List Name :=
 
 private def auditedDecls : List Name := [
   `SoundTs.projectPol_intro_owner,
+  `SoundTs.projectPol_elim_opaque_owner,
   `SoundTs.projectPol_elim_unowned,
   `SoundTs.VerifiedProject.eval,
   `SoundTs.VerifiedProject.evalDAG_eq_eval,
-  `SoundTs.verifiedProject_sound,
-  `SoundTs.verifiedProject_zero_residual_unconditional,
-  `SoundTs.verifiedProject_non_owner_zero_local_obls,
-  `SoundTs.VerifiedProject.decl_tracked,
-  `SoundTs.checkDataRel_iff_rel,
+  `SoundTs.VerifiedProject.findBrandMeta_of_mem,
+  `SoundTs.verifiedProject_non_owner_zero_wrap_gates,
   `SoundTs.verifiedProject_noninterference,
+  `SoundTs.verifiedProject_rel_eq_of_no_secret,
   `SoundTs.verifiedProject_export_fn_rel,
-  `SoundTs.verifiedProject_export_fn_sound,
-  `SoundTs.verifiedProject_export_fn_noninterference
+  `SoundTs.verifiedProject_export_fn_noninterference,
+  `SoundTs.verifiedProject_opaque_noninterference_non_owner,
+  `SoundTs.verifiedProject_opaque_export_fn_noninterference,
+  `SoundTs.verifiedProject_opaque_non_owner_rep_independence
 ]
 
 def main : IO Unit := do
@@ -60,16 +61,16 @@ def main : IO Unit := do
     !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 3: SoundTs.Frontend.SafeIr — Init-only pure IR
-  let _ ← checkRule "Rule 3 (SafeIr Init-only)" `SoundTs.Frontend.SafeIr fun s =>
-    inPrefix s "Init" || s == "SoundTs.Frontend.SafeIr"
+  -- Rule 3: SoundTs.Frontend.Ir — Init-only pure IR
+  let _ ← checkRule "Rule 3 (Ir Init-only)" `SoundTs.Frontend.Ir fun s =>
+    inPrefix s "Init" || s == "SoundTs.Frontend.Ir"
 
-  -- Rule 4: SoundTs.Frontend.Extract — pure CST → SafeIr extractor
+  -- Rule 4: SoundTs.Frontend.Extract — pure CST → Ir extractor
   let _ ← checkRule "Rule 4 (Extract boundary)" `SoundTs.Frontend.Extract fun s =>
     !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Elaborate" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 5: SoundTs.Frontend.Elaborate — pure SafeIr → VerifiedProject elaborator
+  -- Rule 5: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject elaborator
   let _ ← checkRule "Rule 5 (Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
     !(inPrefix s "Lean" || inPrefix s "Std" || inPrefix s "SoundTs.Ts" ||
       s == "SoundTs.Frontend.Extract" || inPrefix s "SoundTs.Cli")
@@ -85,7 +86,7 @@ def main : IO Unit := do
     throw <| IO.userError "[FAIL] SoundTs.VerifiedProject.eval is noncomputable!"
   IO.println "[OK] Computability: SoundTs.VerifiedProject.eval is computable"
 
-  -- Axiom audit across all 13 core Model declarations
+  -- Axiom audit across all core Model declarations
   let ctx : Core.Context := { fileName := "<audit_model>", fileMap := default }
   for decl in auditedDecls do
     if !modelEnv.contains decl then

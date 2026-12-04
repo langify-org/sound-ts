@@ -1,37 +1,42 @@
-// SoundTS v0.1 Stateless V8 Runtime Core
+// SoundTS Stateless V8 Runtime Core
 // Zero dependencies, Node.js 26 `erasableSyntaxOnly` compatible.
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
-// All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `opt`, `record`, `brand`).
-// - `Sealed(name, shape, pred)`: returns `{ name, shape, trySeal, seal }`.
-//   Inside `*.sound.ts`, Lean restricts `.seal` to the owner module and tracks it in `Γ`.
-//   At the JS boundary, `.seal` cannot forge past `boundary(...)` because `boundary` always
-//   re-validates arguments from scratch via `validateAndFreeze` + each brand's real `pred`.
+// All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries, zero pred execution):
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `opt`, `record`, `secret`).
+// - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
+// - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
+// - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
 // - `boundary(argShapes, fn)`: validates + deep-clones + deep-freezes all incoming arguments
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
 
-declare const SEALED_BRAND: unique symbol;
+declare const BRAND_TAG: unique symbol;
+declare const OPAQUE_BRAND: unique symbol;
 declare const SECRET_BRAND: unique symbol;
 declare const SHAPE_TAG: unique symbol;
 
-// Nominal private marker prevents `{ ...sealedObj }` spread forgery in TypeScript.
+// Nominal private marker prevents `{ ...brandedObj }` spread forgery in TypeScript.
 // `declare class` emits zero JS, satisfying `erasableSyntaxOnly`.
-declare class SealedNominalMarker {
+declare class BrandNominalMarker {
   private readonly __soundts_nominal: never;
 }
 
-export type SealedValue<Name extends string, T> = T &
-  ([Extract<T, object>] extends [never] ? T : SealedNominalMarker) & {
-    readonly [SEALED_BRAND]: { readonly [K in Name]: true };
+export type BrandValue<Name extends string, T> = T &
+  ([Extract<T, object>] extends [never] ? T : BrandNominalMarker) & {
+    readonly [BRAND_TAG]: { readonly [K in Name]: true };
   };
 
-// Opaque phantom type for Reader-Free Negative Seals (Secrets):
-// - Modeled as a branded `symbol` purely as a compile-time DX guard so `tsc` rejects carrier
-//   assignment, `key + "x"`, template interpolation `` `${key}` ``, `key === "lit"`, and
-//   cross-secret mixing. (Outer TS is unchecked; `String(key)`/`key.toString()`/`obj[key]` still
-//   compile outside `*.sound.ts` and `typeof` at runtime is the erased primitive.)
-// - NOT constructible from `T` without outer `Secret.conceal`.
+// Opaque phantom type for Bi-Sealed ADTs (`Opaque`, `(owner, owner)`):
+// - Modeled as a branded `symbol` so `tsc` blocks `userId + "x"`, `userId === orderId`,
+//   `userId === "lit"`, template interpolation, record field access, and raw carrier assignment
+//   without explicit `.unwrap(v)`.
+// - Erased at runtime: `wrap` and `unwrap` return `v` unchanged.
+export type OpaqueValue<Name extends string, T> = symbol & {
+  readonly [OPAQUE_BRAND]: { readonly name: Name; readonly carrier: T };
+};
+
+// Opaque phantom type for Reader-Free Negative Seals (`Secret`, `(none, none)`):
+// - NOT constructible or readable inside `*.sound.ts`; `conceal`/`reveal` live only in outer JS/TS.
 // - Erased at runtime: the underlying JS value is the raw immutable primitive `T`.
 export type SecretValue<Name extends string, T extends string | bigint | boolean> = symbol & {
   readonly [SECRET_BRAND]: { readonly name: Name; readonly carrier: T };
@@ -43,11 +48,17 @@ export interface Shape<out T> {
 
 export type InferShape<S> = S extends Shape<infer T> ? T : never;
 
-export interface SealedBrand<Name extends string, T> {
+export interface TransparentBrand<Name extends string, T> {
   readonly name: Name;
   readonly shape: Shape<T>;
-  readonly trySeal: (value: unknown) => SealedValue<Name, T> | undefined;
-  readonly seal: (value: T) => SealedValue<Name, T>;
+  readonly wrap: (value: T) => BrandValue<Name, T>;
+}
+
+export interface OpaqueBrand<Name extends string, T> {
+  readonly name: Name;
+  readonly shape: Shape<T>;
+  readonly wrap: (value: T) => OpaqueValue<Name, T>;
+  readonly unwrap: (value: OpaqueValue<Name, T>) => T;
 }
 
 export interface SecretBrand<Name extends string, T extends string | bigint | boolean> {
@@ -58,11 +69,13 @@ export interface SecretBrand<Name extends string, T extends string | bigint | bo
 }
 
 export type Infer<B> =
-  B extends SealedBrand<infer Name, infer T>
-    ? SealedValue<Name, T>
-    : B extends SecretBrand<infer Name, infer T>
-      ? SecretValue<Name, T>
-      : never;
+  B extends OpaqueBrand<infer Name, infer T>
+    ? OpaqueValue<Name, T>
+    : B extends TransparentBrand<infer Name, infer T>
+      ? BrandValue<Name, T>
+      : B extends SecretBrand<infer Name, infer T>
+        ? SecretValue<Name, T>
+        : never;
 
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 
@@ -71,17 +84,9 @@ type ShapeNode =
   | { readonly kind: "big" }
   | { readonly kind: "bool" }
   | { readonly kind: "opt"; readonly inner: ShapeNode }
-  | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] }
-  | { readonly kind: "brand"; readonly entry: BrandEntry };
-
-interface BrandEntry {
-  readonly name: string;
-  readonly shape: ShapeNode;
-  readonly pred: (v: unknown) => boolean;
-}
+  | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
-const brandVault = new WeakMap<object, BrandEntry>();
 const secretVault = new WeakMap<object, ShapeNode>();
 const FAIL = Symbol("SOUNDTS_VALIDATE_FAIL");
 
@@ -145,11 +150,6 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
         active.delete(input);
       }
     }
-    case "brand": {
-      const frozen = validateAndFreeze(node.entry.shape, input, active);
-      if (frozen === FAIL) return FAIL;
-      return node.entry.pred(frozen) === true ? frozen : FAIL;
-    }
   }
 }
 
@@ -191,7 +191,7 @@ function cloneAndFreezeValue(input: unknown, active: WeakSet<object>): unknown {
   throw new TypeError("SoundTS runtime: unsupported value at SoundTS boundary.");
 }
 
-// --- Public API: Shape, Sealed, boundary ---
+// --- Public API: Shape, Brand, Opaque, Secret, boundary ---
 
 export const Shape = Object.freeze({
   str: registerShape<string>({ kind: "str" }),
@@ -226,15 +226,6 @@ export const Shape = Object.freeze({
     return registerShape({ kind: "record", fields: Object.freeze(entries) });
   },
 
-  brand<Name extends string, T>(brand: SealedBrand<Name, T>): Shape<SealedValue<Name, T>> {
-    if (typeof brand !== "object" || brand === null) {
-      throw new TypeError("Shape.brand: expected a Sealed brand.");
-    }
-    const entry = brandVault.get(brand);
-    if (!entry) throw new TypeError("Shape.brand: unrecognized brand object.");
-    return registerShape<SealedValue<Name, T>>({ kind: "brand", entry });
-  },
-
   secret<Name extends string, T extends string | bigint | boolean>(
     secret: SecretBrand<Name, T>,
   ): Shape<SecretValue<Name, T>> {
@@ -247,40 +238,47 @@ export const Shape = Object.freeze({
   },
 });
 
-export function Sealed<const Name extends string, T>(
+export function Brand<const Name extends string, T>(
   name: Name,
   shape: Shape<T>,
-  pred: (value: T) => boolean,
-): SealedBrand<Name, T> {
+): TransparentBrand<Name, T> {
   if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-    throw new TypeError("Sealed: brand name must be a non-empty well-formed string.");
+    throw new TypeError("Brand: name must be a non-empty well-formed string.");
   }
-  const shapeNode = getShapeNode(shape, `Sealed(${name})`);
+  const shapeNode = getShapeNode(shape, `Brand(${name})`);
   if (shapeNode.kind === "opt") {
-    throw new TypeError(`Sealed(${name}): brand carrier cannot be optional (Shape.opt).`);
+    throw new TypeError(`Brand(${name}): carrier cannot be optional (Shape.opt).`);
   }
-  if (typeof pred !== "function") {
-    throw new TypeError(`Sealed(${name}): predicate must be a function.`);
-  }
-  const entry: BrandEntry = Object.freeze({
-    name,
-    shape: shapeNode,
-    pred: pred as (v: unknown) => boolean,
-  });
-  const brandNode: ShapeNode = Object.freeze({ kind: "brand", entry });
-  const brand: SealedBrand<Name, T> = Object.freeze({
+  return Object.freeze({
     name,
     shape,
-    trySeal(value: unknown): SealedValue<Name, T> | undefined {
-      const res = validateAndFreeze(brandNode, value, new WeakSet());
-      return res === FAIL ? undefined : (res as SealedValue<Name, T>);
-    },
-    seal(value: T): SealedValue<Name, T> {
-      return value as SealedValue<Name, T>;
+    wrap(value: T): BrandValue<Name, T> {
+      return value as BrandValue<Name, T>;
     },
   });
-  brandVault.set(brand, entry);
-  return brand;
+}
+
+export function Opaque<const Name extends string, T>(
+  name: Name,
+  shape: Shape<T>,
+): OpaqueBrand<Name, T> {
+  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+    throw new TypeError("Opaque: name must be a non-empty well-formed string.");
+  }
+  const shapeNode = getShapeNode(shape, `Opaque(${name})`);
+  if (shapeNode.kind === "opt") {
+    throw new TypeError(`Opaque(${name}): carrier cannot be optional (Shape.opt).`);
+  }
+  return Object.freeze({
+    name,
+    shape,
+    wrap(value: T): OpaqueValue<Name, T> {
+      return value as unknown as OpaqueValue<Name, T>;
+    },
+    unwrap(value: OpaqueValue<Name, T>): T {
+      return value as unknown as T;
+    },
+  });
 }
 
 export function Secret<const Name extends string, T extends string | bigint | boolean>(

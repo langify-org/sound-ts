@@ -3,92 +3,121 @@ import { describe, it } from "node:test";
 import { checkSources, runKernelCheck, snapshotSources, type TsCstNode } from "@sound-ts/cli";
 
 const AUTH_CLEAN = `
-import { Sealed, Shape, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, type Infer } from "sound-ts";
 
 export type RawUser = {
   readonly role: string;
   readonly name: string;
 };
 
-export const AdminUser = Sealed(
+export const AdminUser = Brand(
   "AdminUser",
   Shape.record({ role: Shape.str, name: Shape.str }),
-  (u): boolean => u.role === "admin" && u.name !== "",
 );
 export type AdminUser = Infer<typeof AdminUser>;
 
+export const UserId = Opaque("UserId", Shape.str);
+export type UserId = Infer<typeof UserId>;
+
+export const OrderId = Opaque("OrderId", Shape.str);
+export type OrderId = Infer<typeof OrderId>;
+
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+export type Money = Infer<typeof Money>;
+
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
+
 export function makeAdmin(raw: RawUser): AdminUser | undefined {
-  return AdminUser.trySeal(raw);
+  if (raw.role === "admin" && raw.name !== "") {
+    return AdminUser.wrap(raw);
+  }
+  return undefined;
+}
+
+export function mkUserId(raw: string): UserId {
+  return UserId.wrap(raw);
+}
+
+export function mkOrderId(raw: string): OrderId {
+  return OrderId.wrap(raw);
+}
+
+export function sameUserId(a: UserId, b: UserId): boolean {
+  return UserId.unwrap(a) === UserId.unwrap(b);
+}
+
+export function mkMoney(cents: bigint): Money {
+  return Money.wrap({ cents });
+}
+
+export function moneyCents(m: Money): bigint {
+  return Money.unwrap(m).cents;
 }
 `;
 
-const TASK_CLEAN = `
-import { Sealed, Shape, type Infer } from "sound-ts";
-import { AdminUser, makeAdmin, type RawUser } from "./auth.sound.ts";
+const ROUTING_CLIENT = `
+import type { AdminUser, OrderId, UserId } from "./auth.sound.ts";
 
-export const AuthorizedTask = Sealed(
-  "AuthorizedTask",
-  Shape.record({ assignee: Shape.brand(AdminUser), title: Shape.str }),
-  (t): boolean => t.assignee.role === "admin" && t.title !== "",
-);
-export type AuthorizedTask = Infer<typeof AuthorizedTask>;
+export function describeAdmin(u: AdminUser): string {
+  return u.role + ":" + u.name;
+}
 
-export function createAuthorizedTask(raw: RawUser, title: string): AuthorizedTask | undefined {
-  const admin = makeAdmin(raw);
-  if (admin === undefined) {
-    return undefined;
-  }
-  return AuthorizedTask.trySeal({ title, assignee: admin });
+export function routeIds(u: UserId, o: OrderId): { readonly user: UserId; readonly order: OrderId; readonly status: string } {
+  return { user: u, order: o, status: "ROUTED" };
+}
+
+export function hasUserId(u: UserId | undefined): boolean {
+  return u !== undefined;
 }
 `;
 
 const API_CLEAN = `
 import { Shape, boundary } from "sound-ts";
-import { AuthorizedTask, createAuthorizedTask } from "./task.sound.ts";
-import type { RawUser } from "./auth.sound.ts";
+import { AdminUser, ApiKey, makeAdmin, mkOrderId, mkUserId, type OrderId, type UserId } from "./auth.sound.ts";
+import { describeAdmin, routeIds } from "./routing.sound.ts";
 
 export const DEFAULT_PREFIX: string = "OK";
 
-export const executeTask = boundary(
-  [Shape.brand(AuthorizedTask), Shape.str],
-  (task, prefix): string => prefix + ":" + task.assignee.name + ":" + task.title,
-);
-
-export const handleRequest = boundary(
+export const handleAdmin = boundary(
   [Shape.record({ name: Shape.str, role: Shape.str }), Shape.str],
-  (raw, title): string => {
-    const task = createAuthorizedTask(raw, title);
-    return task === undefined ? "DENIED" : executeTask(task, DEFAULT_PREFIX);
+  (raw, prefix): string => {
+    const admin = makeAdmin(raw);
+    return admin === undefined ? "DENIED" : prefix + ":" + describeAdmin(admin);
   },
 );
-`;
 
-const TASK_WITH_SEAL_GATE = `
-import { Sealed, Shape, type Infer } from "sound-ts";
-import { AdminUser } from "./auth.sound.ts";
-
-export const AuthorizedTask = Sealed(
-  "AuthorizedTask",
-  Shape.record({ assignee: Shape.brand(AdminUser), title: Shape.str }),
-  (t): boolean => t.assignee.role === "admin" && t.title !== "",
+export const formatAuditLog = boundary(
+  [Shape.record({ role: Shape.str, name: Shape.str }), Shape.str, Shape.secret(ApiKey)],
+  (raw, uid, apiKey): { readonly actor: AdminUser | undefined; readonly user: UserId; readonly message: string } => {
+    const admin = makeAdmin(raw);
+    const id = mkUserId(uid);
+    const ignored = apiKey;
+    return {
+      actor: admin,
+      user: id,
+      message: admin === undefined ? "GUEST" : "AUDIT:" + admin.name,
+    };
+  },
 );
-export type AuthorizedTask = Infer<typeof AuthorizedTask>;
 
-export function forceTask(admin: AdminUser, title: string): AuthorizedTask {
-  return AuthorizedTask.seal({ assignee: admin, title });
-}
-`;
-
-const SECRET_AUTH = `
-import { Sealed, Secret, Shape, type Infer } from "sound-ts";
-export const AdminUser = Sealed(
-  "AdminUser",
-  Shape.record({ role: Shape.str, name: Shape.str }),
-  (u): boolean => u.role === "admin" && u.name !== "",
+export const buildRequestPlan = boundary(
+  [Shape.str, Shape.str, Shape.secret(ApiKey)],
+  (uid, oid, apiKey): { readonly user: UserId; readonly order: OrderId; readonly authKey: ApiKey; readonly status: string } => {
+    const routed = routeIds(mkUserId(uid), mkOrderId(oid));
+    return {
+      user: routed.user,
+      order: routed.order,
+      authKey: apiKey,
+      status: routed.status,
+    };
+  },
 );
-export type AdminUser = Infer<typeof AdminUser>;
-export const ApiKey = Secret("ApiKey", Shape.str);
-export type ApiKey = Infer<typeof ApiKey>;
+
+export const hasApiKey = boundary(
+  [Shape.opt(Shape.secret(ApiKey))],
+  (maybeKey): boolean => maybeKey !== undefined,
+);
 `;
 
 function assertRejected(files: Readonly<Record<string, string>>, expectedCode: string): void {
@@ -101,117 +130,70 @@ function assertRejected(files: Readonly<Record<string, string>>, expectedCode: s
   );
 }
 
-describe("SoundTS v0.1 Lean Kernel Soundness, CST Integrity & Localization", () => {
-  it("verifies multi-module 2-brand AuthorizedTask + boundary with zero residual gates", () => {
-    const res = checkSources({
-      "auth.sound.ts": AUTH_CLEAN,
-      "task.sound.ts": TASK_CLEAN,
-      "api.sound.ts": API_CLEAN,
-    });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(res.totalResidual, 0);
-    assert.equal(res.modules.length, 3);
-    for (const m of res.modules) {
-      assert.deepEqual(m.localResidual, []);
-      assert.deepEqual(m.transResidual, []);
-    }
-    assert.match(res.manifest, /brand AdminUser/);
-    assert.match(res.manifest, /brand AuthorizedTask/);
-    assert.match(res.manifest, /export executeTask: \[boundary\]/);
-    assert.match(res.manifest, /export handleRequest: \[boundary\]/);
-    assert.match(res.manifest, /export makeAdmin: \[internal\]/);
-  });
-
-  it("extracts owner .seal wrap gate with clean envTys (no bogus undefined) and localizes non-owner edits", () => {
+describe("SoundTS Lean Kernel 2-Bit Policy, CST Integrity & Localization", () => {
+  it("verifies multi-module Brand + Opaque + Secret + boundary and localizes owner wrap gates", () => {
     const base = checkSources({
       "auth.sound.ts": AUTH_CLEAN,
-      "task.sound.ts": TASK_WITH_SEAL_GATE,
-      "api.sound.ts": `
-import { Shape, boundary } from "sound-ts";
-import { AdminUser } from "./auth.sound.ts";
-import { forceTask } from "./task.sound.ts";
-
-export const run = boundary(
-  [Shape.brand(AdminUser), Shape.str],
-  (admin, title): string => forceTask(admin, title).title,
-);
-`,
+      "routing.sound.ts": ROUTING_CLIENT,
+      "api.sound.ts": API_CLEAN,
     });
     assert.equal(base.ok, true, JSON.stringify(base));
-    assert.equal(base.totalResidual, 1);
-    const taskMod = base.modules.find((m) => m.modName === "task")!;
-    const apiMod = base.modules.find((m) => m.modName === "api")!;
-    assert.equal(taskMod.localResidual.length, 1);
-    assert.equal(taskMod.localResidual[0]!.tag, "AuthorizedTask");
-    assert.equal(taskMod.localResidual[0]!.kind, "wrap");
-    assert.ok(taskMod.localResidual[0]!.envTys.length > 0, "Expected ambient envTys on wrap gate");
-    assert.equal(taskMod.localResidual[0]!.envTys[0], "#0: string");
-    assert.ok(
-      !taskMod.localResidual[0]!.envTys.some((e) => e.endsWith(": undefined")),
-      `Unexpected bogus ': undefined' in envTys: ${JSON.stringify(taskMod.localResidual[0]!.envTys)}`,
-    );
-    assert.deepEqual(apiMod.localResidual, []);
-    assert.deepEqual(apiMod.transResidual, taskMod.localResidual);
+    assert.equal(base.modules.length, 3);
 
-    // Editing non-owner api.sound.ts leaves Γ completely unchanged
+    const authMod = base.modules.find((m) => m.modName === "auth")!;
+    const routingMod = base.modules.find((m) => m.modName === "routing")!;
+    const apiMod = base.modules.find((m) => m.modName === "api")!;
+
+    // Brand modes emitted cleanly
+    assert.equal(authMod.brands.find((b) => b.tag === "AdminUser")?.mode, "transparent");
+    assert.equal(authMod.brands.find((b) => b.tag === "UserId")?.mode, "opaque");
+    assert.equal(authMod.brands.find((b) => b.tag === "OrderId")?.mode, "opaque");
+    assert.equal(authMod.brands.find((b) => b.tag === "Money")?.mode, "opaque");
+    assert.match(base.manifest, /brand AdminUser mode=transparent/);
+    assert.match(base.manifest, /brand UserId mode=opaque/);
+    assert.match(base.manifest, /secrets \(non-interfering\): ApiKey/);
+    assert.match(base.manifest, /export handleAdmin: \[boundary\]/);
+    assert.match(base.manifest, /export makeAdmin: \[internal\]/);
+
+    // Non-owner modules have zero wrap gates (verifiedProject_non_owner_zero_wrap_gates)
+    assert.deepEqual(routingMod.deps, []);
+    assert.deepEqual(routingMod.wrapGates, []);
+    assert.deepEqual(apiMod.wrapGates, []);
+    assert.deepEqual(apiMod.secrets, ["ApiKey"]);
+
+    // Owner module has exact wrap gates with clean envTys (no bogus ': undefined')
+    assert.equal(authMod.wrapGates.length, 4);
+    assert.equal(base.totalWrapGates, 4);
+    for (const g of authMod.wrapGates) {
+      assert.equal(g.ownerMod, "auth");
+      assert.ok(
+        !g.envTys.some((e) => e.endsWith(": undefined")),
+        `Unexpected bogus ': undefined' in envTys: ${JSON.stringify(g.envTys)}`,
+      );
+    }
+
+    // Editing non-owner api.sound.ts leaves owner wrapGates unchanged and api wrapGates empty
     const editedNonOwner = checkSources({
       "auth.sound.ts": AUTH_CLEAN,
-      "task.sound.ts": TASK_WITH_SEAL_GATE,
-      "api.sound.ts": `
-import { Shape, boundary } from "sound-ts";
-import { AdminUser } from "./auth.sound.ts";
-import { forceTask } from "./task.sound.ts";
-
-export const run = boundary(
-  [Shape.brand(AdminUser), Shape.str],
-  (admin, title): string => {
-    const t = forceTask(admin, title);
-    return t.assignee.name + ":" + t.title;
-  },
-);
-`,
+      "routing.sound.ts": ROUTING_CLIENT,
+      "api.sound.ts": API_CLEAN.replace('"DENIED"', '"REJECTED"'),
     });
     assert.equal(editedNonOwner.ok, true, JSON.stringify(editedNonOwner));
+    const authMod2 = editedNonOwner.modules.find((m) => m.modName === "auth")!;
     const apiMod2 = editedNonOwner.modules.find((m) => m.modName === "api")!;
-    assert.deepEqual(apiMod2.localResidual, []);
-    assert.deepEqual(apiMod2.transResidual, apiMod.transResidual);
-
-    // Editing owner .seal expression updates ONLY task.sound.ts localResidual
-    const editedOwner = checkSources({
-      "auth.sound.ts": AUTH_CLEAN,
-      "task.sound.ts": TASK_WITH_SEAL_GATE.replace(
-        "{ assignee: admin, title }",
-        '{ assignee: admin, title: title + "!" }',
-      ),
-      "api.sound.ts": `
-import { Shape, boundary } from "sound-ts";
-import { AdminUser } from "./auth.sound.ts";
-import { forceTask } from "./task.sound.ts";
-
-export const run = boundary(
-  [Shape.brand(AdminUser), Shape.str],
-  (admin, title): string => forceTask(admin, title).title,
-);
-`,
-    });
-    assert.equal(editedOwner.ok, true, JSON.stringify(editedOwner));
-    const taskMod2 = editedOwner.modules.find((m) => m.modName === "task")!;
-    assert.notEqual(taskMod2.localResidual[0]!.expr, taskMod.localResidual[0]!.expr);
+    assert.deepEqual(authMod2.wrapGates, authMod.wrapGates);
+    assert.deepEqual(apiMod2.wrapGates, []);
   });
 
-  it("canonicalizes record field order across types, literals, and shapes", () => {
+  it("canonicalizes record field order across types, literals, and shapes, and preserves C2 hygiene", () => {
     const res = checkSources({
       "order.sound.ts": `
-import { Sealed, Shape, boundary, type Infer } from "sound-ts";
+import { Brand, Shape, boundary, type Infer } from "sound-ts";
 
 export type A = { readonly z: bigint; readonly a: string };
 export type B = { readonly a: string; readonly z: bigint };
 
-export const Pair = Sealed(
-  "Pair",
-  Shape.record({ z: Shape.big, a: Shape.str }),
-  (p): boolean => p.z > 0n && p.a !== "",
-);
+export const Pair = Brand("Pair", Shape.record({ z: Shape.big, a: Shape.str }));
 export type Pair = Infer<typeof Pair>;
 
 export function swap(x: A): B {
@@ -220,17 +202,9 @@ export function swap(x: A): B {
 
 export const check = boundary(
   [Shape.record({ a: Shape.str, z: Shape.big })],
-  (x): Pair | undefined => Pair.trySeal(swap({ z: x.z, a: x.a })),
+  (x): Pair => Pair.wrap(swap({ z: x.z, a: x.a })),
 );
-`,
-    });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(res.totalResidual, 0);
-  });
 
-  it("supports user variable '__undef' alongside optional narrowing (C2 hygiene)", () => {
-    const res = checkSources({
-      "c2.sound.ts": `
 export function useUndefName(x: string | undefined, __undef: string): string {
   if (x === undefined) {
     return __undef;
@@ -240,90 +214,244 @@ export function useUndefName(x: string | undefined, __undef: string): string {
 `,
     });
     assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.totalWrapGates, 1);
   });
 
-  it("verifies Positive (AdminUser) + Reader-Free Negative (ApiKey) Seal composition with zero residual", () => {
-    const res = checkSources({
-      "auth.sound.ts": SECRET_AUTH,
-      "api.sound.ts": `
-import { Shape, boundary } from "sound-ts";
-import { AdminUser, ApiKey } from "./auth.sound.ts";
-
-export const formatAuditLog = boundary(
-  [Shape.record({ user: Shape.brand(AdminUser), apiKey: Shape.secret(ApiKey) })],
-  (req): { readonly actor: AdminUser; readonly message: string } => ({
-    actor: req.user,
-    message: "AUDIT:" + req.user.name,
-  }),
-);
-
-export const buildRequestPlan = boundary(
-  [Shape.brand(AdminUser), Shape.secret(ApiKey)],
-  (user, apiKey): { readonly actor: AdminUser; readonly targetUrl: string; readonly authKey: ApiKey } => ({
-    actor: user,
-    targetUrl: "https://api.example.com/users/" + user.name,
-    authKey: apiKey,
-  }),
-);
-
-export const hasApiKey = boundary(
-  [Shape.opt(Shape.secret(ApiKey))],
-  (maybeKey): boolean => maybeKey !== undefined,
-);
-`,
-    });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(res.totalResidual, 0);
-    const apiMod = res.modules.find((m) => m.modName === "api")!;
-    assert.deepEqual(apiMod.secrets, ["ApiKey"]);
-    assert.match(res.manifest, /secrets \(non-interfering\): ApiKey/);
-  });
-
-  it("rejects unauthorized .seal/.trySeal and predicate gates (AllGates.decidable)", () => {
+  it("enforces 2-bit Brand (owner, all) and Opaque (owner, owner) capabilities strictly", () => {
+    // Non-owner cannot .wrap transparent Brand
     assertRejected(
       {
         "auth.sound.ts": AUTH_CLEAN,
-        "evil_seal.sound.ts": `
+        "evil_brand_wrap.sound.ts": `
 import { AdminUser, type RawUser } from "./auth.sound.ts";
-export function forge(raw: RawUser): AdminUser { return AdminUser.seal(raw); }
+export function forge(raw: RawUser): AdminUser { return AdminUser.wrap(raw); }
 `,
       },
-      "E_UNAUTHORIZED_SEAL",
+      "E_UNAUTHORIZED_WRAP",
+    );
+
+    // Owner cannot .unwrap transparent Brand (only Opaque has .unwrap)
+    assertRejected(
+      {
+        "brand_unwrap.sound.ts": `
+import { Brand, Shape, type Infer } from "sound-ts";
+export const Tag = Brand("Tag", Shape.str);
+export type Tag = Infer<typeof Tag>;
+export function bad(x: Tag): string { return Tag.unwrap(x); }
+`,
+      },
+      "E_NOT_OPAQUE",
+    );
+
+    // Transparent Brand cannot be forged from raw carrier or swapped with another Brand
+    assertRejected(
+      {
+        "brands.sound.ts": `
+import { Brand, Shape, type Infer } from "sound-ts";
+export const A = Brand("A", Shape.str);
+export type A = Infer<typeof A>;
+export const B = Brand("B", Shape.str);
+export type B = Infer<typeof B>;
+export function mix(a: A): B { return a; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // Non-owner cannot .wrap Opaque
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "evil_op_wrap.sound.ts": `
+import { UserId } from "./auth.sound.ts";
+export function forge(s: string): UserId { return UserId.wrap(s); }
+`,
+      },
+      "E_UNAUTHORIZED_WRAP",
+    );
+
+    // Non-owner cannot .unwrap Opaque
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "evil_op_unwrap.sound.ts": `
+import { UserId } from "./auth.sound.ts";
+export function leak(u: UserId): string { return UserId.unwrap(u); }
+`,
+      },
+      "E_UNAUTHORIZED_UNWRAP",
+    );
+
+    // Non-owner cannot transparently use Opaque as carrier (+, ===, .prop, coercion, UserId vs OrderId)
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "op_plus.sound.ts": `
+import type { UserId } from "./auth.sound.ts";
+export function bad(u: UserId): string { return u + "!"; }
+`,
+      },
+      "E_TYPE_MISMATCH",
     );
 
     assertRejected(
       {
         "auth.sound.ts": AUTH_CLEAN,
-        "evil_try.sound.ts": `
-import { AdminUser, type RawUser } from "./auth.sound.ts";
-export function forgeTry(raw: RawUser): AdminUser | undefined { return AdminUser.trySeal(raw); }
+        "op_eq_cross.sound.ts": `
+import type { OrderId, UserId } from "./auth.sound.ts";
+export function bad(u: UserId, o: OrderId): boolean { return u === o; }
 `,
       },
-      "E_UNAUTHORIZED_SEAL",
+      "E_TYPE_MISMATCH",
     );
 
     assertRejected(
       {
-        "pred_gate.sound.ts": `
+        "auth.sound.ts": AUTH_CLEAN,
+        "op_eq_same.sound.ts": `
+import type { UserId } from "./auth.sound.ts";
+export function bad(a: UserId, b: UserId): boolean { return a === b; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "op_prop.sound.ts": `
+import type { Money } from "./auth.sound.ts";
+export function bad(m: Money): bigint { return m.cents; }
+`,
+      },
+      "E_NOT_RECORD",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "op_coerce.sound.ts": `
+import type { UserId } from "./auth.sound.ts";
+export function bad(u: UserId): string { return u; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "op_mix.sound.ts": `
+import type { OrderId, UserId } from "./auth.sound.ts";
+export function bad(u: UserId): OrderId { return u; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // Even inside owner module, reading Opaque carrier requires explicit .unwrap(v)
+    assertRejected(
+      {
+        "owner_implicit_str.sound.ts": `
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const UserId = Opaque("UserId", Shape.str);
+export type UserId = Infer<typeof UserId>;
+export function bad(u: UserId): string { return u; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "owner_implicit_plus.sound.ts": `
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const UserId = Opaque("UserId", Shape.str);
+export type UserId = Infer<typeof UserId>;
+export function bad(u: UserId): string { return u + "!"; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "owner_implicit_prop.sound.ts": `
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+export type Money = Infer<typeof Money>;
+export function bad(m: Money): bigint { return m.cents; }
+`,
+      },
+      "E_NOT_RECORD",
+    );
+  });
+
+  it("rejects all removed legacy Sealed / trySeal / seal / Shape.brand forms", () => {
+    assertRejected(
+      {
+        "legacy_import.sound.ts": `
 import { Sealed, Shape } from "sound-ts";
-export const A = Sealed("A", Shape.str, (s): boolean => s !== "");
-export const B = Sealed("B", Shape.str, (s): boolean => {
-  const a = A.trySeal(s);
-  return a !== undefined;
-});
+export const X = Sealed("X", Shape.str, (s): boolean => s !== "");
 `,
       },
-      "E_GATE_IN_PRED",
+      "E_SYNTAX",
+    );
+
+    assertRejected(
+      {
+        "legacy_import_only.sound.ts": `
+import { Sealed } from "sound-ts";
+export function f(s: string): string { return s; }
+`,
+      },
+      "E_UNKNOWN_RUNTIME_IMPORT",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "legacy_shape_brand.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { AdminUser } from "./auth.sound.ts";
+export const f = boundary([Shape.brand(AdminUser)], (u): string => u.name);
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    assertRejected(
+      {
+        "legacy_tryseal.sound.ts": `
+import { Brand, Shape, type Infer } from "sound-ts";
+export const Tag = Brand("Tag", Shape.str);
+export type Tag = Infer<typeof Tag>;
+export function f(s: string): Tag | undefined { return Tag.trySeal(s); }
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    assertRejected(
+      {
+        "legacy_seal.sound.ts": `
+import { Brand, Shape, type Infer } from "sound-ts";
+export const Tag = Brand("Tag", Shape.str);
+export type Tag = Infer<typeof Tag>;
+export function f(s: string): Tag { return Tag.seal(s); }
+`,
+      },
+      "E_SYNTAX",
     );
   });
 
-  it("rejects distinct semantic, type, Secret, and Pass-1/3 scope violations", () => {
-    // Sealed / Secret tag collision
+  it("rejects distinct semantic, type, Secret, and Pass-1/2 hygiene violations", () => {
+    // Brand / Opaque / Secret tag collision
     assertRejected(
       {
         "a.sound.ts": `
-import { Sealed, Shape } from "sound-ts";
-export const Foo = Sealed("SharedTag", Shape.str, (s): boolean => s !== "");
+import { Opaque, Shape } from "sound-ts";
+export const Foo = Opaque("SharedTag", Shape.str);
 `,
         "b.sound.ts": `
 import { Secret, Shape } from "sound-ts";
@@ -359,12 +487,22 @@ export const Bad = Secret("Bad", Shape.record({ a: Shape.str }));
       "E_INVALID_SECRET_CARRIER",
     );
 
-    // Optional brand carrier
+    // Optional Brand / Opaque carrier
     assertRejected(
       {
-        "opt_carrier.sound.ts": `
-import { Sealed, Shape } from "sound-ts";
-export const Bad = Sealed("Bad", Shape.opt(Shape.str), (s): boolean => s !== undefined);
+        "opt_brand.sound.ts": `
+import { Brand, Shape } from "sound-ts";
+export const Bad = Brand("Bad", Shape.opt(Shape.str));
+`,
+      },
+      "E_OPTIONAL_CARRIER",
+    );
+
+    assertRejected(
+      {
+        "opt_opaque.sound.ts": `
+import { Opaque, Shape } from "sound-ts";
+export const Bad = Opaque("Bad", Shape.opt(Shape.str));
 `,
       },
       "E_OPTIONAL_CARRIER",
@@ -381,11 +519,14 @@ export function f(x: OptStr | undefined): boolean { return x === undefined; }
       "E_NESTED_OPTIONAL",
     );
 
-    // Mutable top-level record
+    // Mutable top-level record (including Opaque over record)
     assertRejected(
       {
         "mutable_top.sound.ts": `
-export const cfg: { readonly name: string } = { name: "root" };
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+export type Money = Infer<typeof Money>;
+export const ZERO: Money = Money.wrap({ cents: 0n });
 `,
       },
       "E_MUTABLE_TOP_LEVEL",
@@ -404,11 +545,10 @@ export type Bad = { readonly "__proto__": string };
     // Type-only brand and secret runtime misuse
     assertRejected(
       {
-        "auth.sound.ts": SECRET_AUTH,
-        "type_brand.sound.ts": `
-import { Shape, boundary } from "sound-ts";
-import type { AdminUser } from "./auth.sound.ts";
-export const f = boundary([Shape.brand(AdminUser)], (u): string => u.name);
+        "auth.sound.ts": AUTH_CLEAN,
+        "type_op.sound.ts": `
+import type { UserId } from "./auth.sound.ts";
+export function f(s: string): UserId { return UserId.wrap(s); }
 `,
       },
       "E_UNKNOWN_BRAND",
@@ -416,7 +556,7 @@ export const f = boundary([Shape.brand(AdminUser)], (u): string => u.name);
 
     assertRejected(
       {
-        "auth.sound.ts": SECRET_AUTH,
+        "auth.sound.ts": AUTH_CLEAN,
         "type_sec.sound.ts": `
 import { Shape, boundary } from "sound-ts";
 import type { ApiKey } from "./auth.sound.ts";
@@ -426,7 +566,63 @@ export const f = boundary([Shape.secret(ApiKey)], (k): ApiKey => k);
       "E_UNKNOWN_SECRET",
     );
 
-    // First-order function used as value
+    // Secret op, coercion, wrap, unwrap, reveal
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "sec_eq.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k1: ApiKey, k2: ApiKey): boolean { return k1 === k2; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "sec_coerce.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return k; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "sec_wrap.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function forge(s: string): ApiKey { return ApiKey.wrap(s); }
+`,
+      },
+      "E_SECRET_OP",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "sec_unwrap.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return ApiKey.unwrap(k); }
+`,
+      },
+      "E_SECRET_OP",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": AUTH_CLEAN,
+        "sec_reveal.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return ApiKey.reveal(k); }
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    // First-order fn, width subtyping, recursion, boundary type mismatch, reserved ident
     assertRejected(
       {
         "fo.sound.ts": `
@@ -440,7 +636,6 @@ export function bad(): string {
       "E_FIRST_ORDER",
     );
 
-    // Width subtyping (extra field)
     assertRejected(
       {
         "width.sound.ts": `
@@ -451,7 +646,6 @@ export function f(): Small { return { a: "ok", extra: "bad" }; }
       "E_FIELD_MISMATCH",
     );
 
-    // Recursion
     assertRejected(
       {
         "rec.sound.ts": `
@@ -461,7 +655,6 @@ export function loop(n: bigint): bigint { return loop(n); }
       "E_UNKNOWN_FN",
     );
 
-    // Boundary parameter annotation mismatch
     assertRejected(
       {
         "mismatch.sound.ts": `
@@ -472,7 +665,6 @@ export const f = boundary([Shape.str], (x: bigint): bigint => x);
       "E_BOUNDARY_TYPE_MISMATCH",
     );
 
-    // Reserved identifier
     assertRejected(
       {
         "reserved.sound.ts": `
@@ -482,64 +674,14 @@ export function cast(undefined: string): string | undefined { return undefined; 
       "E_RESERVED_IDENT",
     );
 
-    // Secret op/coercion, brand-predicate leak, and .reveal
-    assertRejected(
-      {
-        "auth.sound.ts": SECRET_AUTH,
-        "sec_eq.sound.ts": `
-import type { ApiKey } from "./auth.sound.ts";
-export function leak(k1: ApiKey, k2: ApiKey): boolean { return k1 === k2; }
-`,
-      },
-      "E_TYPE_MISMATCH",
-    );
-
-    assertRejected(
-      {
-        "auth.sound.ts": SECRET_AUTH,
-        "sec_coerce.sound.ts": `
-import type { ApiKey } from "./auth.sound.ts";
-export function leak(k: ApiKey): string { return k; }
-`,
-      },
-      "E_TYPE_MISMATCH",
-    );
-
-    assertRejected(
-      {
-        "auth.sound.ts": SECRET_AUTH,
-        "sec_pred.sound.ts": `
-import { Sealed, Shape } from "sound-ts";
-import { ApiKey } from "./auth.sound.ts";
-export const BadReq = Sealed(
-  "BadReq",
-  Shape.record({ key: Shape.secret(ApiKey) }),
-  (r): boolean => r.key === "sk-live",
-);
-`,
-      },
-      "E_TYPE_MISMATCH",
-    );
-
-    assertRejected(
-      {
-        "auth.sound.ts": SECRET_AUTH,
-        "sec_reveal.sound.ts": `
-import { ApiKey } from "./auth.sound.ts";
-export function leak(k: ApiKey): string { return ApiKey.reveal(k); }
-`,
-      },
-      "E_SYNTAX",
-    );
-
-    // Pass-1 / Pass-3 hygiene collisions
+    // Pass-1 / Pass-2 hygiene collisions
     assertRejected(
       {
         "auth.sound.ts": AUTH_CLEAN,
         "imp_brand_clash.sound.ts": `
-import { Sealed, Shape } from "sound-ts";
+import { Brand, Shape } from "sound-ts";
 import { makeAdmin } from "./auth.sound.ts";
-export const makeAdmin = Sealed("Clash", Shape.str, (s): boolean => s !== "");
+export const makeAdmin = Brand("Clash", Shape.str);
 `,
       },
       "E_SHADOWING",
@@ -558,8 +700,8 @@ export function f(s: string): string { return s; }
     assertRejected(
       {
         "dup_sound_ts.sound.ts": `
-import { Sealed } from "sound-ts";
-import { Sealed } from "sound-ts";
+import { Brand } from "sound-ts";
+import { Brand } from "sound-ts";
 export function f(s: string): string { return s; }
 `,
       },
@@ -569,8 +711,8 @@ export function f(s: string): string { return s; }
     assertRejected(
       {
         "double_companion.sound.ts": `
-import { Sealed, Shape, type Infer } from "sound-ts";
-export const Foo = Sealed("Foo", Shape.str, (s): boolean => s !== "");
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const Foo = Opaque("Foo", Shape.str);
 export type Foo = Infer<typeof Foo>;
 export type Foo = Infer<typeof Foo>;
 `,
@@ -590,7 +732,7 @@ export function pick(this: string, s: string): string { return s; }
       "E_SYNTAX",
     );
 
-    // 2. Local `declare const` (erased by Node 26 -> ReferenceError / outer scope capture)
+    // 2. Local `declare const`
     assertRejected(
       {
         "declare_local.sound.ts": `
@@ -603,7 +745,7 @@ export function f(): string {
       "E_SYNTAX",
     );
 
-    // 3. `await using` (non-const VariableDeclarationList)
+    // 3. `await using`
     assertRejected(
       {
         "await_using.sound.ts": `
@@ -616,7 +758,7 @@ export function f(x: string): string {
       "E_SYNTAX",
     );
 
-    // 4. Empty `import {}` (runtime side-effect import!)
+    // 4. Empty `import {}`
     assertRejected(
       {
         "empty_imp.sound.ts": `
@@ -639,7 +781,7 @@ export function f(s: string): string { return s; }
       "E_SYNTAX",
     );
 
-    // 6. All-type-specifier value import `import { type X }` (Node 26 leaves runtime `import {}`!)
+    // 6. All-type-specifier value import `import { type X }`
     assertRejected(
       {
         "auth.sound.ts": AUTH_CLEAN,
@@ -662,7 +804,6 @@ export function bad(): string { return "\\uD800"; }
     );
 
     // 8. Tampered TsProjectSnapshot: drop a statement node from CST while leaving `source` intact
-    // Lean's `verifyLeavesSpellSource` MUST reject the mismatch!
     const clean = snapshotSources({
       "tamper.sound.ts": `export const A: string = "a";\nexport const B: string = "b";\n`,
     });

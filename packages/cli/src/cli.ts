@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// SoundTS v0.1 CLI & Lean Kernel Bridge
+// SoundTS CLI & Lean Kernel Bridge
 // Snapshots `*.sound.ts` files syntactically via `snapshot.ts` and delegates 100% of CST extraction,
-// typechecking, policy enforcement, residual gate extraction, eval, and value validation to `sound-ts-kernel`.
+// typechecking, 2-bit policy enforcement, wrap-gate reporting, and eval to `sound-ts-kernel`.
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -26,10 +26,9 @@ export interface Diagnostic {
   readonly span: { readonly line: number; readonly col: number };
 }
 
-export interface GateManifest {
+export interface WrapGateManifest {
   readonly ownerMod: string;
   readonly tag: string;
-  readonly kind: string;
   readonly envTys: readonly string[];
   readonly expr: string;
 }
@@ -38,8 +37,8 @@ export interface BrandManifest {
   readonly name: string;
   readonly tag: string;
   readonly ownerMod: string;
+  readonly mode: "transparent" | "opaque";
   readonly carrier: string;
-  readonly pred: string;
 }
 
 export interface ModuleManifest {
@@ -49,15 +48,14 @@ export interface ModuleManifest {
   readonly exports: readonly (readonly [string, string])[];
   readonly brands: readonly BrandManifest[];
   readonly secrets: readonly string[];
-  readonly localResidual: readonly GateManifest[];
-  readonly transResidual: readonly GateManifest[];
+  readonly wrapGates: readonly WrapGateManifest[];
 }
 
 export type KernelCheckResult =
   | {
       readonly ok: true;
       readonly modules: readonly ModuleManifest[];
-      readonly totalResidual: number;
+      readonly totalWrapGates: number;
       readonly manifest: string;
     }
   | {
@@ -68,10 +66,6 @@ export type KernelCheckResult =
 
 export type KernelEvalResult =
   | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
-
-export type KernelValidateResult =
-  | { readonly ok: true; readonly valid: boolean; readonly stage: string }
   | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
 
 // Tagged JS <-> JSON value codec matching `SoundTs/Cli/Oracle.lean` (for differential testing).
@@ -147,31 +141,6 @@ export function runKernelEval(
     kernelBin,
   );
   return res.ok ? { ok: true, value: decodeKernelValue(res.value) } : res;
-}
-
-export function runKernelValidateBrand(
-  project: TsProjectSnapshot,
-  brandTag: string,
-  jsValue: unknown,
-  kernelBin?: string,
-): KernelValidateResult {
-  return invokeKernel<KernelValidateResult>(
-    { kind: "validate", project, brandTag, value: encodeJsValue(jsValue) },
-    kernelBin,
-  );
-}
-
-export function runKernelValidateBoundary(
-  project: TsProjectSnapshot,
-  rootMod: string,
-  exportName: string,
-  jsArgs: readonly unknown[],
-  kernelBin?: string,
-): KernelValidateResult {
-  return invokeKernel<KernelValidateResult>(
-    { kind: "validateBoundary", project, rootMod, exportName, args: jsArgs.map(encodeJsValue) },
-    kernelBin,
-  );
 }
 
 export function collectSoundFiles(targets: readonly string[]): string[] {

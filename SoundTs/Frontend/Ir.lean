@@ -1,9 +1,9 @@
 /-!
-  SoundTs/Frontend/SafeIr.lean
-  =============================
-  Pure syntax-validated SoundTS v0.1 intermediate representation between
-  `SoundTs.Frontend.Extract` (CST → SafeIr) and `SoundTs.Frontend.Elaborate`
-  (SafeIr → `VerifiedProject`).
+  SoundTs/Frontend/Ir.lean
+  =========================
+  Pure syntax-validated SoundTS intermediate representation between
+  `SoundTs.Frontend.Extract` (CST → Ir) and `SoundTs.Frontend.Elaborate`
+  (Ir → `VerifiedProject`).
 
   Imports NOTHING (only `Init`). ZERO `.bad` constructors, ZERO `Json` imports.
 -/
@@ -32,7 +32,6 @@ inductive RawType where
 inductive RawShape where
   | prim   (name : String)
   | opt    (inner : RawShape)
-  | brand  (brandName : String)
   | secret (secretName : String)
   | record (fields : List (String × RawShape))
   deriving Repr
@@ -49,8 +48,8 @@ inductive RawExpr where
   | prop     (target : RawExpr) (field : String) (span : Span)
   | ite      (cond thn els : RawExpr) (span : Span)
   | call     (fnName : String) (args : List RawExpr) (span : Span)
-  | trySeal  (brandName : String) (arg : RawExpr) (span : Span)
-  | seal     (brandName : String) (arg : RawExpr) (span : Span)
+  | wrap     (brandName : String) (arg : RawExpr) (span : Span)
+  | unwrap   (brandName : String) (arg : RawExpr) (span : Span)
   deriving Repr
 
 inductive RawStmt where
@@ -67,9 +66,8 @@ structure RawParam where
 
 inductive RawDecl where
   | typeAlias  (exported : Bool) (name : String) (ty : RawType) (span : Span)
-  | brandDecl  (exported : Bool) (name : String) (tag : String) (shape : RawShape)
-               (paramName : String) (paramTy? : Option RawType)
-               (predBody : List RawStmt) (span : Span)
+  | brandDecl  (isOpaque : Bool) (exported : Bool) (name : String) (tag : String)
+               (shape : RawShape) (span : Span)
   | secretDecl (exported : Bool) (name : String) (tag : String) (shape : RawShape) (span : Span)
   | fnDecl     (exported : Bool) (isBoundary : Bool) (name : String) (params : List RawParam)
                (retTy : RawType) (body : List RawStmt) (span : Span)

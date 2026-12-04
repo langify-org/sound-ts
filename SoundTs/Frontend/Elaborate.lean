@@ -1,19 +1,25 @@
 import SoundTs.Model.Project
-import SoundTs.Frontend.SafeIr
+import SoundTs.Frontend.Ir
 
 /-!
   SoundTs/Frontend/Elaborate.lean
   ================================
-  Minimal bidirectional elaborator from syntax-validated `RawProject` (`*.sound.ts` files only)
-  into a proof-carrying `VerifiedProject` (defined in `SoundTs.Model.Project`):
-  - Pass 1: Collect unique `BrandMeta`s, unified `TagInfo` scopes (`owner? : Option Mod`), & type
-            aliases in topological order with strict `seenTop` & single-companion hygiene.
-  - Pass 2: Compile every brand predicate as a closed term and prove `NoIntroGates` via upstream
-            `AllGates.decidable`.
-  - Pass 3: Bidirectional elaboration (`checkExpr` / `synthExpr` / `checkStmts`) using `CTerm`
-            smart constructors into `CheckedMod` and a well-linked `ModuleDAG`.
+  Minimal 2-pass bidirectional elaborator from syntax-validated `RawProject` (`*.sound.ts` files)
+  into a policy-checked `VerifiedProject` (defined in `SoundTs.Model.Project`):
+  - Pass 1: Collect unique `BrandMeta`s (`Brand` / `Opaque`), unified `TagInfo` scopes
+            (`brand owner mode` | `secret`), & type aliases in topological order with strict
+            `seenTop` & single-companion hygiene.
+  - Pass 2: Bidirectional elaboration (`checkExpr` / `synthExpr` / `checkStmts`) directly into
+            `Residual.Term tsPrimSig (projectPol brands)` → `CheckedMod` → well-linked `ModuleDAG`.
 
-  Imports ONLY `SoundTs.Model.Project` and `SoundTs.Frontend.SafeIr` (ZERO `Ts.Cst`, `Json`, `IO`).
+  2-bit abstract type discipline:
+  - `Brand`  (`.transparent`, `(owner, all)`): owner calls `.wrap(v)`; any module transparently reads
+    the carrier (auto-unwrapped in carrier ops/fields/coercion); `.unwrap(v)` is rejected.
+  - `Opaque` (`.opaque`, `(owner, owner)`): ONLY owner may call `.wrap(v)` and `.unwrap(v)`. Neither
+    owner nor non-owners may transparently treat `Opaque` as its carrier without explicit `.unwrap(v)`.
+  - `Secret` (unowned, `(none, none)`): neither `.wrap` nor `.unwrap` inside `*.sound.ts`.
+
+  Imports ONLY `SoundTs.Model.Project` and `SoundTs.Frontend.Ir` (ZERO `Ts.Cst`, `Json`, `IO`).
   ZERO `partial def`, ZERO `sorry`, ZERO custom axioms.
 -/
 
@@ -77,7 +83,7 @@ private def fail {α : Type} (fp code msg : String) (sp : Span := {}) : ElabM α
   .error [{ filePath := fp, code := code, message := msg, span := sp }]
 
 private def reservedIdents : List String :=
-  ["undefined", "this", "arguments", "eval", "Sealed", "Secret", "Shape", "boundary"]
+  ["undefined", "this", "arguments", "eval", "Brand", "Opaque", "Secret", "Shape", "boundary"]
 
 private def checkValidIdent (fp name : String) (sp : Span) : ElabM Unit :=
   if name.isEmpty || name.contains '<' || name.contains '>' || reservedIdents.contains name then
@@ -94,12 +100,15 @@ private def lookupAssoc {α : Type} (xs : List (String × α)) (k : String) : Op
 
 /-! ## 2. Unified Tag Scope & Type/Shape Resolution -/
 
-/-- Unified runtime tag metadata: `owner? = some m` for `Sealed` Positive Seals,
-    `owner? = none` for reader-free `Secret` Negative Seals. -/
+private inductive TagKind where
+  | brand  (owner : Mod) (mode : BrandMode)
+  | secret
+  deriving DecidableEq
+
 private structure TagInfo where
   tag     : Tag
   carrier : BaseTy
-  owner?  : Option Mod
+  kind    : TagKind
   deriving DecidableEq
 
 mutual
@@ -155,15 +164,9 @@ mutual
         if d.opt then
           fail fp "E_NESTED_OPTIONAL" "Nested 'Shape.opt(Shape.opt(...))' is not allowed." sp
         else pure (.optional d.base)
-    | .brand bName =>
-        match lookupAssoc tagScope bName with
-        | some ⟨tag, car, some _⟩ => pure (.plain (.brand tag car))
-        | _ =>
-            fail fp "E_UNKNOWN_BRAND"
-              s!"Unknown runtime brand '{bName}' in Shape.brand (type-only imports are not values)." sp
     | .secret sName =>
         match lookupAssoc tagScope sName with
-        | some ⟨tag, car, none⟩ => pure (.plain (.brand tag car))
+        | some ⟨tag, car, .secret⟩ => pure (.plain (.brand tag car))
         | _ =>
             fail fp "E_UNKNOWN_SECRET"
               s!"Unknown runtime secret '{sName}' in Shape.secret (type-only imports are not values)." sp
@@ -185,69 +188,88 @@ end
 
 /-! ## 3. Bidirectional Expression & Statement Elaborator -/
 
-private structure ElabEnv (brands : List BrandMeta) (decls : BrandTable (projectPol brands)) where
+private structure ElabEnv (brands : List BrandMeta) where
   fp       : String
   modName  : Mod
   typeEnv  : List (String × DataTy)
   tagScope : List (String × TagInfo)
 
-private def ElabEnv.isBoundDecl {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    (env : ElabEnv brands decls) (name : String) : Bool :=
+private def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
   (lookupAssoc env.tagScope name).isSome
 
-private def checkFreshBind {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
-    (name : String) (sp : Span) : ElabM Unit := do
+private def checkFreshBind {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (env : ElabEnv brands) (ctx : Ctx Γ) (name : String) (sp : Span) : ElabM Unit := do
   checkValidIdent env.fp name sp
   if ctx.contains name || env.isBoundDecl name then
-    fail env.fp "E_SHADOWING" s!"Identifier '{name}' shadows an existing binding, brand, or secret in scope." sp
+    fail env.fp "E_SHADOWING" s!"Identifier '{name}' shadows an existing binding, brand, opaque, or secret in scope." sp
 
-/-- Strip outer eliminable (Positive-Seal) brands to expose underlying carrier; stops at opaque/unowned tags. -/
-private def unwrapBrands {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} :
-    (b : BaseTy) → CTerm (ownerOfFromMeta brands) decls m Γ b.toRTy →
-    (Σ b' : BaseTy, CTerm (ownerOfFromMeta brands) decls m Γ b'.toRTy)
+private def termLetIn {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} {a b : RTy tsPrimSig}
+    (rhs : Term tsPrimSig pol m Γ a) (body : Term tsPrimSig pol m (a :: Γ) b) :
+    Term tsPrimSig pol m Γ b :=
+  .app (.lam body) rhs
+
+/-- True iff `tag` is a transparent `Brand` (`(owner, all)`). Strictly false for `Opaque` and `Secret`,
+    even inside `Opaque`'s owner module (so owner must use explicit `.unwrap(v)`). -/
+private def isTransparentBrand (brands : List BrandMeta) (tag : Tag) : Bool :=
+  match findBrandMeta brands tag with
+  | some b => b.mode == .transparent
+  | none   => false
+
+private theorem canElim_of_isTransparent (brands : List BrandMeta) (tag : Tag) (m : Mod)
+    (h : isTransparentBrand brands tag = true) :
+    (projectPol brands).canElim tag m = true := by
+  dsimp [isTransparentBrand] at h
+  dsimp [projectPol]
+  cases hFind : findBrandMeta brands tag with
+  | none => simp [hFind] at h
+  | some b =>
+      simp only [hFind] at h ⊢
+      have hMode : b.mode = .transparent := beq_iff_eq.mp h
+      simp [hMode]
+
+/-- Strip outer transparent `Brand`s to expose underlying carrier; stops at `Opaque` and `Secret` tags. -/
+private def unwrapTransparent {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (b : BaseTy) → Term tsPrimSig (projectPol brands) m Γ b.toRTy →
+    (Σ b' : BaseTy, Term tsPrimSig (projectPol brands) m Γ b'.toRTy)
   | .brand tag inner, t =>
-      if hElim : (projectPol brands).canElim tag m = true then
-        unwrapBrands inner (CTerm.unwrap tag hElim t)
+      if hTrans : isTransparentBrand brands tag = true then
+        unwrapTransparent inner (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
       else ⟨.brand tag inner, t⟩
   | b, t => ⟨b, t⟩
 
-/-- Coerce `actual` to `expected` by stripping zero or more outer eliminable brands (never introduces or unwraps opaque tags). -/
-private def coerceBase {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} :
-    (actual expected : BaseTy) → CTerm (ownerOfFromMeta brands) decls m Γ actual.toRTy →
-    Option (CTerm (ownerOfFromMeta brands) decls m Γ expected.toRTy)
+/-- Coerce `actual` to `expected` by stripping zero or more outer transparent `Brand`s
+    (never introduces brands and never auto-unwraps `Opaque` or `Secret` tags). -/
+private def coerceBase {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (actual expected : BaseTy) → Term tsPrimSig (projectPol brands) m Γ actual.toRTy →
+    Option (Term tsPrimSig (projectPol brands) m Γ expected.toRTy)
   | actual, expected, t =>
       if h : actual = expected then some (h ▸ t)
       else match actual with
         | .brand tag inner =>
-            if hElim : (projectPol brands).canElim tag m = true then
-              coerceBase inner expected (CTerm.unwrap tag hElim t)
+            if hTrans : isTransparentBrand brands tag = true then
+              coerceBase inner expected (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
             else none
         | _ => none
 
-/-- Coerce `DataTy` allowing Positive-Seal unwrapping and `T → T | undefined` widening. -/
-private def coerceData {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)}
-    (actual expected : DataTy) (t : CTerm (ownerOfFromMeta brands) decls m Γ actual.toRTy) :
-    Option (CTerm (ownerOfFromMeta brands) decls m Γ expected.toRTy) :=
+/-- Coerce `DataTy` allowing transparent `Brand` unwrapping and `T → T | undefined` widening. -/
+private def coerceData {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (actual expected : DataTy) (t : Term tsPrimSig (projectPol brands) m Γ actual.toRTy) :
+    Option (Term tsPrimSig (projectPol brands) m Γ expected.toRTy) :=
   match actual, expected, t with
   | ⟨false, ab⟩, ⟨false, eb⟩, t => coerceBase ab eb t
-  | ⟨false, ab⟩, ⟨true,  eb⟩, t => (coerceBase ab eb t).map CTerm.inl
+  | ⟨false, ab⟩, ⟨true,  eb⟩, t => (coerceBase ab eb t).map .inl
   | ⟨true,  ab⟩, ⟨true,  eb⟩, t =>
       if h : ab = eb then some (h ▸ t) else none
   | ⟨true,  _⟩,  ⟨false, _⟩,  _ => none
 
-private def projectField {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
+private def projectField {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
     (fs : List (String × Bool × BaseTy)) →
-    CTerm (ownerOfFromMeta brands) decls m Γ (fieldsToRTy fs) →
-    Option (Σ d : DataTy, CTerm (ownerOfFromMeta brands) decls m Γ d.toRTy)
+    Term tsPrimSig pol m Γ (fieldsToRTy fs) →
+    Option (Σ d : DataTy, Term tsPrimSig pol m Γ d.toRTy)
   | [], _ => none
   | (k, opt, b) :: rest, e =>
-      if k == target then some ⟨⟨opt, b⟩, CTerm.fst e⟩
-      else projectField target rest (CTerm.snd e)
+      if k == target then some ⟨⟨opt, b⟩, .fst e⟩
+      else projectField target rest (.snd e)
 
 private def extractUndefTest : RawExpr → Option (String × Bool)
   | .bin "===" (.var n _) (.undefLit _) _ | .bin "===" (.undefLit _) (.var n _) _ => some (n, true)
@@ -267,23 +289,22 @@ private def findUndefNarrow {Γ : List (RTy tsPrimSig)} (ctx : Ctx Γ) (cond : R
   | some ⟨.val ⟨true, base⟩, mem⟩ => some ⟨vName, base, isEqUndef, mem⟩
   | _ => none
 
-private def elabNarrowBranch {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
+private def elabNarrowBranch {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
     (ctx : Ctx Γ) (cond : RawExpr)
-    (elabCond : ElabM (CTerm (ownerOfFromMeta brands) decls m Γ .bool))
-    (elabThn : ∀ {Γ'}, Ctx Γ' → ElabM (CTerm (ownerOfFromMeta brands) decls m Γ' τ))
-    (elabEls : ∀ {Γ'}, Ctx Γ' → ElabM (CTerm (ownerOfFromMeta brands) decls m Γ' τ)) :
-    ElabM (CTerm (ownerOfFromMeta brands) decls m Γ τ) := do
+    (elabCond : ElabM (Term tsPrimSig pol m Γ .bool))
+    (elabThn : ∀ {Γ'}, Ctx Γ' → ElabM (Term tsPrimSig pol m Γ' τ))
+    (elabEls : ∀ {Γ'}, Ctx Γ' → ElabM (Term tsPrimSig pol m Γ' τ)) :
+    ElabM (Term tsPrimSig pol m Γ τ) := do
   match findUndefNarrow ctx cond with
   | some ⟨vName, base, isEqUndef, mem⟩ =>
       let ctxVal := Ctx.cons vName (.val (.plain base)) ctx
       let ctxUndef := Ctx.cons "<undef>" (.val (.plain .bool)) ctx
       if isEqUndef then
-        pure (CTerm.caseSum (CTerm.var mem) (← elabEls ctxVal) (← elabThn ctxUndef))
+        pure (.caseSum (.var mem) (← elabEls ctxVal) (← elabThn ctxUndef))
       else
-        pure (CTerm.caseSum (CTerm.var mem) (← elabThn ctxVal) (← elabEls ctxUndef))
+        pure (.caseSum (.var mem) (← elabThn ctxVal) (← elabEls ctxUndef))
   | none =>
-      pure (CTerm.ite (← elabCond) (← elabThn ctx) (← elabEls ctx))
+      pure (.ite (← elabCond) (← elabThn ctx) (← elabEls ctx))
 
 private def bigArithOp? : String → Option (TsOp2 .big .big .big)
   | "-" => some .bigSub
@@ -297,18 +318,6 @@ private def bigCmpOp? : String → Option (TsPred2 .big .big × Bool)
   | ">=" => some (.bigLe, true)
   | _    => none
 
-private def resolveOwnedBrand {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    (env : ElabEnv brands decls) (bName : String) (sp : Span) :
-    ElabM { ti : TagInfo // (projectPol brands).canIntro ti.tag env.modName = true } :=
-  match lookupAssoc env.tagScope bName with
-  | some ⟨tag, car, some owner⟩ =>
-      if hIntro : (projectPol brands).canIntro tag env.modName = true then
-        pure ⟨⟨tag, car, some owner⟩, hIntro⟩
-      else
-        fail env.fp "E_UNAUTHORIZED_SEAL"
-          s!"Module '{env.modName}' does not own brand '{tag}' (owner: '{owner}')." sp
-  | _ => fail env.fp "E_UNKNOWN_BRAND" s!"Unknown runtime brand '{bName}'." sp
-
 private theorem rawExpr_sizeOf_pos (r : RawExpr) : 0 < sizeOf r := by
   cases r <;> simp <;> omega
 
@@ -321,47 +330,47 @@ private def checkValidRawFields (fp : String) (fs : List (String × RawExpr)) (s
   pure ⟨sortFields fs, sizeOf_sortFields fs⟩
 
 mutual
-  private def synthExpr {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ) :
-      (raw : RawExpr) → ElabM (Σ d : DataTy, CTerm (ownerOfFromMeta brands) decls env.modName Γ d.toRTy)
-    | .strLit s _   => pure ⟨.plain .str,  CTerm.lit (.str s)⟩
-    | .bigLit n _   => pure ⟨.plain .big,  CTerm.lit (.big n)⟩
-    | .boolLit b _  => pure ⟨.plain .bool, CTerm.litBool b⟩
+  private def synthExpr {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ) :
+      (raw : RawExpr) → ElabM (Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName Γ d.toRTy)
+    | .strLit s _   => pure ⟨.plain .str,  .lit (.str s)⟩
+    | .bigLit n _   => pure ⟨.plain .big,  .lit (.big n)⟩
+    | .boolLit b _  => pure ⟨.plain .bool, .litBool b⟩
     | .undefLit sp  =>
         fail env.fp "E_UNDEF_NEEDS_TYPE" "'undefined' requires an expected 'T | undefined' type." sp
     | .var name sp  =>
         match ctx.lookup name with
-        | some ⟨.val d, mem⟩ => pure ⟨d, CTerm.var mem⟩
+        | some ⟨.val d, mem⟩ => pure ⟨d, .var mem⟩
         | some ⟨.fn _, _⟩ =>
             fail env.fp "E_FIRST_ORDER" s!"Function '{name}' is first-order and cannot be used as a value." sp
         | _ => fail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
     | .un "!" a _ => do
         let t ← checkExpr env ctx (.plain .bool) a
-        pure ⟨.plain .bool, CTerm.ite t (CTerm.litBool false) (CTerm.litBool true)⟩
+        pure ⟨.plain .bool, .ite t (.litBool false) (.litBool true)⟩
     | .un "-" a _ => do
         let t ← checkExpr env ctx (.plain .big) a
-        pure ⟨.plain .big, CTerm.prim1 .bigNeg t⟩
+        pure ⟨.plain .big, .prim1 .bigNeg t⟩
     | .un op _ sp => fail env.fp "E_UNSUPPORTED_OP" s!"Unsupported unary operator '{op}'." sp
     | .bin "&&" l r _ => do
         let lt ← checkExpr env ctx (.plain .bool) l
         let rt ← checkExpr env ctx (.plain .bool) r
-        pure ⟨.plain .bool, CTerm.ite lt rt (CTerm.litBool false)⟩
+        pure ⟨.plain .bool, .ite lt rt (.litBool false)⟩
     | .bin "||" l r _ => do
         let lt ← checkExpr env ctx (.plain .bool) l
         let rt ← checkExpr env ctx (.plain .bool) r
-        pure ⟨.plain .bool, CTerm.ite lt (CTerm.litBool true) rt⟩
+        pure ⟨.plain .bool, .ite lt (.litBool true) rt⟩
     | .bin "+" l r sp => do
         let ⟨dl, lt⟩ ← synthExpr env ctx l
         match dl, lt with
         | ⟨true, _⟩, _ => fail env.fp "E_TYPE_MISMATCH" "Cannot apply '+' to optional value." sp
         | ⟨false, b⟩, lt =>
-            match unwrapBrands b lt with
+            match unwrapTransparent b lt with
             | ⟨.str, ls⟩ =>
                 let rs ← checkExpr env ctx (.plain .str) r
-                pure ⟨.plain .str, CTerm.prim2 .strConcat ls rs⟩
+                pure ⟨.plain .str, .prim2 .strConcat ls rs⟩
             | ⟨.big, lb⟩ =>
                 let rb ← checkExpr env ctx (.plain .big) r
-                pure ⟨.plain .big, CTerm.prim2 .bigAdd lb rb⟩
+                pure ⟨.plain .big, .prim2 .bigAdd lb rb⟩
             | ⟨other, _⟩ =>
                 fail env.fp "E_TYPE_MISMATCH" s!"Operator '+' requires string or bigint, got '{other.pretty}'." sp
     | .bin "===" (.undefLit _) e sp | .bin "===" e (.undefLit _) sp =>
@@ -374,11 +383,11 @@ mutual
         if let some aop := bigArithOp? op then do
           let lt ← checkExpr env ctx (.plain .big) l
           let rt ← checkExpr env ctx (.plain .big) r
-          pure ⟨.plain .big, CTerm.prim2 aop lt rt⟩
+          pure ⟨.plain .big, .prim2 aop lt rt⟩
         else if let some (cop, flip) := bigCmpOp? op then do
           let lt ← checkExpr env ctx (.plain .big) l
           let rt ← checkExpr env ctx (.plain .big) r
-          pure ⟨.plain .bool, if flip then CTerm.pred2 cop rt lt else CTerm.pred2 cop lt rt⟩
+          pure ⟨.plain .bool, if flip then .pred2 cop rt lt else .pred2 cop lt rt⟩
         else fail env.fp "E_UNSUPPORTED_OP" s!"Unsupported binary operator '{op}'." sp
     | .obj fs sp => do
         let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp fs sp
@@ -392,7 +401,7 @@ mutual
             fail env.fp "E_NULLABLE_DEREF"
               s!"Cannot read property '.{field}' on optional '{b.pretty} | undefined' before narrowing." sp
         | ⟨false, b⟩, t =>
-            match unwrapBrands b t with
+            match unwrapTransparent b t with
             | ⟨.record fs, rt⟩ =>
                 match projectField field fs rt with
                 | some hit => pure hit
@@ -405,47 +414,62 @@ mutual
     | .call fnName args sp =>
         match ctx.lookup fnName with
         | some ⟨.fn sig, mem⟩ => do
-            let res ← applyFnArgs env ctx sig.ret sig.params (CTerm.var mem) args sp
+            let res ← applyFnArgs env ctx sig.ret sig.params (.var mem) args sp
             pure ⟨sig.ret, res⟩
         | some ⟨.val d, _⟩ =>
             fail env.fp "E_NOT_CALLABLE" s!"Value '{fnName}' of type '{d.pretty}' is not callable." sp
         | _ => fail env.fp "E_UNKNOWN_FN" s!"Unknown function '{fnName}'." sp
-    | .trySeal bName arg sp => do
-        let ⟨⟨tag, car, _⟩, hIntro⟩ ← resolveOwnedBrand env bName sp
-        match hFind : decls.find? (fun b => b.info.tag == tag) with
+    | .wrap bName arg sp =>
+        match lookupAssoc env.tagScope bName with
+        | some ⟨tag, car, .brand owner _⟩ =>
+            if hIntro : (projectPol brands).canIntro tag env.modName = true then do
+              let argT ← checkExpr env ctx (.plain car) arg
+              pure ⟨.plain (.brand tag car), .wrap tag hIntro argT⟩
+            else
+              fail env.fp "E_UNAUTHORIZED_WRAP"
+                s!"Module '{env.modName}' does not own '{tag}' (owner: '{owner}')." sp
+        | some ⟨tag, _, .secret⟩ =>
+            fail env.fp "E_SECRET_OP"
+              s!"Secret '{tag}' cannot be wrapped inside '*.sound.ts'." sp
         | none =>
-            fail env.fp "E_GATE_IN_PRED"
-              s!"Cannot invoke '{bName}.trySeal' inside a brand predicate." sp
-        | some cb =>
-            if hMod : cb.info.owner = env.modName then
-              if hCar : cb.info.carrier.toRTy = car.toRTy then do
-                let argT ← checkExpr env ctx (.plain car) arg
-                pure ⟨.optional (.brand tag car),
-                      mkTrySeal tag hIntro cb hFind hMod hCar argT⟩
-              else fail env.fp "E_BRAND_MISMATCH" s!"Carrier mismatch for brand '{tag}'." sp
-            else fail env.fp "E_UNAUTHORIZED_SEAL" s!"Only owner '{cb.info.owner}' may call '{bName}.trySeal'." sp
-    | .seal bName arg sp => do
-        let ⟨⟨tag, car, _⟩, hIntro⟩ ← resolveOwnedBrand env bName sp
-        let argT ← checkExpr env ctx (.plain car) arg
-        pure ⟨.plain (.brand tag car), CTerm.wrap tag hIntro argT⟩
+            fail env.fp "E_UNKNOWN_BRAND"
+              s!"Unknown runtime Brand/Opaque '{bName}' (type-only imports are not values)." sp
+    | .unwrap bName arg sp =>
+        match lookupAssoc env.tagScope bName with
+        | some ⟨tag, car, .brand owner .opaque⟩ =>
+            if hElim : (projectPol brands).canElim tag env.modName = true then do
+              let argT ← checkExpr env ctx (.plain (.brand tag car)) arg
+              pure ⟨.plain car, .unwrap tag hElim argT⟩
+            else
+              fail env.fp "E_UNAUTHORIZED_UNWRAP"
+                s!"Module '{env.modName}' cannot unwrap Opaque '{tag}' (owner: '{owner}')." sp
+        | some ⟨tag, _, .brand _ .transparent⟩ =>
+            fail env.fp "E_NOT_OPAQUE"
+              s!"Cannot call '.unwrap' on transparent Brand '{tag}'; transparent brands expose their carrier directly." sp
+        | some ⟨tag, _, .secret⟩ =>
+            fail env.fp "E_SECRET_OP"
+              s!"Secret '{tag}' cannot be unwrapped inside '*.sound.ts'." sp
+        | none =>
+            fail env.fp "E_UNKNOWN_BRAND"
+              s!"Unknown runtime Opaque '{bName}' (type-only imports are not values)." sp
   termination_by raw => (sizeOf raw, 0)
 
-  private def synthUndefCmp {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+  private def synthUndefCmp {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ)
       (e : RawExpr) (isEq : Bool) (sp : Span) :
-      ElabM (Σ d : DataTy, CTerm (ownerOfFromMeta brands) decls env.modName Γ d.toRTy) := do
+      ElabM (Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName Γ d.toRTy) := do
     let ⟨d, t⟩ ← synthExpr env ctx e
     match d, t with
     | ⟨true, _⟩, t =>
-        pure ⟨.plain .bool, CTerm.caseSum t (CTerm.litBool (!isEq)) (CTerm.litBool isEq)⟩
+        pure ⟨.plain .bool, .caseSum t (.litBool (!isEq)) (.litBool isEq)⟩
     | ⟨false, b⟩, _ =>
         fail env.fp "E_TYPE_MISMATCH" s!"Cannot compare non-optional '{b.pretty}' to undefined." sp
   termination_by (sizeOf e, 1)
 
-  private def synthEq {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+  private def synthEq {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ)
       (l r : RawExpr) (negate : Bool) (sp : Span) :
-      ElabM (Σ d : DataTy, CTerm (ownerOfFromMeta brands) decls env.modName Γ d.toRTy) := do
+      ElabM (Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName Γ d.toRTy) := do
     have := rawExpr_sizeOf_pos l
     have := rawExpr_sizeOf_pos r
     let ⟨dl, lt⟩ ← synthExpr env ctx l
@@ -453,26 +477,26 @@ mutual
     | ⟨true, _⟩, _ =>
         fail env.fp "E_TYPE_MISMATCH" "Cannot use '===' / '!==' on optional values except against undefined." sp
     | ⟨false, b⟩, lt =>
-        let eqTerm ← match unwrapBrands b lt with
+        let eqTerm ← match unwrapTransparent b lt with
           | ⟨.str, ls⟩ => do
               let rs ← checkExpr env ctx (.plain .str) r
-              pure (CTerm.pred2 .strEq ls rs)
+              pure (.pred2 .strEq ls rs)
           | ⟨.big, lb⟩ => do
               let rb ← checkExpr env ctx (.plain .big) r
-              pure (CTerm.pred2 .bigEq lb rb)
+              pure (.pred2 .bigEq lb rb)
           | ⟨.bool, lb⟩ => do
               let rb ← checkExpr env ctx (.plain .bool) r
-              pure (CTerm.ite lb rb (CTerm.ite rb (CTerm.litBool false) (CTerm.litBool true)))
+              pure (.ite lb rb (.ite rb (.litBool false) (.litBool true)))
           | ⟨other, _⟩ =>
               fail env.fp "E_TYPE_MISMATCH" s!"Equality only supported on string, bigint, boolean; got '{other.pretty}'." sp
-        let res := if negate then CTerm.ite eqTerm (CTerm.litBool false) (CTerm.litBool true) else eqTerm
+        let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
         pure ⟨.plain .bool, res⟩
   termination_by (sizeOf l + sizeOf r, 1)
 
-  private def checkIte {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+  private def checkIte {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ)
       (expected : DataTy) (c t e : RawExpr) :
-      ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ expected.toRTy) :=
+      ElabM (Term tsPrimSig (projectPol brands) env.modName Γ expected.toRTy) :=
     have := rawExpr_sizeOf_pos c
     have := rawExpr_sizeOf_pos t
     have := rawExpr_sizeOf_pos e
@@ -482,25 +506,25 @@ mutual
       (fun ctx' => checkExpr env ctx' expected e)
   termination_by (sizeOf c + sizeOf t + sizeOf e, 2)
 
-  private def synthRecordFields {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ) :
+  private def synthRecordFields {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ) :
       (rawFs : List (String × RawExpr)) →
       ElabM (Σ fs : List (String × Bool × BaseTy),
-        CTerm (ownerOfFromMeta brands) decls env.modName Γ (fieldsToRTy fs))
-    | [] => pure ⟨[], CTerm.lit .unit⟩
+        Term tsPrimSig (projectPol brands) env.modName Γ (fieldsToRTy fs))
+    | [] => pure ⟨[], .lit .unit⟩
     | (k, rawE) :: rest => do
         let ⟨d, t⟩ ← synthExpr env ctx rawE
         let ⟨fs', t'⟩ ← synthRecordFields env ctx rest
-        pure ⟨(k, d.opt, d.base) :: fs', CTerm.pair t t'⟩
+        pure ⟨(k, d.opt, d.base) :: fs', .pair t t'⟩
   termination_by rawFs => (sizeOf rawFs, 0)
 
-  private def checkExpr {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+  private def checkExpr {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ)
       (expected : DataTy) (raw : RawExpr) :
-      ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ expected.toRTy) :=
+      ElabM (Term tsPrimSig (projectPol brands) env.modName Γ expected.toRTy) :=
     match expected, raw with
     | ⟨true, _⟩, .undefLit _ =>
-        pure (CTerm.inr (CTerm.litBool false))
+        pure (.inr (.litBool false))
     | ⟨opt, .record expFs⟩, .obj rawFs sp => do
         let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp rawFs sp
         if sorted.map (·.1) != expFs.map (·.1) then
@@ -509,10 +533,10 @@ mutual
         else
           have : sizeOf sorted < 1 + sizeOf rawFs + sizeOf sp := by rw [hSz]; omega
           let inner ← checkRecordFields env ctx expFs sorted sp
-          let wrapOpt : (o : Bool) → CTerm (ownerOfFromMeta brands) decls env.modName Γ (fieldsToRTy expFs) →
-              CTerm (ownerOfFromMeta brands) decls env.modName Γ (optRTy o (fieldsToRTy expFs))
+          let wrapOpt : (o : Bool) → Term tsPrimSig (projectPol brands) env.modName Γ (fieldsToRTy expFs) →
+              Term tsPrimSig (projectPol brands) env.modName Γ (optRTy o (fieldsToRTy expFs))
             | false, t => t
-            | true,  t => CTerm.inl t
+            | true,  t => .inl t
           pure (wrapOpt opt inner)
     | expected, .ite c t e _ => checkIte env ctx expected c t e
     | expected, raw => do
@@ -527,39 +551,39 @@ mutual
   private def rawSpan : RawExpr → Span
     | .strLit _ sp | .bigLit _ sp | .boolLit _ sp | .undefLit sp | .var _ sp
     | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .prop _ _ sp | .ite _ _ _ sp
-    | .call _ _ sp | .trySeal _ _ sp | .seal _ _ sp => sp
+    | .call _ _ sp | .wrap _ _ sp | .unwrap _ _ sp => sp
 
-  private def checkRecordFields {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ) :
+  private def checkRecordFields {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ) :
       (expFs : List (String × Bool × BaseTy)) → (rawFs : List (String × RawExpr)) → Span →
-      ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ (fieldsToRTy expFs))
-    | [], [], _ => pure (CTerm.lit .unit)
+      ElabM (Term tsPrimSig (projectPol brands) env.modName Γ (fieldsToRTy expFs))
+    | [], [], _ => pure (.lit .unit)
     | (_, opt, b) :: restE, (_, rawE) :: restR, sp => do
         let v ← checkExpr env ctx ⟨opt, b⟩ rawE
         let r ← checkRecordFields env ctx restE restR sp
-        pure (CTerm.pair v r)
+        pure (.pair v r)
     | _, _, sp => fail env.fp "E_FIELD_MISMATCH" "Record field count mismatch." sp
   termination_by _ rawFs _ => (sizeOf rawFs, 0)
 
-  private def applyFnArgs {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-      {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ) (ret : DataTy) :
+  private def applyFnArgs {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+      (env : ElabEnv brands) (ctx : Ctx Γ) (ret : DataTy) :
       (ps : List DataTy) →
-      CTerm (ownerOfFromMeta brands) decls env.modName Γ (paramsToRTy ps ret.toRTy) →
+      Term tsPrimSig (projectPol brands) env.modName Γ (paramsToRTy ps ret.toRTy) →
       (args : List RawExpr) → Span →
-      ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ ret.toRTy)
+      ElabM (Term tsPrimSig (projectPol brands) env.modName Γ ret.toRTy)
     | [], fnT, [], _ => pure fnT
     | p :: ps, fnT, a :: rest, sp => do
         let aT ← checkExpr env ctx p a
-        applyFnArgs env ctx ret ps (CTerm.app fnT aT) rest sp
+        applyFnArgs env ctx ret ps (.app fnT aT) rest sp
     | ps, _, args, sp =>
         fail env.fp "E_ARITY_MISMATCH" s!"Expected {ps.length} argument(s), got {args.length}." sp
   termination_by _ _ args _ => (sizeOf args, 0)
 end
 
-private def checkStmts {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+private def checkStmts {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (env : ElabEnv brands) (ctx : Ctx Γ)
     (ret : DataTy) (stmts : List RawStmt) (spFallback : Span) :
-    ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ ret.toRTy) :=
+    ElabM (Term tsPrimSig (projectPol brands) env.modName Γ ret.toRTy) :=
   match stmts with
   | [] => fail env.fp "E_MISSING_RETURN" "Control path reaches end of block without returning." spFallback
   | [.ret expr _] => checkExpr env ctx ret expr
@@ -572,7 +596,7 @@ private def checkStmts {brands : List BrandMeta} {decls : BrandTable (projectPol
             pure ⟨d, ← checkExpr env ctx d init⟩
         | none => synthExpr env ctx init
       let body ← checkStmts env (.cons name (.val d) ctx) ret rest sp
-      pure (CTerm.letIn rhs body)
+      pure (termLetIn rhs body)
   | .ifStmt cond thn els sp :: rest => do
       if !els.isEmpty && !rest.isEmpty then
         fail env.fp "E_TRAILING_STMT"
@@ -589,28 +613,18 @@ private def checkStmts {brands : List BrandMeta} {decls : BrandTable (projectPol
           (fun ctx' => checkStmts env ctx' ret elsStmts sp)
 termination_by sizeOf stmts
 
-private def checkFnBody {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
+private def checkFnBody {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (env : ElabEnv brands) (ctx : Ctx Γ)
     (ret : DataTy) (body : List RawStmt) (sp : Span) :
     (ps : List (String × DataTy)) →
-    ElabM (CTerm (ownerOfFromMeta brands) decls env.modName Γ (paramsToRTy (ps.map (·.2)) ret.toRTy))
+    ElabM (Term tsPrimSig (projectPol brands) env.modName Γ (paramsToRTy (ps.map (·.2)) ret.toRTy))
   | [] => checkStmts env ctx ret body sp
   | (pName, pTy) :: ps => do
       checkFreshBind env ctx pName sp
       let restT ← checkFnBody env (.cons pName (.val pTy) ctx) ret body sp ps
-      pure (CTerm.lam restT)
+      pure (.lam restT)
 
-/-! ## 4. Three-Pass Project Elaboration & `VerifiedProject` -/
-
-private structure Pass1Brand where
-  info      : BrandMeta
-  span      : Span
-  fp        : String
-  typeEnv   : List (String × DataTy)
-  tagScope  : List (String × TagInfo)
-  paramName : String
-  paramTy?  : Option RawType
-  predBody  : List RawStmt
+/-! ## 4. Two-Pass Project Elaboration & `VerifiedProject` -/
 
 private structure Pass1Mod where
   file          : RawFile
@@ -621,13 +635,13 @@ private structure Pass1Mod where
   exportedTags  : List (String × TagInfo)
 
 private def soundTsRuntimeImports : List String :=
-  ["Sealed", "Secret", "Shape", "boundary"]
+  ["Brand", "Opaque", "Secret", "Shape", "boundary"]
 
 private def soundTsTypeImports : List String :=
-  ["Infer", "InferShape", "SealedValue", "SecretValue"]
+  ["Infer", "InferShape", "BrandValue", "OpaqueValue", "SecretValue"]
 
 private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
-    ElabM (Pass1Mod × List Pass1Brand × List Tag) := do
+    ElabM (Pass1Mod × List BrandMeta × List Tag) := do
   let mut typeEnv : List (String × DataTy) := []
   let mut tagScope : List (String × TagInfo) := []
   let mut seenTop : List String := []
@@ -678,13 +692,13 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           s!"Cannot import non-sound module '{imp.specifier}' inside '*.sound.ts'." imp.span
   let mut exportedTypes : List (String × DataTy) := []
   let mut exportedTags : List (String × TagInfo) := []
-  let mut p1Brands : List Pass1Brand := []
+  let mut p1Brands : List BrandMeta := []
   let mut p1SecretTags : List Tag := []
   for decl in f.decls do
     match decl with
     | .typeAlias exported name rawTy sp =>
         checkValidIdent f.filePath name sp
-        -- Single companion alias `export type Foo = Infer<typeof Foo>` for a local brand/secret
+        -- Single companion alias `export type Foo = Infer<typeof Foo>` for a local brand/opaque/secret
         let isCompanion := match rawTy with
           | .ref r => r == name && pendingCompanions.contains name
           | _ => false
@@ -700,30 +714,27 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           let resolved ← resolveRawType f.filePath typeEnv sp rawTy
           typeEnv := (name, resolved) :: typeEnv
           if exported then exportedTypes := (name, resolved) :: exportedTypes
-    | .brandDecl exported name tag shape paramName paramTy? predBody sp =>
+    | .brandDecl isOpaque exported name tag shape sp =>
         checkValidIdent f.filePath name sp
-        checkValidIdent f.filePath paramName sp
         if tag.isEmpty then
-          fail f.filePath "E_INVALID_TAG" "Brand tag must be a non-empty string." sp
+          fail f.filePath "E_INVALID_TAG" "Brand/Opaque tag must be a non-empty string." sp
         if seenTop.contains name then
-          fail f.filePath "E_SHADOWING" s!"Duplicate brand, secret, import, or type name '{name}'." sp
+          fail f.filePath "E_SHADOWING" s!"Duplicate brand, opaque, secret, import, or type name '{name}'." sp
         let carrierData ← resolveRawShape f.filePath tagScope sp shape
         if carrierData.opt then
           fail f.filePath "E_OPTIONAL_CARRIER"
-            s!"Brand '{tag}' carrier cannot be optional ('T | undefined')." sp
+            s!"Brand/Opaque '{tag}' carrier cannot be optional ('T | undefined')." sp
+        let mode : BrandMode := if isOpaque then .opaque else .transparent
         let bm : BrandMeta := {
-          localName := name, tag := tag, owner := f.modName, carrier := carrierData.base
+          localName := name, tag := tag, owner := f.modName, mode := mode, carrier := carrierData.base
         }
-        let ti : TagInfo := { tag := tag, carrier := carrierData.base, owner? := some f.modName }
+        let ti : TagInfo := { tag := tag, carrier := carrierData.base, kind := .brand f.modName mode }
         let brandTy : DataTy := .plain (.brand tag carrierData.base)
         seenTop := name :: seenTop
         pendingCompanions := name :: pendingCompanions
         typeEnv := (name, brandTy) :: typeEnv
         tagScope := (name, ti) :: tagScope
-        p1Brands := p1Brands ++ [{
-          info := bm, span := sp, fp := f.filePath, typeEnv := typeEnv, tagScope := tagScope,
-          paramName := paramName, paramTy? := paramTy?, predBody := predBody
-        }]
+        p1Brands := p1Brands ++ [bm]
         if exported then
           exportedTypes := (name, brandTy) :: exportedTypes
           exportedTags := (name, ti) :: exportedTags
@@ -732,7 +743,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
         if tag.isEmpty then
           fail f.filePath "E_INVALID_TAG" "Secret tag must be a non-empty string." sp
         if seenTop.contains name then
-          fail f.filePath "E_SHADOWING" s!"Duplicate brand, secret, import, or type name '{name}'." sp
+          fail f.filePath "E_SHADOWING" s!"Duplicate brand, opaque, secret, import, or type name '{name}'." sp
         let carrierData ← resolveRawShape f.filePath tagScope sp shape
         let carrierBase ← match carrierData with
           | ⟨false, .str⟩  => pure BaseTy.str
@@ -741,7 +752,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           | _ =>
               fail f.filePath "E_INVALID_SECRET_CARRIER"
                 s!"Secret '{tag}' carrier must be a plain primitive (Shape.str, Shape.big, or Shape.bool); got '{carrierData.pretty}'." sp
-        let ti : TagInfo := { tag := tag, carrier := carrierBase, owner? := none }
+        let ti : TagInfo := { tag := tag, carrier := carrierBase, kind := .secret }
         let secretTy : DataTy := .plain (.brand tag carrierBase)
         seenTop := name :: seenTop
         pendingCompanions := name :: pendingCompanions
@@ -756,34 +767,6 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     file := f, depNames := depNames, typeEnv := typeEnv, tagScope := tagScope,
     exportedTypes := exportedTypes, exportedTags := exportedTags
   }, p1Brands, p1SecretTags)
-
-private def pass2CompileBrand (allBrands : List BrandMeta) (b : Pass1Brand) :
-    ElabM { cb : CompiledBrand (projectPol allBrands) // cb.info = b.info } := do
-  if let some rawAnn := b.paramTy? then
-    let annTy ← resolveRawType b.fp b.typeEnv b.span rawAnn
-    if annTy != DataTy.plain b.info.carrier then
-      fail b.fp "E_CARRIER_MISMATCH"
-        s!"Predicate parameter annotation '{annTy.pretty}' does not match Shape carrier '{b.info.carrier.pretty}'."
-        b.span
-  let env : ElabEnv allBrands ([] : BrandTable (projectPol allBrands)) := {
-    fp := b.fp, modName := b.info.owner, typeEnv := b.typeEnv, tagScope := b.tagScope
-  }
-  let ctx : Ctx [b.info.carrier.toRTy] := .cons b.paramName (.val (.plain b.info.carrier)) .nil
-  let predT ← checkStmts env ctx (.plain .bool) b.predBody b.span
-  if hNo : NoIntroGates predT.1 then
-    pure ⟨{ info := b.info, pred := predT.1, hNoInt := hNo }, rfl⟩
-  else
-    fail b.fp "E_GATE_IN_PRED"
-      s!"Brand '{b.info.tag}' predicate cannot contain '.seal' or '.trySeal' gates." b.span
-
-private def pass2CompileAll (allBrands : List BrandMeta) :
-    (bs : List Pass1Brand) →
-    ElabM { ds : BrandTable (projectPol allBrands) // ds.map (·.info) = bs.map (·.info) }
-  | [] => pure ⟨[], rfl⟩
-  | b :: rest => do
-      let ⟨cb, hcb⟩ ← pass2CompileBrand allBrands b
-      let ⟨ds, hds⟩ ← pass2CompileAll allBrands rest
-      pure ⟨cb :: ds, by simp [hcb, hds]⟩
 
 private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
     (tagScope : List (String × TagInfo)) (isBoundary : Bool) (sp : Span) :
@@ -803,32 +786,31 @@ private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
         | _, _, _ => fail fp "E_SYNTAX" s!"Invalid parameter specification for '{p.name}'." sp
       pure ((p.name, d) :: (← resolveParams fp typeEnv tagScope isBoundary sp rest))
 
-private def projectExport {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
+private def projectExport {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
     (es : List (String × ExportSig)) →
-    CTerm (ownerOfFromMeta brands) decls m Γ (exportsToRTy es) →
-    Option (Σ s : ExportSig, CTerm (ownerOfFromMeta brands) decls m Γ s.toRTy)
+    Term tsPrimSig pol m Γ (exportsToRTy es) →
+    Option (Σ s : ExportSig, Term tsPrimSig pol m Γ s.toRTy)
   | [], _ => none
   | (k, s) :: rest, e =>
-      if k == target then some ⟨s, CTerm.fst e⟩
-      else projectExport target rest (CTerm.snd e)
+      if k == target then some ⟨s, .fst e⟩
+      else projectExport target rest (.snd e)
 
-private def wrapTopDecl {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} {es : List (String × ExportSig)}
+private def wrapTopDecl {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    {es : List (String × ExportSig)}
     (exported : Bool) (name : String) (sig : ExportSig)
-    (rhs : CTerm (ownerOfFromMeta brands) decls m Γ sig.toRTy)
-    (tail : CTerm (ownerOfFromMeta brands) decls m (sig.toRTy :: Γ) (exportsToRTy es)) :
+    (rhs : Term tsPrimSig pol m Γ sig.toRTy)
+    (tail : Term tsPrimSig pol m (sig.toRTy :: Γ) (exportsToRTy es)) :
     Σ es' : List (String × ExportSig),
-      CTerm (ownerOfFromMeta brands) decls m Γ (exportsToRTy es') :=
-  if exported then ⟨(name, sig) :: es, CTerm.letIn rhs (CTerm.pair (CTerm.var .here) tail)⟩
-  else ⟨es, CTerm.letIn rhs tail⟩
+      Term tsPrimSig pol m Γ (exportsToRTy es') :=
+  if exported then ⟨(name, sig) :: es, termLetIn rhs (.pair (.var .here) tail)⟩
+  else ⟨es, termLetIn rhs tail⟩
 
-private def elabDecls {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ) :
+private def elabDecls {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (env : ElabEnv brands) (ctx : Ctx Γ) :
     List RawDecl →
     ElabM (Σ es : List (String × ExportSig),
-      CTerm (ownerOfFromMeta brands) decls env.modName Γ (exportsToRTy es))
-  | [] => pure ⟨[], CTerm.lit .unit⟩
+      Term tsPrimSig (projectPol brands) env.modName Γ (exportsToRTy es))
+  | [] => pure ⟨[], .lit .unit⟩
   | decl :: rest =>
       match decl with
       | .typeAlias .. | .brandDecl .. | .secretDecl .. => elabDecls env ctx rest
@@ -850,26 +832,25 @@ private def elabDecls {brands : List BrandMeta} {decls : BrandTable (projectPol 
           let ⟨_, tail⟩ ← elabDecls env (.cons name (.fn sig) ctx) rest
           pure (wrapTopDecl exported name (.fn sig) fnT tail)
 
-private def bindImports {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {Γ : List (RTy tsPrimSig)} (env : ElabEnv brands decls) (ctx : Ctx Γ)
-    (remDecls : List RawDecl) :
+private def bindImports {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (env : ElabEnv brands) (ctx : Ctx Γ) (remDecls : List RawDecl) :
     List (Mod × String × String × Span) →
     ElabM (Σ es : List (String × ExportSig),
-      CTerm (ownerOfFromMeta brands) decls env.modName Γ (exportsToRTy es))
+      Term tsPrimSig (projectPol brands) env.modName Γ (exportsToRTy es))
   | [] => elabDecls env ctx remDecls
   | (depMod, imported, localName, sp) :: rest =>
       match ctx.lookup s!"<mod:{depMod}>" with
       | some ⟨.modRec depExps, mem⟩ =>
-          match projectExport imported depExps (CTerm.var mem) with
+          match projectExport imported depExps (.var mem) with
           | some ⟨sig, rhs⟩ => do
               checkFreshBind env ctx localName sp
               match sig, rhs with
               | .val d, rhs =>
                   let ⟨es, body⟩ ← bindImports env (.cons localName (.val d) ctx) remDecls rest
-                  pure ⟨es, CTerm.letIn rhs body⟩
+                  pure ⟨es, termLetIn rhs body⟩
               | .fn f, rhs =>
                   let ⟨es, body⟩ ← bindImports env (.cons localName (.fn f) ctx) remDecls rest
-                  pure ⟨es, CTerm.letIn rhs body⟩
+                  pure ⟨es, termLetIn rhs body⟩
           | none =>
               if env.isBoundDecl localName || (lookupAssoc env.typeEnv localName).isSome then
                 bindImports env ctx remDecls rest
@@ -884,14 +865,14 @@ private def buildDepCtx :
   | [] => .nil
   | (m, es) :: rest => .cons s!"<mod:{m}>" (.modRec es) (buildDepCtx rest)
 
-private def elabModule {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    (prev : List (CheckedMod (ownerOfFromMeta brands) decls)) (pm : Pass1Mod) :
-    ElabM (CheckedMod (ownerOfFromMeta brands) decls) := do
+private def elabModule {brands : List BrandMeta}
+    (prev : List (CheckedMod (projectPol brands))) (pm : Pass1Mod) :
+    ElabM (CheckedMod (projectPol brands)) := do
   let depPairs ← pm.depNames.mapM fun depMod =>
     match prev.find? (fun cm => cm.base.modName == depMod) with
     | some cm => pure (depMod, cm.surface.exports)
     | none    => fail pm.file.filePath "E_UNKNOWN_MOD" s!"Dependency '{depMod}' not elaborated."
-  let env : ElabEnv brands decls := {
+  let env : ElabEnv brands := {
     fp := pm.file.filePath, modName := pm.file.modName,
     typeEnv := pm.typeEnv, tagScope := pm.tagScope
   }
@@ -901,7 +882,7 @@ private def elabModule {brands : List BrandMeta} {decls : BrandTable (projectPol
       if imp.kind == "sound-file" && !imp.typeOnly then
         acc ++ imp.names.map (fun n => (imp.resolvedMod, n.imported, n.localName, imp.span))
       else acc) []
-  let ⟨modExports, bodyCT⟩ ← bindImports env depCtx pm.file.decls valueImps
+  let ⟨modExports, bodyTerm⟩ ← bindImports env depCtx pm.file.decls valueImps
   pure {
     surface := {
       modName  := pm.file.modName
@@ -910,8 +891,7 @@ private def elabModule {brands : List BrandMeta} {decls : BrandTable (projectPol
       depNames := pm.depNames
     }
     impTys := depPairs.map (fun d => exportsToRTy d.2)
-    body   := bodyCT.1
-    hDecl  := bodyCT.2
+    body   := bodyTerm
   }
 
 /-! ## 5. Entrypoint `checkProject` -/
@@ -924,33 +904,30 @@ def checkProject (req : RawProject) : ElabM VerifiedProject := do
   let sorted ← match topoSortSoundFiles req.files with
     | .ok fs   => pure fs
     | .error e => fail "<project>" "E_IMPORT_CYCLE" e
-  -- Pass 1: resolve brands, secrets & types in topological order
+  -- Pass 1: resolve Brand / Opaque / Secret & types in topological order
   let mut p1Mods : List Pass1Mod := []
-  let mut p1Brands : List Pass1Brand := []
+  let mut allBrands : List BrandMeta := []
   let mut p1SecretTags : List Tag := []
   for f in sorted do
     let (pm, bs, stags) ← pass1File p1Mods f
     p1Mods := p1Mods ++ [pm]
-    p1Brands := p1Brands ++ bs
+    allBrands := allBrands ++ bs
     p1SecretTags := p1SecretTags ++ stags
-  let allBrands : List BrandMeta := p1Brands.map (·.info)
-  -- CRITICAL: enforce global tag uniqueness across ALL Sealed brands AND ALL Secrets so
-  -- every declared Secret tag is strictly disjoint from `allBrands` (`ownerOf tag = none`).
+  -- CRITICAL: enforce global tag uniqueness across ALL Brand, Opaque, AND Secret declarations so
+  -- every declared Secret tag is strictly disjoint from `allBrands` (`findBrandMeta = none`).
   if hasDuplicateNames (allBrands.map (·.tag) ++ p1SecretTags) then
     fail "<project>" "E_DUPLICATE_BRAND_TAG"
-      "Duplicate Sealed brand or Secret tag in project (Sealed and Secret tags must be globally unique and disjoint)."
+      "Duplicate Brand, Opaque, or Secret tag in project (all tags must be globally unique and disjoint)."
   if hUniq : hasDuplicateNames (allBrands.map (·.tag)) = false then
-    -- Pass 2: compile all brand predicates & verify NoIntroGates via AllGates.decidable
-    let ⟨decls, hSync⟩ ← pass2CompileAll allBrands p1Brands
-    -- Pass 3: elaborate every module in topological order
-    let mut checkedList : List (CheckedMod (ownerOfFromMeta allBrands) decls) := []
+    -- Pass 2: elaborate every module in topological order
+    let mut checkedList : List (CheckedMod (projectPol allBrands)) := []
     for pm in p1Mods do
       let cm ← elabModule checkedList pm
       checkedList := checkedList ++ [cm]
-    match VerifiedProject.assemble allBrands decls hSync hUniq checkedList with
+    match VerifiedProject.assemble allBrands hUniq checkedList with
     | .ok vp   => pure vp
     | .error e => fail "<project>" "E_LINK_MISMATCH" e
   else
-    fail "<project>" "E_DUPLICATE_BRAND_TAG" "Duplicate brand tag declared in project."
+    fail "<project>" "E_DUPLICATE_BRAND_TAG" "Duplicate Brand/Opaque tag declared in project."
 
 end SoundTs

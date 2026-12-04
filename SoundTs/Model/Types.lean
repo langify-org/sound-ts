@@ -1,10 +1,14 @@
 import SoundTs.Model.Prim
 
 /-!
-  SoundTs/Types.lean
-  ===================
-  First-order data-type core (`BaseTy` / `DataTy`) + top-level function signatures (`FnSig` /
-  `ExportSig`) with total erasure to `Residual.RTy tsPrimSig`.
+  SoundTs/Model/Types.lean
+  =========================
+  First-order data-type core (`BaseTy` / `DataTy`), top-level function signatures (`FnSig` /
+  `ExportSig`), total erasure to `Residual.RTy tsPrimSig`, and the 2-bit abstract-type
+  `BoundaryPolicy` (`BrandMode`, `BrandMeta`, `projectPol`):
+  - `Brand`  (`mode = .transparent`): `(owner, all)`  — owner introduces, everyone eliminates.
+  - `Opaque` (`mode = .opaque`):      `(owner, owner)` — owner introduces and eliminates.
+  - `Secret` (unowned, absent from `brands`): `(none, none)` — neither intro nor elim in `*.sound.ts`.
 
   By construction (zero separate validation passes):
   - Nested `undefined` (`(T | undefined) | undefined`) is unrepresentable (`DataTy.opt : Bool`).
@@ -162,7 +166,71 @@ def exportsToRTy : List (String × ExportSig) → RTy tsPrimSig
   | []            => .base .unit
   | (_, e) :: rest => .pair e.toRTy (exportsToRTy rest)
 
-/-! ## 5. Deterministic Pretty-Printers -/
+/-! ## 5. 2-Bit Abstract-Type Metadata & Universal Policy Theorems -/
+
+inductive BrandMode where
+  | transparent
+  | opaque
+  deriving DecidableEq, Repr
+
+def BrandMode.pretty : BrandMode → String
+  | .transparent => "transparent"
+  | .opaque      => "opaque"
+
+structure BrandMeta where
+  localName : String
+  tag       : Tag
+  owner     : Mod
+  mode      : BrandMode
+  carrier   : BaseTy
+  deriving DecidableEq
+
+def findBrandMeta (brands : List BrandMeta) (tag : Tag) : Option BrandMeta :=
+  brands.find? (fun b => b.tag == tag)
+
+def ownerOfFromMeta (brands : List BrandMeta) (tag : Tag) : Option Mod :=
+  (findBrandMeta brands tag).map (·.owner)
+
+/-- Global project 2-bit `BoundaryPolicy`:
+    - `Brand`  (`.transparent`, owned): `canIntro` owner-only, `canElim` everywhere.
+    - `Opaque` (`.opaque`,      owned): `canIntro` owner-only, `canElim` owner-only.
+    - `Secret` (unowned, `none`):       `canIntro = false`,    `canElim = false` everywhere. -/
+def projectPol (brands : List BrandMeta) : BoundaryPolicy where
+  canIntro tag m := (findBrandMeta brands tag).map (·.owner) == some m
+  canElim  tag m :=
+    match findBrandMeta brands tag with
+    | some b =>
+        match b.mode with
+        | .transparent => true
+        | .opaque      => b.owner == m
+    | none => false
+
+/-- Universal introduction-ownership theorem: only the declaring owner satisfies `canIntro`. -/
+theorem projectPol_intro_owner (brands : List BrandMeta) :
+    ∀ tag owner m', ownerOfFromMeta brands tag = some owner →
+      (projectPol brands).canIntro tag m' = true → m' = owner := by
+  intro tag owner m' hOwn hIntro
+  dsimp [projectPol] at hIntro
+  dsimp [ownerOfFromMeta] at hOwn
+  rw [hOwn] at hIntro
+  exact (Option.some.inj (beq_iff_eq.mp hIntro)).symm
+
+/-- Universal opaque-elimination theorem: only the declaring owner satisfies `canElim` for `.opaque`. -/
+theorem projectPol_elim_opaque_owner (brands : List BrandMeta) {tag : Tag} {b : BrandMeta}
+    (hFind : findBrandMeta brands tag = some b) (hOpaque : b.mode = .opaque) :
+    ∀ m', (projectPol brands).canElim tag m' = true → m' = b.owner := by
+  intro m' hElim
+  simp only [projectPol, hFind, hOpaque] at hElim
+  exact (beq_iff_eq.mp hElim).symm
+
+/-- Universal non-eliminability theorem: unowned (`Secret`) tags satisfy `canElim = false` everywhere. -/
+theorem projectPol_elim_unowned (brands : List BrandMeta) (tag : Tag) (m : Mod)
+    (hUnowned : findBrandMeta brands tag = none) :
+    (projectPol brands).canElim tag m = false := by
+  dsimp [projectPol]
+  rw [hUnowned]
+
+/-! ## 6. Deterministic Pretty-Printers -/
 
 mutual
   def BaseTy.pretty : BaseTy → String

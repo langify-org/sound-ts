@@ -3,21 +3,21 @@ import SoundTs.Model.Project
 /-!
   SoundTs/Model/Cert.lean
   ========================
-  Machine-checked soundness theorems (ZERO dependency on `Frontend`, `Json`, or `IO`):
-  `Residual.evalDAG_of_dagSig`, `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`,
-  `Residual.graph_cert`, and `Residual.dag_negative_seal_set_rel`:
-  1. `VerifiedProject.eval` & `VerifiedProject.evalDAG_eq_eval`: computable total DAG evaluation.
-  2. `verifiedProject_sound`, `verifiedProject_zero_residual_unconditional`, &
-     `verifiedProject_non_owner_zero_local_obls`: residual `Γ` soundness (`Residual.Cert`) for Positive Seals.
-  3. `VerifiedProject.decl_tracked`: non-vacuity and exact predicate faithfulness.
-  4. `checkDataRel_iff_rel`: exact equivalence between executable `checkDataRel` (used in
-     Value-Seam differential testing against JS `validateAndFreeze` / `boundary`) and the
-     upstream semantic relation `Rel ... (PosBoxRelFamily (trackedPreds ...))`.
-  5. `verifiedProject_noninterference`, `verifiedProject_export_fn_rel`,
-     `verifiedProject_export_fn_sound`, & `verifiedProject_export_fn_noninterference`:
-     `Rbox`-parametric per-export soundness (Positive Seals) and unconditional project-level /
-     per-export multi-argument non-interference for every unowned (Secret) tag, even when Positive
-     Seals coexist in the return type (`verifiedProject_rel_eq_of_no_secret`).
+  Machine-checked 2-bit abstract-type theorems (ZERO dependency on `Frontend`, `Json`, or `IO`):
+  1. `VerifiedProject.eval` & `VerifiedProject.evalDAG_eq_eval`: computable total DAG evaluation
+     via `Residual.evalDAG_of_dagSig`.
+  2. `verifiedProject_non_owner_zero_wrap_gates`: non-owner modules introduce zero wrap gates
+     for owned tags (`Brand` / `Opaque`), via `Residual.collectMultiOwnerGates_non_owner_nil`.
+  3. `verifiedProject_noninterference` & `verifiedProject_export_fn_noninterference`:
+     unconditional project-level and per-export multi-argument non-interference for every unowned
+     `Secret` tag (`(none, none)`), even alongside `Brand` (`(owner, all)`) and `Opaque` (`(owner, owner)`).
+  4. `verifiedProject_export_fn_rel`: generic `Rbox`-parametric per-export projection &
+     multi-argument relational theorem (`paramsTupleRTy`).
+  5. `verifiedProject_opaque_noninterference_non_owner`,
+     `verifiedProject_opaque_export_fn_noninterference`, &
+     `verifiedProject_opaque_non_owner_rep_independence`:
+     full non-interference and bi-sealed ADT representation independence for every `Opaque` brand
+     outside its declaring owner module.
 
   ZERO `sorry`, ZERO custom axioms.
 -/
@@ -26,27 +26,7 @@ namespace SoundTs
 
 open Residual
 
-/-! ## 1. Modular Residual Soundness Certificates -/
-
-def VerifiedProject.extractor (p : VerifiedProject) :
-    ModularExtractor
-      (MultiOwnerGate.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit)
-        p.ownerOf (declBrandPs p.decls))
-      (CheckedMod p.ownerOf p.decls)
-      (Option (RTy tsPrimSig)) :=
-  gateExtractor p.ownerOf (declBrandPs p.decls)
-    (fun m => m.base)
-    (fun m => (collectMultiOwnerGates p.ownerOf m.base.body).filter MultiOwnerGate.isWrap)
-    (fun m h => collectMultiOwnerGates_wrapOnly_sound p.ownerOf (declBrandPs p.decls) m.base.body m.hDecl h)
-    (projectPol_intro_owner p.brands)
-
-def VerifiedProject.localResidual (p : VerifiedProject) (i : Fin p.numMods) :
-    List (MultiOwnerGate tsPrimSig p.pol) :=
-  localOblsOf p.extractor p.dag i
-
-def VerifiedProject.residualObls (p : VerifiedProject) (root : Fin p.numMods) :
-    List (MultiOwnerGate tsPrimSig p.pol) :=
-  transitiveObls p.extractor p.dag root
+/-! ## 1. Computable Total DAG Evaluation -/
 
 /-- Total, computable evaluation of module `root` in a `VerifiedProject`, guaranteed to succeed
     with exact export type `exportsToRTy (p.dag.impl root).surface.exports` via `evalDAG_of_dagSig`. -/
@@ -89,36 +69,23 @@ private theorem evalDAG_val_eq_eval {p : VerifiedProject} {root : Fin p.numMods}
     v = p.eval root :=
   eq_of_heq (Sigma.mk.inj (Option.some.inj (hev.symm.trans (p.evalDAG_eq_eval root)))).2
 
-theorem verifiedProject_sound (p : VerifiedProject) (root : Fin p.numMods) :
-    Cert (MultiOwnerGate.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit)
-            p.ownerOf (declBrandPs p.decls))
-         (p.residualObls root)
-         (Rel (fun _ x y => x = y)
-           (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-           (exportsToRTy (p.dag.impl root).surface.exports)
-           (p.eval root) (p.eval root)) := by
-  have hSpec : specOf p.extractor p.dag root = some (p.dag.impl root).base.expTy :=
-    (specOf_gateExtractor_eq_dagSig _ _ _ _ _ _ p.dag root).trans (p.hWellLinked root)
-  refine ⟨fun hAll => ?_⟩
-  rcases (graph_cert p.extractor p.dag root).sound hAll _ hSpec with ⟨v, hev, hRel⟩
-  exact evalDAG_val_eq_eval hev ▸ hRel
+/-! ## 2. Tag Classification & Non-Owner Zero Wrap Gates -/
 
-theorem verifiedProject_zero_residual_unconditional (p : VerifiedProject) (root : Fin p.numMods)
-    (hEmpty : p.residualObls root = []) :
-    Rel (fun _ x y => x = y)
-      (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-      (exportsToRTy (p.dag.impl root).surface.exports)
-      (p.eval root) (p.eval root) :=
-  (verifiedProject_sound p root).sound (by rw [hEmpty]; intro _ h; cases h)
+/-- An unowned tag (`findBrandMeta p.brands tag = none`) is a reader-free `Secret` (`(none, none)`). -/
+@[reducible] def VerifiedProject.isSecretTag (p : VerifiedProject) (tag : Tag) : Prop :=
+  findBrandMeta p.brands tag = none
 
-theorem verifiedProject_non_owner_zero_local_obls (p : VerifiedProject) (i : Fin p.numMods)
-    (hNoOwn : ∀ tag, p.ownerOf tag ≠ some (p.dag.impl i).base.modName) :
-    p.localResidual i = [] := by
-  dsimp [VerifiedProject.localResidual, localOblsOf, VerifiedProject.extractor, gateExtractor]
-  rw [collectMultiOwnerGates_non_owner_nil p.ownerOf hNoOwn (p.dag.impl i).base.body]
-  rfl
+/-- Boolean test for owned (`Brand` or `Opaque`) tags. -/
+@[reducible] def VerifiedProject.isOwnedTag (p : VerifiedProject) (tag : Tag) : Bool :=
+  (findBrandMeta p.brands tag).isSome
 
-/-! ## 2. Non-Vacuity & Exact Predicate Faithfulness -/
+/-- An `Opaque` tag (`(owner, owner)`) owned by a specific module `owner`. -/
+@[reducible] def VerifiedProject.isOpaqueOwnedBy (p : VerifiedProject) (tag : Tag) (owner : Mod) : Prop :=
+  ∃ b, findBrandMeta p.brands tag = some b ∧ b.mode = .opaque ∧ b.owner = owner
+
+/-- Any `Opaque` tag (`(owner, owner)`). -/
+@[reducible] def VerifiedProject.isOpaqueTag (p : VerifiedProject) (tag : Tag) : Prop :=
+  ∃ b, findBrandMeta p.brands tag = some b ∧ b.mode = .opaque
 
 private theorem find?_eq_some_of_mem_unique {α : Type} (key : α → String) :
     ∀ (xs : List α), hasDuplicateNames (xs.map key) = false →
@@ -144,204 +111,27 @@ private theorem find?_eq_some_of_mem_unique {α : Type} (key : α → String) :
         simp only [List.find?, hne]
         exact find?_eq_some_of_mem_unique key ys hRest x hmem
 
-theorem VerifiedProject.decl_tracked (p : VerifiedProject) {cb : CompiledBrand p.pol}
-    (hMem : cb ∈ p.decls) :
-    p.ownerOf cb.info.tag = some cb.info.owner ∧
-    (∀ v : SemTy (fun _ => Unit) cb.info.carrier.toRTy,
-      declBrandPs p.decls cb.info.tag cb.info.carrier.toRTy v ↔
-        denote (ρ := fun _ => Unit) cb.pred (v, ()) = true) := by
-  have hUniqDecls : hasDuplicateNames (p.decls.map (fun b => b.info.tag)) = false := by
-    have hMap : p.decls.map (fun b => b.info.tag) = p.brands.map (·.tag) :=
-      List.map_map.symm.trans (congrArg (List.map (·.tag)) p.hBrandSync)
-    rw [hMap]
-    exact p.hUniqueTags
-  have hFindDecl : p.decls.find? (fun b => b.info.tag == cb.info.tag) = some cb :=
-    find?_eq_some_of_mem_unique (fun b => b.info.tag) p.decls hUniqDecls cb hMem
-  have hInfoMem : cb.info ∈ p.brands := p.hBrandSync ▸ List.mem_map_of_mem hMem
-  have hFindMeta : p.brands.find? (fun b => b.tag == cb.info.tag) = some cb.info :=
-    find?_eq_some_of_mem_unique (·.tag) p.brands p.hUniqueTags cb.info hInfoMem
-  refine ⟨?_, ?_⟩
-  · dsimp [VerifiedProject.ownerOf, ownerOfFromMeta]
-    rw [hFindMeta]
-    rfl
-  · intro v
-    dsimp [declBrandPs]
-    rw [hFindDecl]
-    exact ⟨fun ⟨h, hv⟩ => by cases h; exact hv, fun hv => ⟨rfl, hv⟩⟩
+/-- Every brand declared in `p.brands` resolves uniquely to itself via `findBrandMeta`. -/
+theorem VerifiedProject.findBrandMeta_of_mem (p : VerifiedProject) {b : BrandMeta}
+    (hMem : b ∈ p.brands) :
+    findBrandMeta p.brands b.tag = some b := by
+  dsimp [findBrandMeta]
+  exact find?_eq_some_of_mem_unique (·.tag) p.brands p.hUniqueTags b hMem
 
-/-! ## 3. Machine-Checked Value-Seam Validator (`checkDataRel_iff_rel`) -/
+/-- All local introduction wrap gates emitted by module `i` for tags owned by module `i`. -/
+def VerifiedProject.localWrapGates (p : VerifiedProject) (i : Fin p.numMods) :
+    List (MultiOwnerGate tsPrimSig p.pol) :=
+  (collectMultiOwnerGates p.ownerOf (p.dag.impl i).base.body).filter MultiOwnerGate.isWrap
 
-mutual
-  def checkBaseRel {pol : BoundaryPolicy} (decls : BrandTable pol) :
-      (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → Bool
-    | .str,  _ => true
-    | .big,  _ => true
-    | .bool, _ => true
-    | .record fs, v => checkFieldsRel decls fs v
-    | .brand tag carrier, v =>
-        let innerOk := checkBaseRel decls carrier v
-        let predOk :=
-          match decls.find? (fun b => b.info.tag == tag) with
-          | some cb =>
-              if hEq : carrier.toRTy = cb.info.carrier.toRTy then
-                denote (ρ := fun _ => Unit) cb.pred (hEq ▸ v, ())
-              else false
-          | none => true
-        innerOk && predOk
+/-- Non-owner modules introduce zero wrap gates for owned tags. -/
+theorem verifiedProject_non_owner_zero_wrap_gates (p : VerifiedProject) (i : Fin p.numMods)
+    (hNoOwn : ∀ tag, p.ownerOf tag ≠ some (p.dag.impl i).base.modName) :
+    p.localWrapGates i = [] := by
+  dsimp [VerifiedProject.localWrapGates]
+  rw [collectMultiOwnerGates_non_owner_nil p.ownerOf hNoOwn (p.dag.impl i).base.body]
+  rfl
 
-  def checkFieldsRel {pol : BoundaryPolicy} (decls : BrandTable pol) :
-      (fs : List (String × Bool × BaseTy)) → SemTy (fun _ => Unit) (fieldsToRTy fs) → Bool
-    | [], _ => true
-    | (_, opt, b) :: rest, (v, r) =>
-        checkOptBaseRel decls opt b v && checkFieldsRel decls rest r
-
-  def checkOptBaseRel {pol : BoundaryPolicy} (decls : BrandTable pol) :
-      (opt : Bool) → (b : BaseTy) → SemTy (fun _ => Unit) (optRTy opt b.toRTy) → Bool
-    | false, b, v => checkBaseRel decls b v
-    | true,  b, v =>
-        match v with
-        | .inl x => checkBaseRel decls b x
-        | .inr _ => true
-end
-
-@[reducible] def checkDataRel {pol : BoundaryPolicy} (decls : BrandTable pol)
-    (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : Bool :=
-  checkOptBaseRel decls d.opt d.base v
-
-private theorem find?_map_eq {α β : Type} (f : α → β) (q : β → Bool) :
-    ∀ (xs : List α), (xs.map f).find? q = (xs.find? (fun x => q (f x))).map f
-  | [] => rfl
-  | x :: xs => by
-      simp only [List.map, List.find?]
-      cases h : q (f x) <;> simp [find?_map_eq f q xs]
-
-private theorem ownerOf_eq_find?_decls (p : VerifiedProject) (tag : Tag) :
-    p.ownerOf tag = (p.decls.find? (fun b => b.info.tag == tag)).map (fun cb => cb.info.owner) := by
-  dsimp [VerifiedProject.ownerOf, ownerOfFromMeta]
-  have h : p.brands.find? (fun b => b.tag == tag) =
-      (p.decls.find? (fun b => b.info.tag == tag)).map (·.info) := by
-    calc p.brands.find? (fun b => b.tag == tag)
-      _ = (p.decls.map (·.info)).find? (fun b => b.tag == tag) :=
-            congrArg (List.find? (fun b => b.tag == tag)) p.hBrandSync.symm
-      _ = (p.decls.find? (fun b => b.info.tag == tag)).map (·.info) :=
-            find?_map_eq (·.info) (fun b => b.tag == tag) p.decls
-  rw [h]
-  cases p.decls.find? (fun b => b.info.tag == tag) <;> rfl
-
-mutual
-  theorem checkBaseRel_iff_rel (p : VerifiedProject) :
-      ∀ (b : BaseTy) (v : SemTy (fun _ => Unit) b.toRTy),
-        checkBaseRel p.decls b v = true ↔
-          Rel (fun _ x y => x = y)
-            (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-            b.toRTy v v
-    | .str,  v => by rw [checkBaseRel]; dsimp [BaseTy.toRTy, Rel]; exact ⟨fun _ => rfl, fun _ => rfl⟩
-    | .big,  v => by rw [checkBaseRel]; dsimp [BaseTy.toRTy, Rel]; exact ⟨fun _ => rfl, fun _ => rfl⟩
-    | .bool, v => by rw [checkBaseRel]; dsimp [BaseTy.toRTy, Rel]; exact ⟨fun _ => rfl, fun _ => rfl⟩
-    | .record fs, v => by
-        rw [checkBaseRel]; dsimp [BaseTy.toRTy]; exact checkFieldsRel_iff_rel p fs v
-    | .brand tag carrier, v => by
-        rw [checkBaseRel]
-        dsimp only [BaseTy.toRTy, Rel, PosBoxRelFamily, trackedPreds, declBrandPs]
-        rw [Bool.and_eq_true, ownerOf_eq_find?_decls p tag]
-        have ih := checkBaseRel_iff_rel p carrier v
-        cases hFind : p.decls.find? (fun b => b.info.tag == tag) with
-        | none =>
-            dsimp only [Option.map_none]
-            rw [ih]
-            exact ⟨fun ⟨hIn, _⟩ => ⟨hIn, True.intro, True.intro⟩, fun ⟨hIn, _, _⟩ => ⟨hIn, rfl⟩⟩
-        | some cb =>
-            dsimp only [Option.map_some]
-            rw [ih]
-            by_cases hEq : carrier.toRTy = cb.info.carrier.toRTy
-            · rw [dite_eq_left hEq]
-              exact ⟨fun ⟨hIn, hPred⟩ => ⟨hIn, ⟨hEq, hPred⟩, ⟨hEq, hPred⟩⟩,
-                     fun ⟨hIn, ⟨_, hPred⟩, _⟩ => ⟨hIn, hPred⟩⟩
-            · rw [dite_eq_right hEq]
-              exact ⟨fun ⟨_, hF⟩ => Bool.noConfusion hF, fun ⟨_, ⟨h', _⟩, _⟩ => absurd h' hEq⟩
-
-  theorem checkFieldsRel_iff_rel (p : VerifiedProject) :
-      ∀ (fs : List (String × Bool × BaseTy)) (v : SemTy (fun _ => Unit) (fieldsToRTy fs)),
-        checkFieldsRel p.decls fs v = true ↔
-          Rel (fun _ x y => x = y)
-            (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-            (fieldsToRTy fs) v v
-    | [], v => by rw [checkFieldsRel]; dsimp [fieldsToRTy, Rel]; exact ⟨fun _ => rfl, fun _ => rfl⟩
-    | (_, opt, b) :: rest, (v, r) => by
-        rw [checkFieldsRel]
-        dsimp only [fieldsToRTy, Rel]
-        rw [Bool.and_eq_true, checkOptBaseRel_iff_rel p opt b v, checkFieldsRel_iff_rel p rest r]
-
-  theorem checkOptBaseRel_iff_rel (p : VerifiedProject) :
-      ∀ (opt : Bool) (b : BaseTy) (v : SemTy (fun _ => Unit) (optRTy opt b.toRTy)),
-        checkOptBaseRel p.decls opt b v = true ↔
-          Rel (fun _ x y => x = y)
-            (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-            (optRTy opt b.toRTy) v v
-    | false, b, v => by rw [checkOptBaseRel]; exact checkBaseRel_iff_rel p b v
-    | true,  b, .inl x => by rw [checkOptBaseRel]; exact checkBaseRel_iff_rel p b x
-    | true,  _, .inr _ => by rw [checkOptBaseRel]; dsimp [optRTy, Rel]; exact ⟨fun _ => rfl, fun _ => rfl⟩
-end
-
-/-- **Value-Seam Specification Theorem (`checkDataRel_iff_rel`)**:
-    For every `p : VerifiedProject`, every `d : DataTy`, and every value `v`, executable
-    `checkDataRel p.decls d v = true` holds IF AND ONLY IF `v` satisfies the exact upstream
-    logical relation `Rel ... (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))`. -/
-theorem checkDataRel_iff_rel (p : VerifiedProject) (d : DataTy)
-    (v : SemTy (fun _ => Unit) d.toRTy) :
-    checkDataRel p.decls d v = true ↔
-      Rel (fun _ x y => x = y)
-        (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-        d.toRTy v v :=
-  checkOptBaseRel_iff_rel p d.opt d.base v
-
-/-! ## 4. Unconditional Project-Level Negative-Seal Non-Interference -/
-
-/-- An unowned tag (`p.ownerOf tag = none`) is a reader-free Negative Seal (`Secret`):
-    `p.pol.canIntro tag m = false` and `p.pol.canElim tag m = false` in every module `m`. -/
-@[reducible] def VerifiedProject.isSecretTag (p : VerifiedProject) (tag : Tag) : Prop :=
-  p.ownerOf tag = none
-
-@[reducible] def VerifiedProject.isOwnedTag (p : VerifiedProject) (tag : Tag) : Bool :=
-  (p.ownerOf tag).isSome
-
-/-- **Unconditional Project-Level Non-Interference (`verifiedProject_noninterference`)**:
-    For EVERY `VerifiedProject` and EVERY module `root` — regardless of DAG topology, regardless
-    of residual gates `Γ`, and regardless of whether Positive Seals are also present — `p.eval root`
-    satisfies `Rel ... (NegBoxRelSet p.isSecretTag)`.
-
-    Every exported function maps any two input tuples that agree outside unowned (Secret) tags
-    to outputs that agree outside unowned (Secret) tags. -/
-theorem verifiedProject_noninterference (p : VerifiedProject) (root : Fin p.numMods) :
-    Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag)
-      (exportsToRTy (p.dag.impl root).surface.exports)
-      (p.eval root) (p.eval root) := by
-  rcases dag_negative_seal_set_rel (ρ := fun _ => Unit) p.isSecretTag
-      (p.dag.mapImpl (·.base)) root
-      (fun k _ tag hSec => by
-        dsimp [ModuleDAG.mapImpl, VerifiedProject.pol]
-        rw [projectPol_elim_unowned p.brands tag _ hSec]
-        decide)
-      (p.hWellLinked root) with ⟨v, hev, hRel⟩
-  exact evalDAG_val_eq_eval hev ▸ hRel
-
-/-- On any first-order type containing NO unowned (Secret) tags — including types containing
-    Positive Seals (`AdminUser`, `AuthorizedTask`, records, optionals) — `NegBoxRelSet p.isSecretTag`
-    collapses to strict propositional equality `v₁ = v₂`. -/
-theorem verifiedProject_rel_eq_of_no_secret (p : VerifiedProject) {τ : RTy tsPrimSig}
-    (hNoSec : τ.firstOrderBoxPred p.isOwnedTag = true)
-    {v₁ v₂ : SemTy (fun _ => Unit) τ}
-    (hRel : Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) τ v₁ v₂) :
-    v₁ = v₂ :=
-  rel_eq_of_box_inner p.isOwnedTag
-    (fun tag _ _ _ _ hOwned hBox =>
-      match hBox with
-      | Or.inl hNone => by
-          dsimp [VerifiedProject.isOwnedTag, VerifiedProject.isSecretTag] at hOwned hNone
-          rw [hNone] at hOwned
-          cases hOwned
-      | Or.inr hInner => hInner)
-    hNoSec hRel
+/-! ## 3. Generic Per-Export Projection & Multi-Argument Relational Lifting -/
 
 /-- Apply a curried semantic function of type `paramsToRTy ps ret` to a right-nested argument tuple
     of type `SemTy (fun _ => Unit) (paramsTupleRTy ps)`. -/
@@ -415,45 +205,51 @@ theorem verifiedProject_export_fn_rel (p : VerifiedProject) (root : Fin p.numMod
       Rbox (.fn sig) hExport hModRel with ⟨f, hProj, hfRel⟩
   exact ⟨f, hProj, fun _ _ hArgs => applyArgs_rel Rbox sig.params hfRel hArgs⟩
 
-/-- **Per-Export Positive-Seal Soundness (`verifiedProject_export_fn_sound`)**:
-    Discharging `p.residualObls root` guarantees that any exported function `exportName` of `root`
-    preserves all tracked Positive Seal invariants (`PosBoxRelFamily` / `checkDataRel = true`)
-    from valid argument tuples to its return value. -/
-theorem verifiedProject_export_fn_sound (p : VerifiedProject) (root : Fin p.numMods)
-    (exportName : String) (sig : FnSig)
-    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
-      some (exportName, .fn sig)) :
-    Cert (MultiOwnerGate.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit)
-            p.ownerOf (declBrandPs p.decls))
-         (p.residualObls root)
-         (∃ (f : SemTy (fun _ => Unit) sig.toRTy),
-           projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
-             some ⟨.fn sig, f⟩ ∧
-           ∀ (args : SemTy (fun _ => Unit) (paramsTupleRTy sig.params)),
-             Rel (fun _ x y => x = y)
-               (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-               (paramsTupleRTy sig.params) args args →
-             Rel (fun _ x y => x = y)
-               (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-               sig.ret.toRTy (applyArgs sig.params f args) (applyArgs sig.params f args) ∧
-             checkDataRel p.decls sig.ret (applyArgs sig.params f args) = true) :=
-  ⟨fun hAll =>
-    let ⟨f, hProj, hfRel⟩ := verifiedProject_export_fn_rel p root
-      (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-      ((verifiedProject_sound p root).sound hAll) exportName sig hExport
-    ⟨f, hProj, fun args hArgs =>
-      let hOut := hfRel args args hArgs
-      ⟨hOut, (checkDataRel_iff_rel p sig.ret _).mpr hOut⟩⟩⟩
+/-! ## 4. Unconditional `Secret` `(none, none)` Non-Interference -/
+
+/-- **Unconditional Project-Level Non-Interference (`verifiedProject_noninterference`)**:
+    For EVERY `VerifiedProject` and EVERY module `root` — regardless of DAG topology and regardless
+    of whether `Brand` or `Opaque` types coexist — `p.eval root` satisfies
+    `Rel ... (NegBoxRelSet p.isSecretTag)`. -/
+theorem verifiedProject_noninterference (p : VerifiedProject) (root : Fin p.numMods) :
+    Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag)
+      (exportsToRTy (p.dag.impl root).surface.exports)
+      (p.eval root) (p.eval root) := by
+  rcases dag_negative_seal_set_rel (ρ := fun _ => Unit) p.isSecretTag
+      (p.dag.mapImpl (·.base)) root
+      (fun k _ tag hSec => by
+        dsimp [ModuleDAG.mapImpl, VerifiedProject.pol]
+        rw [projectPol_elim_unowned p.brands tag _ hSec]
+        decide)
+      (p.hWellLinked root) with ⟨v, hev, hRel⟩
+  exact evalDAG_val_eq_eval hev ▸ hRel
+
+/-- On any first-order type containing NO unowned (`Secret`) tags — including types containing
+    `Brand` and `Opaque` tags, records, and optionals — `NegBoxRelSet p.isSecretTag` collapses
+    to strict propositional equality `v₁ = v₂`. -/
+theorem verifiedProject_rel_eq_of_no_secret (p : VerifiedProject) {τ : RTy tsPrimSig}
+    (hNoSec : τ.firstOrderBoxPred p.isOwnedTag = true)
+    {v₁ v₂ : SemTy (fun _ => Unit) τ}
+    (hRel : Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) τ v₁ v₂) :
+    v₁ = v₂ :=
+  rel_eq_of_box_inner p.isOwnedTag
+    (fun tag _ _ _ _ hOwned hBox =>
+      match hBox with
+      | Or.inl hNone => by
+          dsimp [VerifiedProject.isOwnedTag, VerifiedProject.isSecretTag] at hOwned hNone
+          rw [hNone] at hOwned
+          cases hOwned
+      | Or.inr hInner => hInner)
+    hNoSec hRel
 
 /-- **Per-Export Multi-Argument Non-Interference (`verifiedProject_export_fn_noninterference`)**:
     For EVERY `p : VerifiedProject`, EVERY module `root`, and EVERY exported function `exportName`
     of `root` (of any arity `0..N`), `projectExportSem` projects `exportName` from `p.eval root` to
     a semantic function `f` such that for ANY two argument tuples `args₁, args₂` agreeing outside
-    unowned (Secret) tags (`Rel ... (NegBoxRelSet p.isSecretTag) (paramsTupleRTy sig.params)`):
-    1. Outputs agree outside unowned (Secret) tags (`Rel ... (NegBoxRelSet p.isSecretTag)`).
-    2. If `sig.ret` contains no unowned (Secret) tags (`sig.ret.toRTy.firstOrderBoxPred p.isOwnedTag = true`,
-       Positive Seals like `AdminUser` allowed), outputs are strictly equal:
-       `applyArgs sig.params f args₁ = applyArgs sig.params f args₂`. -/
+    unowned (`Secret`) tags:
+    1. Outputs agree outside unowned (`Secret`) tags.
+    2. If `sig.ret` contains no unowned (`Secret`) tags (`Brand`/`Opaque` allowed), outputs are
+       strictly equal: `applyArgs sig.params f args₁ = applyArgs sig.params f args₂`. -/
 theorem verifiedProject_export_fn_noninterference (p : VerifiedProject) (root : Fin p.numMods)
     (exportName : String) (sig : FnSig)
     (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
@@ -472,5 +268,92 @@ theorem verifiedProject_export_fn_noninterference (p : VerifiedProject) (root : 
   let ⟨f, hProj, hfRel⟩ := verifiedProject_export_fn_rel p root
     (NegBoxRelSet p.isSecretTag) (verifiedProject_noninterference p root) exportName sig hExport
   ⟨f, hProj, hfRel, fun hNoSec _ _ hArgs => verifiedProject_rel_eq_of_no_secret p hNoSec (hfRel _ _ hArgs)⟩
+
+/-! ## 5. `Opaque` `(owner, owner)` Non-Interference & Representation Independence -/
+
+private theorem reachable_of_mapImpl {Impl Impl' : Type} {f : Impl → Impl'} {n : Nat}
+    {g : ModuleDAG n Impl} {i k : Fin n}
+    (h : Reachable (g.mapImpl f) i k) : Reachable g i k := by
+  induction h with
+  | refl i => exact .refl i
+  | step hdep _ ih => exact .step hdep ih
+
+theorem verifiedProject_rel_eq_of_not_tag {tag : Tag} {τ : RTy tsPrimSig}
+    (hNoTag : τ.firstOrderBoxPred (fun t => t != tag) = true)
+    {v₁ v₂ : SemTy (fun _ => Unit) τ}
+    (hRel : Rel (fun _ x y => x = y) (NegBoxRel tag) τ v₁ v₂) :
+    v₁ = v₂ :=
+  rel_eq_of_box_inner (fun t => t != tag)
+    (fun t _ _ _ _ hNe hBox =>
+      match hBox with
+      | Or.inl hEq => by simp [hEq] at hNe
+      | Or.inr hInner => hInner)
+    hNoTag hRel
+
+/-- **Opaque Non-Owner Subgraph Non-Interference (`verifiedProject_opaque_noninterference_non_owner`)**:
+    For any `Opaque` brand `b ∈ p.brands` (`b.mode = .opaque`), in any module `root` whose
+    transitive dependency cone in `p.dag` excludes `b.owner` (e.g., any non-owner module importing
+    only `import type` from `b.owner` or depending solely on non-owners), `b.tag` has `canElim = false`
+    throughout the cone and `p.eval root` satisfies `Rel ... (NegBoxRel b.tag)`. -/
+theorem verifiedProject_opaque_noninterference_non_owner (p : VerifiedProject)
+    {b : BrandMeta} (hMem : b ∈ p.brands) (hOpaque : b.mode = .opaque)
+    (root : Fin p.numMods)
+    (hNoOwner : ∀ k, Reachable p.dag root k → (p.dag.impl k).base.modName ≠ b.owner) :
+    Rel (fun _ x y => x = y) (NegBoxRel b.tag)
+      (exportsToRTy (p.dag.impl root).surface.exports)
+      (p.eval root) (p.eval root) := by
+  have hFind : findBrandMeta p.brands b.tag = some b := p.findBrandMeta_of_mem hMem
+  rcases dag_negative_seal_set_rel (ρ := fun _ => Unit) (· = b.tag)
+      (p.dag.mapImpl (·.base)) root
+      (fun k hk tag hEq hElim => by
+        subst hEq
+        exact hNoOwner k (reachable_of_mapImpl hk)
+          (projectPol_elim_opaque_owner p.brands hFind hOpaque _ hElim))
+      (p.hWellLinked root) with ⟨v, hev, hRel⟩
+  exact evalDAG_val_eq_eval hev ▸ hRel
+
+/-- Per-export non-interference for an `Opaque` brand `b` in any non-owner subgraph `root`. -/
+theorem verifiedProject_opaque_export_fn_noninterference (p : VerifiedProject)
+    {b : BrandMeta} (hMem : b ∈ p.brands) (hOpaque : b.mode = .opaque)
+    (root : Fin p.numMods)
+    (hNoOwner : ∀ k, Reachable p.dag root k → (p.dag.impl k).base.modName ≠ b.owner)
+    (exportName : String) (sig : FnSig)
+    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
+      some (exportName, .fn sig)) :
+    ∃ (f : SemTy (fun _ => Unit) sig.toRTy),
+      projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
+        some ⟨.fn sig, f⟩ ∧
+      (∀ args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy sig.params),
+        Rel (fun _ x y => x = y) (NegBoxRel b.tag) (paramsTupleRTy sig.params) args₁ args₂ →
+          Rel (fun _ x y => x = y) (NegBoxRel b.tag) sig.ret.toRTy
+            (applyArgs sig.params f args₁) (applyArgs sig.params f args₂)) ∧
+      (sig.ret.toRTy.firstOrderBoxPred (fun t => t != b.tag) = true →
+        ∀ args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy sig.params),
+          Rel (fun _ x y => x = y) (NegBoxRel b.tag) (paramsTupleRTy sig.params) args₁ args₂ →
+            applyArgs sig.params f args₁ = applyArgs sig.params f args₂) :=
+  let ⟨f, hProj, hfRel⟩ := verifiedProject_export_fn_rel p root
+    (NegBoxRel b.tag) (verifiedProject_opaque_noninterference_non_owner p hMem hOpaque root hNoOwner)
+    exportName sig hExport
+  ⟨f, hProj, hfRel, fun hNoTag _ _ hArgs => verifiedProject_rel_eq_of_not_tag hNoTag (hfRel _ _ hArgs)⟩
+
+/-- **Opaque Single-Module Bi-Sealed Representation Independence (`verifiedProject_opaque_non_owner_rep_independence`)**:
+    Even when a non-owner module `i` (`modName ≠ b.owner`) DOES import runtime functions from `b.owner`,
+    module `i` itself respects `ADTBoxRel b.tag R_ADT` for ANY representation relation `R_ADT`
+    (zero `.wrap` and zero `.unwrap` on `b.tag` inside `i`), enabling zero-obligation client preservation
+    under owner refactoring (`Residual.dag_bisealed_refactor_eq`). -/
+theorem verifiedProject_opaque_non_owner_rep_independence (p : VerifiedProject)
+    {b : BrandMeta} (hMem : b ∈ p.brands) (hOpaque : b.mode = .opaque)
+    (i : Fin p.numMods) (hNotOwner : (p.dag.impl i).base.modName ≠ b.owner)
+    (R_ADT : ∀ τ' : RTy tsPrimSig, SemTy (fun _ => Unit) τ' → SemTy (fun _ => Unit) τ' → Prop) :
+    RespectsRel (fun _ x y => x = y) (ADTBoxRel b.tag R_ADT) (p.dag.impl i).base.body := by
+  have hFind : findBrandMeta p.brands b.tag = some b := p.findBrandMeta_of_mem hMem
+  have hOwn : ownerOfFromMeta p.brands b.tag = some b.owner := by
+    dsimp [ownerOfFromMeta]
+    rw [hFind]
+    rfl
+  exact respectsRel_adt_of_ne
+    (fun m' hIntro => projectPol_intro_owner p.brands b.tag b.owner m' hOwn hIntro)
+    (projectPol_elim_opaque_owner p.brands hFind hOpaque)
+    hNotOwner (fun _ x y => x = y) R_ADT (p.dag.impl i).base.body
 
 end SoundTs
