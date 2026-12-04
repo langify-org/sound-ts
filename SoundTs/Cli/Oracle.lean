@@ -39,11 +39,24 @@ private def decodeBigIntJson (j : Json) : Except String Int :=
         | _, _ => .error "expected tagged bigint object"
   | _ => .error "expected tagged bigint object"
 
+private def decodeStrEnumVal : (ls : List String) → String →
+    Except String (SemTy (fun _ => Unit) (strEnumToRTy ls))
+  | [], s => .error s!"unknown string enum literal '{s}'"
+  | [x], s =>
+      if x == s then .ok ()
+      else .error s!"unknown string enum literal '{s}'"
+  | x :: x₂ :: rest, s =>
+      if x == s then .ok (.inl ())
+      else do return .inr (← decodeStrEnumVal (x₂ :: rest) s)
+
 mutual
   def decodeBaseVal : (b : BaseTy) → Json → Except String (SemTy (fun _ => Unit) b.toRTy)
     | .str,  j => j.getStr?
     | .big,  j => decodeBigIntJson j
     | .bool, j => j.getBool?
+    | .strEnum ls, j => do
+        let s ← j.getStr?
+        decodeStrEnumVal ls s
     | .brand _ c, j => decodeBaseVal c j
     | .record fs, j =>
         match j with
@@ -102,11 +115,19 @@ end
     Except String (SemTy (fun _ => Unit) d.toRTy) :=
   decodeOptBaseVal d.opt d.base j
 
+private def encodeStrEnumVal : (ls : List String) →
+    SemTy (fun _ => Unit) (strEnumToRTy ls) → String
+  | [], ()                  => ""
+  | [x], ()                 => x
+  | x :: _ :: _, .inl ()    => x
+  | _ :: x₂ :: rest, .inr r => encodeStrEnumVal (x₂ :: rest) r
+
 mutual
   def encodeBaseVal : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → Json
     | .str,  s => Json.str s
     | .big,  n => mkBigIntJson n
     | .bool, b => Json.bool b
+    | .strEnum ls, v => Json.str (encodeStrEnumVal ls v)
     | .brand _ c, v => encodeBaseVal c v
     | .record fs, v => Json.mkObj (encodeFieldsVal fs v)
     | .union disc vs, v => Json.mkObj (encodeVariantsVal disc vs v)

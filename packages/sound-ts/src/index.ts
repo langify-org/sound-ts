@@ -3,7 +3,7 @@
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
 // All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries, zero pred execution):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `opt`, `record`, `union`, `secret`).
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `record`, `union`, `secret`).
 // - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
 // - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
@@ -91,6 +91,7 @@ type ShapeNode =
   | { readonly kind: "str" }
   | { readonly kind: "big" }
   | { readonly kind: "bool" }
+  | { readonly kind: "enum"; readonly lits: ReadonlySet<string> }
   | { readonly kind: "opt"; readonly inner: ShapeNode }
   | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] }
   | {
@@ -141,6 +142,10 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       return typeof input === "bigint" ? input : FAIL;
     case "bool":
       return typeof input === "boolean" ? input : FAIL;
+    case "enum":
+      return typeof input === "string" && input.isWellFormed() && node.lits.has(input)
+        ? input
+        : FAIL;
     case "opt":
       return input === undefined ? undefined : validateAndFreeze(node.inner, input, active);
     case "record": {
@@ -237,6 +242,30 @@ export const Shape = Object.freeze({
   str: registerShape<string>({ kind: "str" }),
   big: registerShape<bigint>({ kind: "big" }),
   bool: registerShape<boolean>({ kind: "bool" }),
+
+  enum<const Lits extends readonly [string, string, ...string[]]>(
+    lits: Lits,
+  ): Shape<Lits[number]> {
+    if (!Array.isArray(lits) || lits.length < 2) {
+      throw new TypeError("Shape.enum: requires an array of at least 2 distinct string literals.");
+    }
+    const set = new Set<string>();
+    for (let i = 0; i < lits.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(lits, i);
+      if (!desc || !("value" in desc) || !desc.enumerable) {
+        throw new TypeError("Shape.enum: elements must be enumerable data properties.");
+      }
+      const lit = desc.value;
+      if (typeof lit !== "string" || !lit.isWellFormed()) {
+        throw new TypeError("Shape.enum: all literals must be well-formed strings.");
+      }
+      if (set.has(lit)) {
+        throw new TypeError(`Shape.enum: duplicate literal '${lit}'.`);
+      }
+      set.add(lit);
+    }
+    return registerShape<Lits[number]>({ kind: "enum", lits: set });
+  },
 
   opt<T>(inner: Shape<T>): Shape<T | undefined> {
     const innerNode = getShapeNode(inner, "Shape.opt");

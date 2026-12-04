@@ -31,11 +31,12 @@ inductive RawType where
   deriving Repr
 
 inductive RawShape where
-  | prim   (name : String)
-  | opt    (inner : RawShape)
-  | secret (secretName : String)
-  | record (fields : List (String × RawShape))
-  | union  (disc : String) (variants : List (String × RawShape))
+  | prim    (name : String)
+  | strEnum (lits : List String)
+  | opt     (inner : RawShape)
+  | secret  (secretName : String)
+  | record  (fields : List (String × RawShape))
+  | union   (disc : String) (variants : List (String × RawShape))
   deriving Repr
 
 inductive RawExpr where

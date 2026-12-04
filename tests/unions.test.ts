@@ -1032,4 +1032,495 @@ export function f(x: bigint): boolean {
       "E_UNKNOWN_VARIANT",
     );
   });
+
+  it("7. String-Literal Enum Types (Currency, 4x3 OrderState FSM, Shape.enum, Brand/Opaque): automatic PROVED [P], REFUTED [P], widening, and rejections", () => {
+    // 7a. 4x3 FSM (OrderState x OrderAction = 12 states) + Currency + Currency | undefined + widening + exhaustive fallback [P]
+    const validEnum = checkSources({
+      "enum_fsm.sound.ts": `
+import { Brand, Opaque, Shape, boundary, contract, type Infer } from "sound-ts";
+
+export type Currency = "USD" | "EUR" | "JPY";
+export type OrderState = "draft" | "paid" | "shipped" | "cancelled";
+export type OrderAction = "pay" | "ship" | "cancel";
+export type ActiveState = "draft" | "paid";
+
+export const DEFAULT_CURRENCY: Currency = "USD";
+
+export const CheckedCurrency = Brand("CheckedCurrency", Shape.enum(["USD", "EUR", "JPY"]));
+export type CheckedCurrency = Infer<typeof CheckedCurrency>;
+
+export const CurrencyCode = Opaque("CurrencyCode", Shape.enum(["USD", "EUR", "JPY"]));
+export type CurrencyCode = Infer<typeof CurrencyCode>;
+
+export function wrapCurrency(c: Currency): CheckedCurrency {
+  return CheckedCurrency.wrap(c);
+}
+
+export function wrapCode(c: Currency): CurrencyCode {
+  return CurrencyCode.wrap(c);
+}
+
+export function unwrapCode(code: CurrencyCode): Currency {
+  return CurrencyCode.unwrap(code);
+}
+
+const needPos = contract(
+  { requires: (x) => x > 0n },
+  (x: bigint): bigint => x,
+);
+
+const shipOnlyPaid = contract(
+  {
+    requires: (s) => s === "paid",
+    ensures: (_s, res) => res === "shipped",
+  },
+  (_s: OrderState): OrderState => "shipped",
+);
+
+// 4 x 3 = 12 states -> automatically PROVED [P] via RTy.enumFinite? (0 PBT trials!)
+export const transitionOrder = contract(
+  {
+    ensures: (state, action, next) =>
+      state === "draft"
+        ? action === "pay"
+          ? next === "paid"
+          : action === "cancel"
+            ? next === "cancelled"
+            : next === "draft"
+        : state === "paid"
+          ? action === "ship"
+            ? next === "shipped"
+            : action === "cancel"
+              ? next === "cancelled"
+              : next === "paid"
+          : next === state,
+  },
+  (state: OrderState, action: OrderAction): OrderState => {
+    if (state === "paid") {
+      if (action === "ship") {
+        return shipOnlyPaid(state);
+      } else if (action === "cancel") {
+        return "cancelled";
+      } else {
+        return state;
+      }
+    } else if (state === "draft") {
+      return action === "pay" ? "paid" : action === "cancel" ? "cancelled" : state;
+    } else if (state === "shipped") {
+      return state;
+    } else if (state === "cancelled") {
+      return state;
+    } else {
+      // Exhaustive fallback: narrowed to single literal -> folds to statically unreachable -> PROVED [P]!
+      const _dead = needPos(1n);
+      return state;
+    }
+  },
+);
+
+export function formatCurrency(c: Currency): string {
+  return "currency=" + c;
+}
+
+export function formatOptCurrency(c: Currency | undefined, inlineOpt: "USD" | "EUR" | "JPY" | undefined): string {
+  if (c === undefined) {
+    return inlineOpt === undefined ? "currency=" + DEFAULT_CURRENCY : inlineOpt + "!";
+  }
+  return c === "JPY" ? "YEN:" + c : "currency=" + c;
+}
+
+export function widenActive(s: ActiveState): OrderState {
+  return s;
+}
+
+export const acceptEnumBoundary = boundary(
+  [Shape.enum(["USD", "EUR", "JPY"]), Shape.opt(Shape.enum(["USD", "EUR", "JPY"]))],
+  (c: Currency, fallback: Currency | undefined): string =>
+    fallback === undefined ? "currency=" + c : c + "/" + fallback,
+);
+`,
+      "enum_client.sound.ts": `
+import { wrapCurrency, type CheckedCurrency, type CurrencyCode } from "./enum_fsm.sound.ts";
+
+export function readCheckedCurrency(c: CheckedCurrency): string {
+  if (c === "USD") {
+    return "US:" + c;
+  }
+  return "OTHER:" + c;
+}
+
+export function keepCheckedCurrency(c: CheckedCurrency): CheckedCurrency {
+  if (c === "JPY") {
+    return c;
+  }
+  return c;
+}
+
+export function relayCode(code: CurrencyCode): CurrencyCode {
+  return code;
+}
+
+export function mkDefaultChecked(): CheckedCurrency {
+  return wrapCurrency("USD");
+}
+`,
+    });
+
+    assert.equal(validEnum.ok, true, JSON.stringify(validEnum));
+    assert.deepEqual(validEnum.refuted, []);
+    assert.deepEqual(validEnum.abstractFailures, []);
+
+    const fsmMod = validEnum.modules.find((m) => m.modName === "enum_fsm")!;
+    assert.equal(fsmMod.grade, "PROVED", JSON.stringify(fsmMod));
+    assert.equal(fsmMod.stratum, "[P]");
+    assert.equal(fsmMod.obligations.length, 4, JSON.stringify(fsmMod.obligations));
+    for (const obl of fsmMod.obligations) {
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
+      assert.equal(obl.trials, 0);
+    }
+    const clientMod = validEnum.modules.find((m) => m.modName === "enum_client")!;
+    assert.equal(clientMod.grade, "PROVED");
+    assert.deepEqual(clientMod.wrapGates, []);
+
+    // 7b. Buggy 4-state transition -> CONTRACT_REFUTED [P] with `"draft"` counterexample
+    const buggyEnum = checkSources({
+      "buggy_fsm.sound.ts": `
+import { contract } from "sound-ts";
+
+export type OrderState = "draft" | "paid" | "shipped" | "cancelled";
+
+export const advance = contract(
+  {
+    ensures: (s, next) =>
+      s === "draft"
+        ? next === "paid"
+        : s === "paid"
+          ? next === "shipped"
+          : next === s,
+  },
+  (s: OrderState): OrderState => {
+    if (s === "draft") {
+      return "shipped";
+    }
+    if (s === "paid") {
+      return "shipped";
+    }
+    return s;
+  },
+);
+`,
+    });
+    assert.equal(buggyEnum.ok, false);
+    assert.equal(buggyEnum.refuted?.length, 1);
+    assert.equal(buggyEnum.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(buggyEnum.refuted?.[0]?.stratum, "[P]");
+    assert.equal(buggyEnum.refuted?.[0]?.counterexample, 's = "draft"');
+    assert.ok(buggyEnum.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+
+    // 7c. Abstract Mode catches weak ensures on strEnum-returning callee
+    const absEnum = checkSources({
+      "cur_prod.sound.ts": `
+import { contract } from "sound-ts";
+export type Currency = "USD" | "EUR" | "JPY";
+export const pickCurrency = contract(
+  { ensures: (_x, res) => res !== "JPY" },
+  (_x: bigint): Currency => "USD",
+);
+`,
+      "cur_cons.sound.ts": `
+import { contract } from "sound-ts";
+import { pickCurrency } from "./cur_prod.sound.ts";
+export const expectUsd = contract(
+  { ensures: (_x, ok) => ok },
+  (x: bigint): boolean => pickCurrency(x) === "USD",
+);
+`,
+    });
+    assert.equal(absEnum.ok, false);
+    assert.deepEqual(absEnum.refuted, []);
+    assert.ok((absEnum.abstractFailures?.length ?? 0) >= 1, JSON.stringify(absEnum));
+    assert.ok(absEnum.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
+
+    // 7d. Unknown enum literal rejections (construction, direct comparison, yoda, call result, narrowed)
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export function f(): Currency { return "BTC"; }
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export function f(c: Currency): boolean { return c === "BTC"; }
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export function f(c: Currency): boolean { return "BTC" !== c; }
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export function mk(): Currency { return "USD"; }
+export function f(): boolean { return mk() === "BTC"; }
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export function f(c: Currency): boolean {
+  if (c === "USD") { return true; }
+  return c === "BTC";
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    // Mixed record + strLit union, duplicate literals, <2 Shape.enum literals, Secret(Shape.enum), Opaque opacity, disjoint comparison
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Mixed = "USD" | { readonly kind: "ok" };
+`,
+      },
+      "E_UNSUPPORTED_UNION",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR" | "JPY";
+export type MixedAlias = Currency | { readonly kind: "ok" };
+`,
+      },
+      "E_UNSUPPORTED_UNION",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Dup = "USD" | "USD";
+`,
+      },
+      "E_DUPLICATE_VARIANT_TAG",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { Brand, Shape } from "sound-ts";
+export const Bad = Brand("Bad", Shape.enum(["USD"]));
+`,
+      },
+      "E_UNSUPPORTED_UNION",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { Brand, Shape } from "sound-ts";
+export const Bad = Brand("Bad", Shape.enum(["USD", "USD"]));
+`,
+      },
+      "E_DUPLICATE_VARIANT_TAG",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const BadSec = Secret("BadSec", Shape.enum(["USD", "EUR"]));
+`,
+      },
+      "E_INVALID_SECRET_CARRIER",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const Code = Opaque("Code", Shape.enum(["USD", "EUR"]));
+export type Code = Infer<typeof Code>;
+export function badCompare(c: Code): boolean { return c === "USD"; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+export type Currency = "USD" | "EUR";
+export type State = "draft" | "paid";
+export function badDisjoint(c: Currency, s: State): boolean { return c === s; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+  });
+
+  it("8. Compound && narrowing regressions: N-conjunct chains without parens, if/ternary body narrowing, multi-var &&, and sound else-branch isolation", () => {
+    const valid = checkSources({
+      "and_narrow.sound.ts": `
+import { contract } from "sound-ts";
+
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+
+export type Currency = "USD" | "EUR" | "JPY";
+
+const needPos = contract(
+  { requires: (x) => x > 0n },
+  (x: bigint): bigint => x,
+);
+
+// 3-conjunct left-associative && chain WITHOUT extra parentheses in ensures & expression body!
+export const parseBounded = contract(
+  {
+    ensures: (x, res) =>
+      x > 0n && x < 100n
+        ? res.kind === "ok" && res.value > 0n && res.value < 100n
+        : res.kind === "err" && res.message !== "",
+  },
+  (x: bigint): Res => {
+    if (x > 0n && x < 100n) {
+      return { kind: "ok", value: x };
+    }
+    return { kind: "err", message: "out of range" };
+  },
+);
+
+export function checkFourConjuncts(r: Res | undefined): boolean {
+  return r !== undefined && r.kind === "ok" && r.value > 0n && r.value < 100n;
+}
+
+// if (r.kind === "ok" && r.value > 0n) body narrowing + guarded callRequires
+export const readPosOk = contract(
+  {
+    ensures: (_r, out) => out >= 0n,
+  },
+  (r: Res): bigint => {
+    if (r.kind === "ok" && r.value > 0n) {
+      return needPos(r.value);
+    }
+    return 0n;
+  },
+);
+
+// Multi-variable && narrowing in if and ternary
+export function sumTwoOk(a: Res, b: Res): bigint {
+  if (a.kind === "ok" && b.kind === "ok") {
+    return a.value + b.value;
+  }
+  return 0n;
+}
+
+export function sumTwoNegated(a: Res, b: Res): bigint {
+  if (!(a.kind === "err") && !(b.kind === "err")) {
+    return a.value + b.value;
+  }
+  return 0n;
+}
+
+export function ternaryCompound(r: Res): bigint {
+  return r.kind === "ok" && r.value > 0n ? r.value : 0n;
+}
+
+export function chainedUndefAndDisc(r: Res | undefined): bigint {
+  if (r !== undefined && r.kind === "ok" && r.value > 0n) {
+    return r.value;
+  }
+  return 0n;
+}
+
+export function chainedEnumAndUndef(c: Currency | undefined): string {
+  if (c !== undefined && c === "USD") {
+    return "US:" + c;
+  }
+  return "OTHER";
+}
+`,
+    });
+
+    assert.equal(valid.ok, true, JSON.stringify(valid));
+    assert.deepEqual(valid.refuted, []);
+    assert.deepEqual(valid.abstractFailures, []);
+    const mod = valid.modules.find((m) => m.modName === "and_narrow")!;
+    assert.equal(mod.grade, "TESTED");
+    assert.equal(mod.stratum, "[T]");
+    // parseBounded ensures + readPosOk ensures + readPosOk->needPos callRequires
+    assert.equal(mod.obligations.length, 3, JSON.stringify(mod.obligations));
+    for (const obl of mod.obligations) {
+      assert.equal(obl.verdict, "TESTED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[T]");
+    }
+
+    // Off-by-one guard `r.kind === "ok" && r.value >= 0n` calling `needPos(r.value)` MUST be REFUTED [P] at 0n!
+    const badGuard = checkSources({
+      "bad_and_guard.sound.ts": `
+import { contract } from "sound-ts";
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+const needPos = contract(
+  { requires: (x) => x > 0n },
+  (x: bigint): bigint => x,
+);
+export function badRead(r: Res): bigint {
+  if (r.kind === "ok" && r.value >= 0n) {
+    return needPos(r.value);
+  }
+  return 0n;
+}
+`,
+    });
+    assert.equal(badGuard.ok, false);
+    const callRef = badGuard.refuted?.find(
+      (o) => o.kind === "callRequires" && o.fnName === "badRead" && o.calleeName === "needPos",
+    );
+    assert.ok(callRef, JSON.stringify(badGuard));
+    assert.equal(callRef.verdict, "REFUTED");
+    assert.equal(callRef.stratum, "[P]");
+    assert.match(callRef.counterexample ?? "", /value: 0n/);
+
+    // Soundness of else-branch: `!(r.kind === "ok" && r.value > 0n)` does NOT narrow `r` to `"err"`!
+    assertRejectedCode(
+      {
+        "bad_else.sound.ts": `
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+export function f(r: Res): string {
+  if (r.kind === "ok" && r.value > 0n) {
+    return "OK";
+  }
+  return r.message;
+}
+`,
+      },
+      "E_UNKNOWN_FIELD",
+    );
+  });
 });

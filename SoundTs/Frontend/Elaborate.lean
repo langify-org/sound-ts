@@ -32,18 +32,24 @@ open Residual
 /-! ## 1. Error Monad, Context, Topological Sort & Identifier Hygiene -/
 
 inductive CtxEntry where
-  | val            (ty : DataTy)
-  | narrowedSingle (disc : String) (tag : String) (fields : List (String × Bool × BaseTy))
-                   (origBase : BaseTy)
-  | narrowedSub    (disc : String) (remVariants : List (String × List (String × Bool × BaseTy)))
-                   (origBase : BaseTy)
-  | fn             (sig : FnSig)
-  | modRec         (exports : List (String × ExportSig))
+  | val             (ty : DataTy)
+  | narrowedSingle  (disc : String) (tag : String) (fields : List (String × Bool × BaseTy))
+                    (origBase : BaseTy)
+  | narrowedSub     (disc : String) (remVariants : List (String × List (String × Bool × BaseTy)))
+                    (origBase : BaseTy)
+  | narrowedStrLit  (lit : String) (origBase : BaseTy)
+  | narrowedStrEnum (remLits : List String) (origBase : BaseTy)
+  | hidden          (rty : RTy tsPrimSig)
+  | fn              (sig : FnSig)
+  | modRec          (exports : List (String × ExportSig))
 
 @[reducible] def CtxEntry.toRTy : CtxEntry → RTy tsPrimSig
   | .val d                   => d.toRTy
   | .narrowedSingle _ _ fs _ => fieldsToRTy fs
   | .narrowedSub _ vs _      => variantsToRTy vs
+  | .narrowedStrLit _ _      => .base .unit
+  | .narrowedStrEnum ls _    => strEnumToRTy ls
+  | .hidden r                => r
   | .fn f                    => f.toRTy
   | .modRec es               => exportsToRTy es
 
@@ -186,6 +192,53 @@ private def isUndefRaw : RawType → Bool
   | .prim "undefined" => true
   | _                 => false
 
+private def isRawStrLit : RawType → Bool
+  | .strLit _ => true
+  | _         => false
+
+private def isRawStrEnumMember (typeEnv : List (String × DataTy)) : RawType → Bool
+  | .strLit _ => true
+  | .ref name =>
+      match lookupAssoc typeEnv name with
+      | some ⟨false, .strEnum _⟩ => true
+      | _ => false
+  | _ => false
+
+private def collectStrEnumLits (fp : String) (typeEnv : List (String × DataTy))
+    (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span) :
+    List RawType → ElabM (List String)
+  | [] => pure []
+  | m :: rest => do
+      let headLits ← match m with
+        | .strLit s => pure [s]
+        | .ref name =>
+            match lookupAssoc typeEnv name with
+            | some ⟨false, .strEnum ls⟩ => pure ls
+            | some d =>
+                fail fp "E_UNSUPPORTED_UNION"
+                  s!"Cannot mix string literals with '{d.pretty}' in a union type." sp
+            | none =>
+                if (lookupAssoc varEnv name).isSome then
+                  fail fp "E_UNSUPPORTED_UNION"
+                    s!"Cannot mix string literals with record variant '{name}' in a union type." sp
+                else
+                  fail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+        | _ =>
+            fail fp "E_UNSUPPORTED_UNION"
+              "Cannot mix string literals with non-string-literal types in a union." sp
+      let tailLits ← collectStrEnumLits fp typeEnv varEnv sp rest
+      pure (headLits ++ tailLits)
+
+private def buildStrEnumUnion (fp : String) (typeEnv : List (String × DataTy))
+    (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span)
+    (members : List RawType) : ElabM BaseTy := do
+  let allLits ← collectStrEnumLits fp typeEnv varEnv sp members
+  if allLits.length < 2 then
+    fail fp "E_UNSUPPORTED_UNION" "String-literal union requires at least 2 distinct literals." sp
+  if hasDuplicateNames allLits then
+    fail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate string literal in string-literal union type." sp
+  pure (.strEnum (sortStrings allLits))
+
 private theorem sizeOf_filter_le {α : Type} [SizeOf α] (p : α → Bool) :
     ∀ (xs : List α), sizeOf (xs.filter p) ≤ sizeOf xs
   | [] => Nat.le_refl _
@@ -233,8 +286,11 @@ mutual
           | _, [], _ =>
               fail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
           | 0, _, _ => do
-              let resolvedMembers ← resolveRawUnionMembers fp typeEnv varEnv sp members
-              pure (.plain (← buildDiscUnion fp sp resolvedMembers))
+              if members.any isRawStrLit || members.all (isRawStrEnumMember typeEnv) then
+                pure (.plain (← buildStrEnumUnion fp typeEnv varEnv sp members))
+              else
+                let resolvedMembers ← resolveRawUnionMembers fp typeEnv varEnv sp members
+                pure (.plain (← buildDiscUnion fp sp resolvedMembers))
           | 1, [other], hF => do
               have : sizeOf other < 1 + sizeOf members := by
                 have h1 : sizeOf other < sizeOf [other] := by simp; omega
@@ -244,9 +300,13 @@ mutual
                 fail fp "E_NESTED_OPTIONAL" "Nested optional '(T | undefined) | undefined' is not allowed." sp
               else pure (.optional d.base)
           | 1, m₁ :: m₂ :: rest, hF => do
-              have : sizeOf (m₁ :: m₂ :: rest) < 1 + sizeOf members := by omega
-              let resolvedMembers ← resolveRawUnionMembers fp typeEnv varEnv sp (m₁ :: m₂ :: rest)
-              pure (.optional (← buildDiscUnion fp sp resolvedMembers))
+              let ms := m₁ :: m₂ :: rest
+              if ms.any isRawStrLit || ms.all (isRawStrEnumMember typeEnv) then
+                pure (.optional (← buildStrEnumUnion fp typeEnv varEnv sp ms))
+              else
+                have : sizeOf (m₁ :: m₂ :: rest) < 1 + sizeOf members := by omega
+                let resolvedMembers ← resolveRawUnionMembers fp typeEnv varEnv sp (m₁ :: m₂ :: rest)
+                pure (.optional (← buildDiscUnion fp sp resolvedMembers))
           | _ + 2, _, _ =>
               fail fp "E_NESTED_OPTIONAL" "Nested optional '(T | undefined) | undefined' is not allowed." sp
   termination_by t => sizeOf t
@@ -312,6 +372,12 @@ mutual
     | .prim "bigint"  => pure (.plain .big)
     | .prim "boolean" => pure (.plain .bool)
     | .prim other     => fail fp "E_UNSUPPORTED_SHAPE" s!"Unsupported Shape '{other}' in v0.1." sp
+    | .strEnum lits   => do
+        if lits.length < 2 then
+          fail fp "E_UNSUPPORTED_UNION" "Shape.enum requires at least 2 distinct string literals." sp
+        if hasDuplicateNames lits then
+          fail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate string literal in Shape.enum." sp
+        pure (.plain (.strEnum (sortStrings lits)))
     | .opt inner => do
         let d ← resolveRawShape fp tagScope sp inner
         if d.opt then
@@ -869,19 +935,53 @@ private def unwrapTransparent {brands : List BrandMeta} {m : Mod} {Γ : List (RT
       else ⟨.brand tag inner, t⟩
   | b, t => ⟨b, t⟩
 
+private def injectStrEnumTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (target : String) : (lits : List String) → Option (Term tsPrimSig pol m Γ (strEnumToRTy lits))
+  | [] => none
+  | [s] => if s == target then some (.lit .unit) else none
+  | s :: s₂ :: rest =>
+      if s == target then some (.inl (.lit .unit))
+      else (injectStrEnumTerm target (s₂ :: rest)).map .inr
+
+private def strEnumToStringTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (lits : List String) →
+    Term tsPrimSig pol m Γ (strEnumToRTy lits) →
+    Term tsPrimSig pol m Γ (.base .str)
+  | [], _ => .lit (.str "")
+  | [s], _ => .lit (.str s)
+  | s :: s₂ :: rest, scrut =>
+      .caseSum scrut (.lit (.str s)) (strEnumToStringTerm (s₂ :: rest) (.var .here))
+
+private def widenStrEnumTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (actualLits expectedLits : List String) →
+    Term tsPrimSig pol m Γ (strEnumToRTy actualLits) →
+    Option (Term tsPrimSig pol m Γ (strEnumToRTy expectedLits))
+  | [], _, _ => none
+  | [s], expLits, _ => injectStrEnumTerm s expLits
+  | s :: s₂ :: rest, expLits, scrut => do
+      let l ← injectStrEnumTerm (Γ := .base .unit :: Γ) s expLits
+      let r ← widenStrEnumTerm (Γ := strEnumToRTy (s₂ :: rest) :: Γ) (s₂ :: rest) expLits (.var .here)
+      some (.caseSum scrut l r)
+
 /-- Coerce `actual` to `expected` by stripping zero or more outer transparent `Brand`s
+    and widening string-literal enums to super-enums or `string`
     (never introduces brands and never auto-unwraps `Opaque` or `Secret` tags). -/
 private def coerceBase {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)} :
     (actual expected : BaseTy) → Term tsPrimSig (projectPol brands) m Γ actual.toRTy →
     Option (Term tsPrimSig (projectPol brands) m Γ expected.toRTy)
   | actual, expected, t =>
       if h : actual = expected then some (h ▸ t)
-      else match actual with
-        | .brand tag inner =>
+      else match actual, t with
+        | .strEnum ls, t =>
+            match expected with
+            | .str        => some (strEnumToStringTerm ls t)
+            | .strEnum l₂ => widenStrEnumTerm ls l₂ t
+            | _           => none
+        | .brand tag inner, t =>
             if hTrans : isTransparentBrand brands tag = true then
               coerceBase inner expected (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
             else none
-        | _ => none
+        | _, _ => none
 
 /-- Coerce `DataTy` allowing transparent `Brand` unwrapping and `T → T | undefined` widening. -/
 private def coerceData {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
@@ -1071,7 +1171,110 @@ private def findDiscNarrow {brands : List BrandMeta} {m : Mod} {Γ : List (RTy t
       else none
   | _ => none
 
-private def elabNarrowBranch {brands : List BrandMeta} {m : Mod}
+private structure SplitStrEnumRes (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  remLits      : List String
+  hRemNonEmpty : remLits ≠ []
+  term         : Term tsPrimSig pol m Γ (.sum (.base .unit) (strEnumToRTy remLits))
+
+private def splitStrEnumTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (target : String) :
+    (lits : List String) →
+    Term tsPrimSig pol m Γ (strEnumToRTy lits) →
+    Option (SplitStrEnumRes pol m Γ)
+  | [], _ | [_], _ => none
+  | [s₁, s₂], scrut =>
+      if s₁ == target then
+        some ⟨[s₂], by simp, scrut⟩
+      else if s₂ == target then
+        some ⟨[s₁], by simp,
+          .caseSum scrut (.inr (.var .here)) (.inl (.var .here))⟩
+      else none
+  | s :: s₁ :: s₂ :: rest, scrut =>
+      if s == target then
+        some ⟨s₁ :: s₂ :: rest, by simp, scrut⟩
+      else
+        match splitStrEnumTerm target (s₁ :: s₂ :: rest) (.var .here) with
+        | none => none
+        | some ⟨remTail, hNe, subSplit⟩ =>
+            match remTail, hNe, subSplit with
+            | [], hNe, _ => False.elim (hNe rfl)
+            | rHead :: rRest, _, subSplit' =>
+                some ⟨s :: rHead :: rRest, by simp,
+                  .caseSum scrut
+                    (.inr (.inl (.var .here)))
+                    (.caseSum subSplit'
+                      (.inl (.var .here))
+                      (.inr (.inr (.var .here))))⟩
+
+private def extractStrEnumTest : RawExpr → Option (String × String × Bool)
+  | .bin "===" (.var vName _) (.strLit lit _) _
+  | .bin "===" (.strLit lit _) (.var vName _) _ => some (vName, lit, true)
+  | .bin "!==" (.var vName _) (.strLit lit _) _
+  | .bin "!==" (.strLit lit _) (.var vName _) _ => some (vName, lit, false)
+  | .un "!" inner _ => (extractStrEnumTest inner).map fun (v, l, eq) => (v, l, !eq)
+  | _ => none
+
+private structure StrEnumNarrow (brands : List BrandMeta) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  name     : String
+  lit      : String
+  isEq     : Bool
+  origBase : BaseTy
+  split    : SplitStrEnumRes (projectPol brands) m Γ
+
+private def unwrapBaseStrEnum (brands : List BrandMeta) : BaseTy → Option (List String)
+  | .strEnum lits => some lits
+  | .brand tag inner =>
+      if isTransparentBrand brands tag then unwrapBaseStrEnum brands inner else none
+  | _ => none
+
+private def checkVarStrEnumLitCmp {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
+    (ctx : Ctx Γ) (vName lit : String) (negate : Bool) : DiscLitCmpRes :=
+  match ctx.lookup vName with
+  | some ⟨.narrowedStrLit curLit origBase, _⟩ =>
+      match unwrapBaseStrEnum brands origBase with
+      | some origLits =>
+          if !origLits.contains lit then
+            .unknownVariant (BaseTy.strEnum origLits).pretty lit
+          else
+            let eq := curLit == lit
+            .fold (if negate then !eq else eq)
+      | none =>
+          let eq := curLit == lit
+          .fold (if negate then !eq else eq)
+  | some ⟨.narrowedStrEnum remLits origBase, _⟩ =>
+      match unwrapBaseStrEnum brands origBase with
+      | some origLits =>
+          if !origLits.contains lit then
+            .unknownVariant (BaseTy.strEnum origLits).pretty lit
+          else if !remLits.contains lit then
+            .fold negate
+          else .passthrough
+      | none => .passthrough
+  | some ⟨.val ⟨false, origBase⟩, _⟩ =>
+      match unwrapBaseStrEnum brands origBase with
+      | some lits =>
+          if !lits.contains lit then
+            .unknownVariant (BaseTy.strEnum lits).pretty lit
+          else .passthrough
+      | none => .passthrough
+  | _ => .passthrough
+
+private def findStrEnumNarrow {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (ctx : Ctx Γ) (cond : RawExpr) : Option (StrEnumNarrow brands m Γ) := do
+  let (vName, lit, isEq) ← extractStrEnumTest cond
+  match ctx.lookup vName with
+  | some ⟨.val ⟨false, origBase⟩, mem⟩ =>
+      match unwrapTransparent (brands := brands) (m := m) origBase (.var mem) with
+      | ⟨.strEnum lits, scrut⟩ =>
+          (splitStrEnumTerm lit lits scrut).map fun sp =>
+            ⟨vName, lit, isEq, origBase, sp⟩
+      | _ => none
+  | some ⟨.narrowedStrEnum remLits origBase, mem⟩ =>
+      (splitStrEnumTerm lit remLits (.var mem)).map fun sp =>
+        ⟨vName, lit, isEq, origBase, sp⟩
+  | _ => none
+
+private def elabSingleNarrowBranch {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
     (octx : OblCtx (projectPol brands) m impTys Γ_mod)
     (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
@@ -1129,11 +1332,238 @@ private def elabNarrowBranch {brands : List BrandMeta} {m : Mod}
             let (elsT, elsObs) ← elabEls pfHit ctxHit
             pure (.caseSum splitTerm elsT thnT, elsObs ++ thnObs)
       | none =>
-          let (condT, condObs) ← elabCond
-          let condC := octx.lc.closeSmart extra condT
-          let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
-          let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
-          pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
+          match findStrEnumNarrow (brands := brands) (m := m) ctx cond with
+          | some ⟨vName, lit, isEq, origBase, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
+              let splitC := octx.lc.closeSmart extra splitTerm
+              let pfHit := pf.append (.assumeInl splitC .nil)
+              let pfMiss := pf.append (.assumeInr splitC .nil)
+              let ctxHit : Ctx ((.base .unit :: extra) ++ Γ_mod) :=
+                Ctx.cons vName (.narrowedStrLit lit origBase) ctx
+              let ctxMiss : Ctx ((strEnumToRTy remLits :: extra) ++ Γ_mod) :=
+                match remLits, hRemNe with
+                | [], hNe => False.elim (hNe rfl)
+                | [otherLit], _ =>
+                    Ctx.cons vName (.narrowedStrLit otherLit origBase) ctx
+                | l₁ :: l₂ :: rest, _ =>
+                    Ctx.cons vName (.narrowedStrEnum (l₁ :: l₂ :: rest) origBase) ctx
+              if isEq then
+                let (thnT, thnObs) ← elabThn pfHit ctxHit
+                let (elsT, elsObs) ← elabEls pfMiss ctxMiss
+                pure (.caseSum splitTerm thnT elsT, thnObs ++ elsObs)
+              else
+                let (thnT, thnObs) ← elabThn pfMiss ctxMiss
+                let (elsT, elsObs) ← elabEls pfHit ctxHit
+                pure (.caseSum splitTerm elsT thnT, elsObs ++ thnObs)
+          | none =>
+              let (condT, condObs) ← elabCond
+              let condC := octx.lc.closeSmart extra condT
+              let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
+              let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
+              pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
+
+private theorem list_len_lt_sizeOf {α : Type} [SizeOf α] :
+    ∀ (xs : List α), xs.length < sizeOf xs
+  | []      => by simp
+  | _ :: xs => by
+      have ih := list_len_lt_sizeOf xs
+      simp; omega
+
+private theorem span_sizeOf_pos (sp : Span) : 0 < sizeOf sp := by
+  cases sp; simp; omega
+
+private theorem rawExpr_bin_sizeOf_gt (op : String) (l r : RawExpr) (sp : Span) :
+    sizeOf l + sizeOf r + 1 < sizeOf (RawExpr.bin op l r sp) := by
+  have hsp := span_sizeOf_pos sp
+  simp; omega
+
+private def flattenAndAux : (e : RawExpr) → (acc : List RawExpr) →
+    { xs : List RawExpr // sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length }
+  | .bin "&&" l r sp, acc =>
+      let ⟨rAcc, hr⟩ := flattenAndAux r acc
+      let ⟨lAcc, hl⟩ := flattenAndAux l rAcc
+      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "&&" l r sp; omega⟩
+  | e, acc =>
+      ⟨e :: acc, by simp; omega⟩
+
+private def flattenAndPair (l r : RawExpr) (sp : Span) :
+    { xs : List RawExpr // sizeOf xs - xs.length < sizeOf (RawExpr.bin "&&" l r sp) } :=
+  let ⟨rAcc, hr⟩ := flattenAndAux r []
+  let ⟨lAcc, hl⟩ := flattenAndAux l rAcc
+  ⟨lAcc, by
+    have hBin := rawExpr_bin_sizeOf_gt "&&" l r sp
+    simp at hr
+    omega⟩
+
+private def flattenOrAux : (e : RawExpr) → (acc : List RawExpr) →
+    { xs : List RawExpr // sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length }
+  | .bin "||" l r sp, acc =>
+      let ⟨rAcc, hr⟩ := flattenOrAux r acc
+      let ⟨lAcc, hl⟩ := flattenOrAux l rAcc
+      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "||" l r sp; omega⟩
+  | e, acc =>
+      ⟨e :: acc, by simp; omega⟩
+
+private def flattenOrPair (l r : RawExpr) (sp : Span) :
+    { xs : List RawExpr // sizeOf xs - xs.length < sizeOf (RawExpr.bin "||" l r sp) } :=
+  let ⟨rAcc, hr⟩ := flattenOrAux r []
+  let ⟨lAcc, hl⟩ := flattenOrAux l rAcc
+  ⟨lAcc, by
+    have hBin := rawExpr_bin_sizeOf_gt "||" l r sp
+    simp at hr
+    omega⟩
+
+private def discMissEntry (disc : String) (origBase : BaseTy) :
+    (remVs : List (String × List (String × Bool × BaseTy))) → remVs ≠ [] →
+    { e : CtxEntry // e.toRTy = variantsToRTy remVs }
+  | [], hNe => False.elim (hNe rfl)
+  | [(otherTag, otherFs)], _ => ⟨.narrowedSingle disc otherTag otherFs origBase, rfl⟩
+  | v₁ :: v₂ :: rest, _ => ⟨.narrowedSub disc (v₁ :: v₂ :: rest) origBase, rfl⟩
+
+private def strEnumMissEntry (origBase : BaseTy) :
+    (remLits : List String) → remLits ≠ [] →
+    { e : CtxEntry // e.toRTy = strEnumToRTy remLits }
+  | [], hNe => False.elim (hNe rfl)
+  | [otherLit], _ => ⟨.narrowedStrLit otherLit origBase, rfl⟩
+  | l₁ :: l₂ :: rest, _ => ⟨.narrowedStrEnum (l₁ :: l₂ :: rest) origBase, rfl⟩
+
+private def bundleRTy : List (String × CtxEntry) → RTy tsPrimSig
+  | []           => .base .unit
+  | (_, e) :: rs => .pair e.toRTy (bundleRTy rs)
+
+private inductive AndRes (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  | plain  (cond : Term tsPrimSig pol m Γ .bool)
+  | narrow (bindings : List (String × CtxEntry))
+           (bundle : Term tsPrimSig pol m Γ (.sum (bundleRTy bindings) .bool))
+
+private def wrapAndPlain {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (condT : Term tsPrimSig pol m Γ .bool) (restRes : AndRes pol m Γ) : AndRes pol m Γ :=
+  match condT, restRes with
+  | .litBool false, .narrow bindings _ => .narrow bindings (.inr (.litBool false))
+  | .litBool false, _                  => .plain (.litBool false)
+  | .litBool true,  res                => res
+  | c, .plain (.litBool true)          => .plain c
+  | _, .plain (.litBool false)         => .plain (.litBool false)
+  | c, .plain restBool                 => .plain (.ite c restBool (.litBool false))
+  | c, .narrow bindings bundleT        => .narrow bindings (.ite c bundleT (.inr (.litBool false)))
+
+private def wrapAndNarrowInl {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    {rightTy : RTy tsPrimSig}
+    (vName : String) (entry : CtxEntry)
+    (splitTerm : Term tsPrimSig pol m Γ (.sum entry.toRTy rightTy))
+    (restRes : AndRes pol m (entry.toRTy :: Γ)) :
+    AndRes pol m Γ :=
+  match restRes with
+  | .plain (.litBool false) => .plain (.litBool false)
+  | .plain (.litBool true) =>
+      .narrow [(vName, entry)]
+        (.caseSum splitTerm
+          (.inl (.pair (.var .here) (.lit .unit)))
+          (.inr (.litBool false)))
+  | .plain restBool =>
+      .narrow [(vName, entry)]
+        (.caseSum splitTerm
+          (.ite restBool (.inl (.pair (.var .here) (.lit .unit))) (.inr (.litBool false)))
+          (.inr (.litBool false)))
+  | .narrow tailBindings restBundle =>
+      .narrow ((vName, entry) :: tailBindings)
+        (.caseSum splitTerm
+          (.caseSum restBundle
+            (.inl (.pair (.var (.there .here)) (.var .here)))
+            (.inr (.litBool false)))
+          (.inr (.litBool false)))
+
+private def wrapAndNarrowInr {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    {leftTy : RTy tsPrimSig}
+    (vName : String) (entry : CtxEntry)
+    (splitTerm : Term tsPrimSig pol m Γ (.sum leftTy entry.toRTy))
+    (restRes : AndRes pol m (entry.toRTy :: Γ)) :
+    AndRes pol m Γ :=
+  match restRes with
+  | .plain (.litBool false) => .plain (.litBool false)
+  | .plain (.litBool true) =>
+      .narrow [(vName, entry)]
+        (.caseSum splitTerm
+          (.inr (.litBool false))
+          (.inl (.pair (.var .here) (.lit .unit))))
+  | .plain restBool =>
+      .narrow [(vName, entry)]
+        (.caseSum splitTerm
+          (.inr (.litBool false))
+          (.ite restBool (.inl (.pair (.var .here) (.lit .unit))) (.inr (.litBool false))))
+  | .narrow tailBindings restBundle =>
+      .narrow ((vName, entry) :: tailBindings)
+        (.caseSum splitTerm
+          (.inr (.litBool false))
+          (.caseSum restBundle
+            (.inl (.pair (.var (.there .here)) (.var .here)))
+            (.inr (.litBool false))))
+
+private def unpackAndBundle {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod) :
+    (remBindings : List (String × CtxEntry)) →
+    {extraBase : List (RTy tsPrimSig)} →
+    PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
+      ((bundleRTy remBindings :: extraBase) ++ impTys) →
+    Ctx ((bundleRTy remBindings :: extraBase) ++ Γ_mod) →
+    (∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (extra' ++ Γ_mod) →
+      ElabM (Term tsPrimSig (projectPol brands) m (extra' ++ Γ_mod) τ ×
+        List (CallObl (projectPol brands) impTys))) →
+    ElabM (Term tsPrimSig (projectPol brands) m ((bundleRTy remBindings :: extraBase) ++ Γ_mod) τ ×
+      List (CallObl (projectPol brands) impTys))
+  | [], _, pfCur, ctxCur, k => k pfCur ctxCur
+  | (vName, entry) :: rest, extraBase, pfCur, ctxCur, k => do
+      let pf1 := pfCur.append (.bindLet (.fst (.var .here)) .nil)
+      let ctx1 : Ctx ((entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
+        Ctx.cons vName entry ctxCur
+      let pf2 := pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
+      let ctx2 : Ctx ((bundleRTy rest :: entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
+        Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
+      let (innerT, obs) ←
+        unpackAndBundle (extraBase := entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase)
+          octx rest pf2 ctx2 k
+      pure (termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerT), obs)
+
+private def finishAndBranch {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx (extra ++ Γ_mod))
+    (andRes : AndRes (projectPol brands) m (extra ++ Γ_mod))
+    (condObs : List (CallObl (projectPol brands) impTys))
+    (elabThn : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (extra' ++ Γ_mod) →
+      ElabM (Term tsPrimSig (projectPol brands) m (extra' ++ Γ_mod) τ ×
+        List (CallObl (projectPol brands) impTys)))
+    (elabEls : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (extra' ++ Γ_mod) →
+      ElabM (Term tsPrimSig (projectPol brands) m (extra' ++ Γ_mod) τ ×
+        List (CallObl (projectPol brands) impTys))) :
+    ElabM (Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) τ ×
+      List (CallObl (projectPol brands) impTys)) := do
+  match andRes with
+  | .plain condT =>
+      let condC := octx.lc.closeSmart extra condT
+      let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
+      let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
+      pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
+  | .narrow bindings bundleT =>
+      let bundleC := octx.lc.closeSmart extra bundleT
+      let pfThn0 := match bundleT with
+        | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
+        | _      => pf.append (.assumeInl bundleC .nil)
+      let ctxThn0 : Ctx ((bundleRTy bindings :: extra) ++ Γ_mod) :=
+        Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
+      let (thnT, thnObs) ← unpackAndBundle octx bindings pfThn0 ctxThn0 elabThn
+      let pfEls := pf.append (.assumeInr bundleC .nil)
+      let ctxEls : Ctx ((.bool :: extra) ++ Γ_mod) :=
+        Ctx.cons "<and-else>" (.val (.plain .bool)) ctx
+      let (elsT, elsObs) ← elabEls pfEls ctxEls
+      pure (.caseSum bundleT thnT elsT, condObs ++ thnObs ++ elsObs)
 
 private def bigArithOp? : String → Option (TsOp2 .big .big .big)
   | "-" => some .bigSub
@@ -1178,7 +1608,9 @@ mutual
         match ctx.lookup name with
         | some ⟨.val d, mem⟩ => pure (⟨d, .var mem⟩, [])
         | some ⟨.narrowedSingle _ _ _ origBase, _⟩
-        | some ⟨.narrowedSub _ _ origBase, _⟩ =>
+        | some ⟨.narrowedSub _ _ origBase, _⟩
+        | some ⟨.narrowedStrLit _ origBase, _⟩
+        | some ⟨.narrowedStrEnum _ origBase, _⟩ =>
             match ctx.lookupOrigBase name origBase with
             | some origMem => pure (⟨.plain origBase, .var origMem⟩, [])
             | none => fail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
@@ -1195,21 +1627,13 @@ mutual
         let (t, obs) ← checkExpr env octx pf ctx (.plain .big) a
         pure (⟨.plain .big, .prim1 .bigNeg t⟩, obs)
     | .un op _ sp => fail env.fp "E_UNSUPPORTED_OP" s!"Unsupported unary operator '{op}'." sp
-    | .bin "&&" l r _ => do
-        have := rawExpr_sizeOf_pos l
-        have := rawExpr_sizeOf_pos r
-        let (t, obs) ← elabNarrowBranch octx pf ctx l
-          (checkExpr env octx pf ctx (.plain .bool) l)
-          (fun pf' ctx' => checkExpr env octx pf' ctx' (.plain .bool) r)
-          (fun _ _ => pure (.litBool false, []))
+    | .bin "&&" l r sp => do
+        let ⟨es, _hSz⟩ := flattenAndPair l r sp
+        let (t, obs) ← elabAndChainBool env octx pf ctx es
         pure (⟨.plain .bool, t⟩, obs)
-    | .bin "||" l r _ => do
-        have := rawExpr_sizeOf_pos l
-        have := rawExpr_sizeOf_pos r
-        let (t, obs) ← elabNarrowBranch octx pf ctx l
-          (checkExpr env octx pf ctx (.plain .bool) l)
-          (fun _ _ => pure (.litBool true, []))
-          (fun pf' ctx' => checkExpr env octx pf' ctx' (.plain .bool) r)
+    | .bin "||" l r sp => do
+        let ⟨es, _hSz⟩ := flattenOrPair l r sp
+        let (t, obs) ← elabOrChainBool env octx pf ctx es
         pure (⟨.plain .bool, t⟩, obs)
     | .bin "+" l r sp => do
         let (⟨dl, lt⟩, lObs) ← synthExpr env octx pf ctx l
@@ -1220,6 +1644,9 @@ mutual
             | ⟨.str, ls⟩ =>
                 let (rs, rObs) ← checkExpr env octx pf ctx (.plain .str) r
                 pure (⟨.plain .str, .prim2 .strConcat ls rs⟩, lObs ++ rObs)
+            | ⟨.strEnum lits, le⟩ =>
+                let (rs, rObs) ← checkExpr env octx pf ctx (.plain .str) r
+                pure (⟨.plain .str, .prim2 .strConcat (strEnumToStringTerm lits le) rs⟩, lObs ++ rObs)
             | ⟨.big, lb⟩ =>
                 let (rb, rObs) ← checkExpr env octx pf ctx (.plain .big) r
                 pure (⟨.plain .big, .prim2 .bigAdd lb rb⟩, lObs ++ rObs)
@@ -1426,6 +1853,14 @@ mutual
                     let eqTerm := .pred2 .strEq ls (.lit (.str tag))
                     let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
                     pure (⟨.plain .bool, res⟩, obs)
+                | ⟨.strEnum lits, et⟩ =>
+                    if !lits.contains tag then
+                      fail env.fp "E_UNKNOWN_VARIANT"
+                        s!"Unknown string literal '{tag}' for enum type '{(BaseTy.strEnum lits).pretty}'." sp
+                    else
+                      let eqTerm := .pred2 .strEq (strEnumToStringTerm lits et) (.lit (.str tag))
+                      let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
+                      pure (⟨.plain .bool, res⟩, obs)
                 | ⟨other, _⟩ =>
                     fail env.fp "E_TYPE_MISMATCH" s!"Expected 'string', got '{other.pretty}'." sp
             | none =>
@@ -1433,6 +1868,38 @@ mutual
         | ⟨other, _⟩ =>
             fail env.fp "E_NOT_RECORD" s!"Cannot read property '.{field}' on '{other.pretty}'." spProp
   termination_by (sizeOf target, 1)
+
+  private def synthExprStrLitEq {brands : List BrandMeta}
+      {impTys Γ_mod extra : List (RTy tsPrimSig)}
+      (env : ElabEnv brands)
+      (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+      (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+      (ctx : Ctx (extra ++ Γ_mod))
+      (e : RawExpr) (tag : String) (negate : Bool) (sp : Span) :
+      ElabM ((Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) d.toRTy) ×
+        List (CallObl (projectPol brands) impTys)) := do
+    let (⟨d, t⟩, obs) ← synthExpr env octx pf ctx e
+    match d, t with
+    | ⟨true, _⟩, _ =>
+        fail env.fp "E_TYPE_MISMATCH" "Cannot use '===' / '!==' on optional values except against undefined." sp
+    | ⟨false, b⟩, t =>
+        match unwrapTransparent b t with
+        | ⟨.str, ls⟩ =>
+            let eqTerm := .pred2 .strEq ls (.lit (.str tag))
+            let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
+            pure (⟨.plain .bool, res⟩, obs)
+        | ⟨.strEnum lits, et⟩ =>
+            if !lits.contains tag then
+              fail env.fp "E_UNKNOWN_VARIANT"
+                s!"Unknown string literal '{tag}' for enum type '{(BaseTy.strEnum lits).pretty}'." sp
+            else
+              let eqTerm := .pred2 .strEq (strEnumToStringTerm lits et) (.lit (.str tag))
+              let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
+              pure (⟨.plain .bool, res⟩, obs)
+        | ⟨other, _⟩ =>
+            fail env.fp "E_TYPE_MISMATCH" s!"Expected 'string', got '{other.pretty}'." sp
+  termination_by (sizeOf e, 1)
 
   private def synthEqCore {brands : List BrandMeta}
       {impTys Γ_mod extra : List (RTy tsPrimSig)}
@@ -1455,6 +1922,25 @@ mutual
           | ⟨.str, ls⟩ => do
               let (rs, rObs) ← checkExpr env octx pf ctx (.plain .str) r
               pure (.pred2 .strEq ls rs, rObs)
+          | ⟨.strEnum lits, le⟩ => do
+              let (⟨dr, rt⟩, rObs) ← synthExpr env octx pf ctx r
+              match dr, rt with
+              | ⟨true, _⟩, _ =>
+                  fail env.fp "E_TYPE_MISMATCH"
+                    "Cannot use '===' / '!==' on optional values except against undefined." sp
+              | ⟨false, rb⟩, rt =>
+                  match unwrapTransparent rb rt with
+                  | ⟨.str, rs⟩ =>
+                      pure (.pred2 .strEq (strEnumToStringTerm lits le) rs, rObs)
+                  | ⟨.strEnum lits₂, re⟩ =>
+                      if lits.any (fun s => lits₂.contains s) then
+                        pure (.pred2 .strEq (strEnumToStringTerm lits le) (strEnumToStringTerm lits₂ re), rObs)
+                      else
+                        fail env.fp "E_TYPE_MISMATCH"
+                          s!"Cannot compare disjoint enum types '{(BaseTy.strEnum lits).pretty}' and '{(BaseTy.strEnum lits₂).pretty}'." sp
+                  | ⟨other, _⟩ =>
+                      fail env.fp "E_TYPE_MISMATCH"
+                        s!"Expected '{(BaseTy.strEnum lits).pretty}' or 'string', got '{other.pretty}'." sp
           | ⟨.big, lb⟩ => do
               let (rb, rObs) ← checkExpr env octx pf ctx (.plain .big) r
               pure (.pred2 .bigEq lb rb, rObs)
@@ -1479,27 +1965,164 @@ mutual
         List (CallObl (projectPol brands) impTys)) := do
     match l, r with
     | .prop (.var vName spVar) field spProp, .strLit tag spLit =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
         match checkVarDiscLitCmp (brands := brands) ctx vName field tag negate with
         | .fold b => pure (⟨.plain .bool, .litBool b⟩, [])
         | .unknownVariant disc badTag =>
             fail env.fp "E_UNKNOWN_VARIANT"
               s!"Unknown variant tag '{badTag}' for union discriminant '{disc}'." sp
         | .passthrough =>
-            synthEqCore env octx pf ctx (.prop (.var vName spVar) field spProp) (.strLit tag spLit) negate sp
+            synthExprStrLitEq env octx pf ctx (.prop (.var vName spVar) field spProp) tag negate sp
     | .strLit tag spLit, .prop (.var vName spVar) field spProp =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
         match checkVarDiscLitCmp (brands := brands) ctx vName field tag negate with
         | .fold b => pure (⟨.plain .bool, .litBool b⟩, [])
         | .unknownVariant disc badTag =>
             fail env.fp "E_UNKNOWN_VARIANT"
               s!"Unknown variant tag '{badTag}' for union discriminant '{disc}'." sp
         | .passthrough =>
-            synthEqCore env octx pf ctx (.strLit tag spLit) (.prop (.var vName spVar) field spProp) negate sp
+            synthExprStrLitEq env octx pf ctx (.prop (.var vName spVar) field spProp) tag negate sp
+    | .var vName spVar, .strLit tag spLit =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
+        match checkVarStrEnumLitCmp (brands := brands) ctx vName tag negate with
+        | .fold b => pure (⟨.plain .bool, .litBool b⟩, [])
+        | .unknownVariant expectedStr badTag =>
+            fail env.fp "E_UNKNOWN_VARIANT"
+              s!"Unknown string literal '{badTag}' for enum type '{expectedStr}'." sp
+        | .passthrough =>
+            synthExprStrLitEq env octx pf ctx (.var vName spVar) tag negate sp
+    | .strLit tag spLit, .var vName spVar =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
+        match checkVarStrEnumLitCmp (brands := brands) ctx vName tag negate with
+        | .fold b => pure (⟨.plain .bool, .litBool b⟩, [])
+        | .unknownVariant expectedStr badTag =>
+            fail env.fp "E_UNKNOWN_VARIANT"
+              s!"Unknown string literal '{badTag}' for enum type '{expectedStr}'." sp
+        | .passthrough =>
+            synthExprStrLitEq env octx pf ctx (.var vName spVar) tag negate sp
     | .prop target field spProp, .strLit tag _
     | .strLit tag _, .prop target field spProp =>
         synthPropStrLitEq env octx pf ctx target field spProp tag negate sp
+    | e, .strLit tag spLit =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
+        synthExprStrLitEq env octx pf ctx e tag negate sp
+    | .strLit tag spLit, e =>
+        have := rawExpr_sizeOf_pos (.strLit tag spLit)
+        synthExprStrLitEq env octx pf ctx e tag negate sp
     | l', r' =>
         synthEqCore env octx pf ctx l' r' negate sp
   termination_by (sizeOf l + sizeOf r, 2)
+
+  private def elabAndChainBool {brands : List BrandMeta}
+      {impTys Γ_mod extra : List (RTy tsPrimSig)}
+      (env : ElabEnv brands)
+      (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+      (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+      (ctx : Ctx (extra ++ Γ_mod)) :
+      (es : List RawExpr) →
+      ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) .bool ×
+        List (CallObl (projectPol brands) impTys))
+    | [] => pure (.litBool true, [])
+    | [e] => checkExpr env octx pf ctx (.plain .bool) e
+    | e :: e₂ :: rest =>
+        have := rawExpr_sizeOf_pos e
+        have := rawExpr_sizeOf_pos e₂
+        have := list_len_lt_sizeOf rest
+        elabSingleNarrowBranch octx pf ctx e
+          (checkExpr env octx pf ctx (.plain .bool) e)
+          (fun pf' ctx' => elabAndChainBool env octx pf' ctx' (e₂ :: rest))
+          (fun _ _ => pure (.litBool false, []))
+  termination_by es => (sizeOf es - es.length, 2)
+
+  private def elabOrChainBool {brands : List BrandMeta}
+      {impTys Γ_mod extra : List (RTy tsPrimSig)}
+      (env : ElabEnv brands)
+      (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+      (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+      (ctx : Ctx (extra ++ Γ_mod)) :
+      (es : List RawExpr) →
+      ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) .bool ×
+        List (CallObl (projectPol brands) impTys))
+    | [] => pure (.litBool false, [])
+    | [e] => checkExpr env octx pf ctx (.plain .bool) e
+    | e :: e₂ :: rest =>
+        have := rawExpr_sizeOf_pos e
+        have := rawExpr_sizeOf_pos e₂
+        have := list_len_lt_sizeOf rest
+        elabSingleNarrowBranch octx pf ctx e
+          (checkExpr env octx pf ctx (.plain .bool) e)
+          (fun _ _ => pure (.litBool true, []))
+          (fun pf' ctx' => elabOrChainBool env octx pf' ctx' (e₂ :: rest))
+  termination_by es => (sizeOf es - es.length, 2)
+
+  private def elabAndBundle {brands : List BrandMeta}
+      {impTys Γ_mod extra : List (RTy tsPrimSig)}
+      (env : ElabEnv brands)
+      (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+      (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+      (ctx : Ctx (extra ++ Γ_mod)) :
+      (es : List RawExpr) →
+      ElabM (AndRes (projectPol brands) env.modName (extra ++ Γ_mod) ×
+        List (CallObl (projectPol brands) impTys))
+    | [] => pure (.plain (.litBool true), [])
+    | e :: rest => do
+        have := rawExpr_sizeOf_pos e
+        have := list_len_lt_sizeOf rest
+        match findUndefNarrow ctx e with
+        | some ⟨vName, base, false, mem⟩ =>
+            let splitC := octx.lc.closeSmart extra (.var mem)
+            let pfPos := pf.append (.assumeInl splitC .nil)
+            let entry : CtxEntry := .val (.plain base)
+            let ctxPos : Ctx ((entry.toRTy :: extra) ++ Γ_mod) := Ctx.cons vName entry ctx
+            let (restRes, restObs) ← elabAndBundle env octx pfPos ctxPos rest
+            pure (wrapAndNarrowInl vName entry (.var mem) restRes, restObs)
+        | _ =>
+            match findDiscNarrow (brands := brands) (m := env.modName) ctx e with
+            | some ⟨vName, disc, tag, isEq, origBase, ⟨targetFs, remVs, hRemNe, splitTerm⟩⟩ =>
+                if isEq then
+                  let splitC := octx.lc.closeSmart extra splitTerm
+                  let pfPos := pf.append (.assumeInl splitC .nil)
+                  let entry : CtxEntry := .narrowedSingle disc tag targetFs origBase
+                  let ctxPos : Ctx ((entry.toRTy :: extra) ++ Γ_mod) := Ctx.cons vName entry ctx
+                  let (restRes, restObs) ← elabAndBundle env octx pfPos ctxPos rest
+                  pure (wrapAndNarrowInl vName entry splitTerm restRes, restObs)
+                else
+                  let ⟨entry, hEntry⟩ := discMissEntry disc origBase remVs hRemNe
+                  let splitTerm' : Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod)
+                      (.sum (fieldsToRTy targetFs) entry.toRTy) := hEntry.symm ▸ splitTerm
+                  let splitC := octx.lc.closeSmart extra splitTerm'
+                  let pfPos := pf.append (.assumeInr splitC .nil)
+                  let ctxPos : Ctx ((entry.toRTy :: extra) ++ Γ_mod) := Ctx.cons vName entry ctx
+                  let (restRes, restObs) ← elabAndBundle env octx pfPos ctxPos rest
+                  pure (wrapAndNarrowInr vName entry splitTerm' restRes, restObs)
+            | none =>
+                match findStrEnumNarrow (brands := brands) (m := env.modName) ctx e with
+                | some ⟨vName, lit, isEq, origBase, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
+                    if isEq then
+                      let splitC := octx.lc.closeSmart extra splitTerm
+                      let pfPos := pf.append (.assumeInl splitC .nil)
+                      let entry : CtxEntry := .narrowedStrLit lit origBase
+                      let ctxPos : Ctx ((entry.toRTy :: extra) ++ Γ_mod) := Ctx.cons vName entry ctx
+                      let (restRes, restObs) ← elabAndBundle env octx pfPos ctxPos rest
+                      pure (wrapAndNarrowInl vName entry splitTerm restRes, restObs)
+                    else
+                      let ⟨entry, hEntry⟩ := strEnumMissEntry origBase remLits hRemNe
+                      let splitTerm' : Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod)
+                          (.sum (.base .unit) entry.toRTy) := hEntry.symm ▸ splitTerm
+                      let splitC := octx.lc.closeSmart extra splitTerm'
+                      let pfPos := pf.append (.assumeInr splitC .nil)
+                      let ctxPos : Ctx ((entry.toRTy :: extra) ++ Γ_mod) := Ctx.cons vName entry ctx
+                      let (restRes, restObs) ← elabAndBundle env octx pfPos ctxPos rest
+                      pure (wrapAndNarrowInr vName entry splitTerm' restRes, restObs)
+                | none =>
+                    let (condT, condObs) ← checkExpr env octx pf ctx (.plain .bool) e
+                    let condC := octx.lc.closeSmart extra condT
+                    let (restRes, restObs) ← elabAndBundle env octx (pf.append (.assumeTrue condC .nil)) ctx rest
+                    pure (wrapAndPlain condT restRes, condObs ++ restObs)
+  termination_by es => (sizeOf es - es.length, 2)
 
   private def checkIte {brands : List BrandMeta}
       {impTys Γ_mod extra : List (RTy tsPrimSig)}
@@ -1514,10 +2137,19 @@ mutual
     have := rawExpr_sizeOf_pos c
     have := rawExpr_sizeOf_pos t
     have := rawExpr_sizeOf_pos e
-    elabNarrowBranch octx pf ctx c
-      (checkExpr env octx pf ctx (.plain .bool) c)
-      (fun pf' ctx' => checkExpr env octx pf' ctx' expected t)
-      (fun pf' ctx' => checkExpr env octx pf' ctx' expected e)
+    match c with
+    | .bin "&&" l r sp => do
+        let ⟨es, hSz⟩ := flattenAndPair l r sp
+        have : sizeOf es - es.length < sizeOf (RawExpr.bin "&&" l r sp) + sizeOf t + sizeOf e := by omega
+        let (andRes, condObs) ← elabAndBundle env octx pf ctx es
+        finishAndBranch octx pf ctx andRes condObs
+          (fun pf' ctx' => checkExpr env octx pf' ctx' expected t)
+          (fun pf' ctx' => checkExpr env octx pf' ctx' expected e)
+    | c' =>
+        elabSingleNarrowBranch octx pf ctx c'
+          (checkExpr env octx pf ctx (.plain .bool) c')
+          (fun pf' ctx' => checkExpr env octx pf' ctx' expected t)
+          (fun pf' ctx' => checkExpr env octx pf' ctx' expected e)
   termination_by (sizeOf c + sizeOf t + sizeOf e, 2)
 
   private def synthRecordFields {brands : List BrandMeta}
@@ -1551,6 +2183,17 @@ mutual
     match expected, raw with
     | ⟨true, _⟩, .undefLit _ =>
         pure (.inr (.litBool false), [])
+    | ⟨opt, .strEnum lits⟩, .strLit s sp =>
+        match injectStrEnumTerm s lits with
+        | some enumT =>
+            let wrapOpt : (o : Bool) → Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (strEnumToRTy lits) →
+                Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (optRTy o (strEnumToRTy lits))
+              | false, t => t
+              | true,  t => .inl t
+            pure (wrapOpt opt enumT, [])
+        | none =>
+            fail env.fp "E_UNKNOWN_VARIANT"
+              s!"Unknown string literal '{s}' for enum type '{(BaseTy.strEnum lits).pretty}'." sp
     | ⟨opt, .record expFs⟩, .obj rawFs sp => do
         let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp rawFs sp
         if sorted.map (·.1) != expFs.map (·.1) then
@@ -1632,6 +2275,59 @@ mutual
                 | _ =>
                     fail env.fp "E_TYPE_MISMATCH"
                       s!"Expected '{expected.pretty}', got '{origBase.pretty}'." sp
+        | some ⟨.narrowedStrLit lit origBase, _⟩ =>
+            match hExp : expected with
+            | ⟨opt, .str⟩ =>
+                let wrapOpt : (o : Bool) → Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (.base .str) →
+                    Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (optRTy o (.base .str))
+                  | false, t => t
+                  | true,  t => .inl t
+                pure (hExp ▸ wrapOpt opt (.lit (.str lit)), [])
+            | ⟨opt, .strEnum expLits⟩ =>
+                let origHit? := do
+                  let origMem ← ctx.lookupOrigBase name origBase
+                  coerceData (.plain origBase) ⟨opt, .strEnum expLits⟩ (.var origMem)
+                match origHit? with
+                | some coerced => pure (hExp ▸ coerced, [])
+                | none =>
+                    match injectStrEnumTerm lit expLits with
+                    | some inj =>
+                        let wrapOpt : (o : Bool) → Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (strEnumToRTy expLits) →
+                            Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (optRTy o (strEnumToRTy expLits))
+                          | false, t => t
+                          | true,  t => .inl t
+                        pure (hExp ▸ wrapOpt opt inj, [])
+                    | none =>
+                        fail env.fp "E_TYPE_MISMATCH"
+                          s!"Expected '{(⟨opt, .strEnum expLits⟩ : DataTy).pretty}', got literal '\"{lit}\"' of '{origBase.pretty}'." sp
+            | _ =>
+                let origHit? := do
+                  let origMem ← ctx.lookupOrigBase name origBase
+                  coerceData (.plain origBase) expected (.var origMem)
+                match origHit? with
+                | some coerced => pure (coerced, [])
+                | none =>
+                    fail env.fp "E_TYPE_MISMATCH"
+                      s!"Expected '{expected.pretty}', got '{origBase.pretty}'." sp
+        | some ⟨.narrowedStrEnum remLits origBase, mem⟩ =>
+            let exactOrStr? :=
+              if expected.base == .str || expected.base == .strEnum remLits then
+                coerceData (.plain (.strEnum remLits)) expected (.var mem)
+              else none
+            match exactOrStr? with
+            | some coerced => pure (coerced, [])
+            | none =>
+                let origHit? := do
+                  let origMem ← ctx.lookupOrigBase name origBase
+                  coerceData (.plain origBase) expected (.var origMem)
+                match origHit? with
+                | some coerced => pure (coerced, [])
+                | none =>
+                    match coerceData (.plain (.strEnum remLits)) expected (.var mem) with
+                    | some coerced => pure (coerced, [])
+                    | none =>
+                        fail env.fp "E_TYPE_MISMATCH"
+                          s!"Expected '{expected.pretty}', got '{(BaseTy.strEnum remLits).pretty}'." sp
         | _ =>
             let (⟨actual, t⟩, obs) ← synthExpr env octx pf ctx (.var name sp)
             match coerceData actual expected t with
@@ -1728,10 +2424,21 @@ private def checkStmts {brands : List BrandMeta}
           match hE : els with
           | []           => ⟨rest, by omega⟩
           | eHead :: eTl => ⟨eHead :: eTl, by rw [← hE]; omega⟩
-        elabNarrowBranch octx pf ctx cond
-          (checkExpr env octx pf ctx (.plain .bool) cond)
-          (fun pf' ctx' => checkStmts env octx pf' ctx' ret thn sp)
-          (fun pf' ctx' => checkStmts env octx pf' ctx' ret elsStmts sp)
+        match hCond : cond with
+        | .bin "&&" l r spAnd =>
+            have : sizeOf elsStmts <
+                1 + (1 + sizeOf (RawExpr.bin "&&" l r spAnd) + sizeOf thn + sizeOf els + sizeOf sp) + sizeOf rest := by
+              rw [← hCond]; exact _hEls
+            let ⟨es, _⟩ := flattenAndPair l r spAnd
+            let (andRes, condObs) ← elabAndBundle env octx pf ctx es
+            finishAndBranch octx pf ctx andRes condObs
+              (fun pf' ctx' => checkStmts env octx pf' ctx' ret thn sp)
+              (fun pf' ctx' => checkStmts env octx pf' ctx' ret elsStmts sp)
+        | _ =>
+            elabSingleNarrowBranch octx pf ctx cond
+              (checkExpr env octx pf ctx (.plain .bool) cond)
+              (fun pf' ctx' => checkStmts env octx pf' ctx' ret thn sp)
+              (fun pf' ctx' => checkStmts env octx pf' ctx' ret elsStmts sp)
 termination_by sizeOf stmts
 
 private def pushParamsForward {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}

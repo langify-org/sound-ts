@@ -315,17 +315,27 @@ mutual
             | some "big"  => pure (.prim "bigint")
             | some "bool" => pure (.prim "boolean")
             | some other  => fail fp "E_SYNTAX" s!"Unsupported Shape primitive 'Shape.{other}'." sp
-            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
+            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
         | "CallExpression", [callee, lp, argsNode, rp] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
-              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
+              fp "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
             let some method := matchShapeMember? callee
-              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
+              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
             let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
             match hArgs : args with
             | [a] =>
                 have hlt : sizeOf a < sizeOf args := by rw [hArgs]; simp; omega
                 match method with
+                | "enum"   =>
+                    let ⟨a', _⟩ := unwrapParens a
+                    match a' with
+                    | .branch "ArrayLiteralExpression" asp [lb, elsNode, rb] => do
+                        guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+                          fp "Shape.enum(...) requires an array literal of string literals." asp
+                        let ⟨els, _⟩ ← splitCommaList fp true elsNode "Shape.enum"
+                        let lits ← els.mapM fun el => expectStringLit fp (unwrapParens el).1 "Shape.enum literal"
+                        pure (.strEnum lits)
+                    | other => fail fp "E_SYNTAX" "Shape.enum(...) requires an array literal of string literals." other.span
                 | "opt"    => pure (.opt (← extractShape fp a))
                 | "secret" => pure (.secret (← expectIdent fp (unwrapParens a).1 "Shape.secret"))
                 | "record" =>
@@ -360,9 +370,9 @@ mutual
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
         | _, _ =>
-            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
+            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
     | other =>
-        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." other.span
+        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." other.span
   termination_by sizeOf n
 
   private def extractShapeFields (fp ctx : String) :

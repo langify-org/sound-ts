@@ -276,6 +276,43 @@ export const relayAuth = boundary(
     return { kind: "anon" };
   },
 );
+
+export type Currency = "USD" | "EUR" | "JPY";
+export type OrderStateEnum = "draft" | "paid" | "shipped" | "cancelled";
+
+export const formatCurrency = boundary(
+  [Shape.enum(["USD", "EUR", "JPY"]), Shape.opt(Shape.enum(["USD", "EUR", "JPY"]))],
+  (c: Currency, alt: Currency | undefined): string =>
+    alt === undefined ? "currency=" + c : c + "->" + alt,
+);
+
+export const stepOrderState = boundary(
+  [Shape.enum(["draft", "paid", "shipped", "cancelled"])],
+  (s: OrderStateEnum): OrderStateEnum => {
+    if (s === "paid") {
+      return "shipped";
+    } else if (s === "draft") {
+      return "paid";
+    } else if (s === "shipped") {
+      return s;
+    } else {
+      return "cancelled";
+    }
+  },
+);
+
+export const sumTwoPositiveOk = boundary(
+  [
+    Shape.union("kind", { ok: Shape.record({ value: Shape.big }), err: Shape.record({ message: Shape.str }) }),
+    Shape.union("kind", { ok: Shape.record({ value: Shape.big }), err: Shape.record({ message: Shape.str }) }),
+  ],
+  (a: ParseResult, b: ParseResult): bigint => {
+    if (a.kind === "ok" && b.kind === "ok" && a.value > 0n && b.value > 0n) {
+      return a.value + b.value;
+    }
+    return 0n;
+  },
+);
 `,
 };
 
@@ -353,6 +390,15 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "draft" }] },
       { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "paid" }] },
       { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "shipped" }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "formatCurrency", args: ["USD", undefined] },
+      { mod: "api", v8Mod: () => apiMod, fn: "formatCurrency", args: ["EUR", "JPY"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "stepOrderState", args: ["draft"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "stepOrderState", args: ["paid"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "stepOrderState", args: ["shipped"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "stepOrderState", args: ["cancelled"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "ok", value: 10n }, { kind: "ok", value: 32n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "ok", value: 0n }, { kind: "ok", value: 32n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "err", message: "no" }, { kind: "ok", value: 32n }] },
     ];
 
     for (const c of cases) {

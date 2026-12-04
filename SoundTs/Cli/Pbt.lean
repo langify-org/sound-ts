@@ -197,11 +197,18 @@ mutual
     | .str,        (s : String) => s!"\"{s}\""
     | .big,        (n : Int)    => s!"{n}n"
     | .bool,       (b : Bool)   => if b then "true" else "false"
+    | .strEnum ls, v            => s!"\"{strEnumTagVal ls v}\""
     | .brand _ c,  v            => prettyBaseVal c v
     | .record fs,  v            =>
         if fs.isEmpty then "{}"
         else "{ " ++ String.intercalate ", " (prettyFieldsVal fs v) ++ " }"
     | .union d vs, v            => prettyVariantsVal d vs v
+
+  def strEnumTagVal : (ls : List String) → SemTy (fun _ => Unit) (strEnumToRTy ls) → String
+    | [], ()                  => ""
+    | [s], ()                 => s
+    | s :: _ :: _, .inl ()    => s
+    | _ :: s₂ :: rest, .inr r => strEnumTagVal (s₂ :: rest) r
 
   def prettyFieldsVal : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List String
@@ -245,6 +252,9 @@ mutual
     | .str,        (s : String) => s!"S{s.length}:{s}"
     | .big,        (n : Int)    => s!"B{n}"
     | .bool,       (b : Bool)   => if b then "T" else "F"
+    | .strEnum ls, v            =>
+        let s := strEnumTagVal ls v
+        s!"E{s.length}:{s}"
     | .brand _ c,  v            => baseValKey c v
     | .record fs,  v            => "R(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
     | .union _ vs, v            => variantsValKey vs v
@@ -283,6 +293,7 @@ mutual
     | .str,        s => { strs := [s] }
     | .big,        n => { bigs := [n] }
     | .bool,       _ => {}
+    | .strEnum ls, v => { strs := [strEnumTagVal ls v] }
     | .brand _ c,  v => extractBasePools c v
     | .record fs,  v => extractFieldsPools fs v
     | .union _ vs, v => extractVariantsPools vs v
@@ -356,6 +367,11 @@ private def interleaveCapAux {α : Type} : Nat → List (List α) → List α
 private def interleaveCap {α : Type} (cap : Nat) (buckets : List (List α)) : List α :=
   (interleaveCapAux cap buckets).take cap
 
+private def allStrEnumVals : (ls : List String) → List (SemTy (fun _ => Unit) (strEnumToRTy ls))
+  | []             => [()]
+  | [_]            => [()]
+  | _ :: s₂ :: rest => .inl () :: (allStrEnumVals (s₂ :: rest)).map .inr
+
 mutual
   /-- Unified boundary value generator for both Concrete PBT (`brandPolicy? = none`) and
       policy-aware Abstract Mode (`brandPolicy? = some (pol, calleeMod, argBrands)`).
@@ -369,6 +385,7 @@ mutual
     | .str        => pools.strs.toList.take cap
     | .big        => pools.bigs.toList.take cap
     | .bool       => [false, true].take cap
+    | .strEnum ls => (allStrEnumVals ls).take cap
     | .brand tag c =>
         match brandPolicy? with
         | none => boundaryBaseVals none pools cap c
@@ -452,6 +469,12 @@ private def randAsciiStr (r : Rng) : String × Rng :=
   let (cs, r2) := go len [] r1
   (String.ofList cs, r2)
 
+private def genStrEnumAt : (ls : List String) → Nat → SemTy (fun _ => Unit) (strEnumToRTy ls)
+  | [], _                   => ()
+  | [_], _                  => ()
+  | _ :: _ :: _, 0          => .inl ()
+  | _ :: s₂ :: rest, idx + 1 => .inr (genStrEnumAt (s₂ :: rest) idx)
+
 mutual
   private def genRandBaseVal (pools : GenPools) :
       (b : BaseTy) → Rng → SemTy (fun _ => Unit) b.toRTy × Rng
@@ -476,6 +499,9 @@ mutual
         else
           r1.nextIntRange (-1000) 1000
     | .bool, r => r.nextBool
+    | .strEnum ls, r =>
+        let (idx, r1) := r.nextNat ls.length
+        (genStrEnumAt ls idx, r1)
     | .brand _ c, r => genRandBaseVal pools c r
     | .record fs, r => genRandFieldsVal pools fs r
     | .union _ vs, r =>
@@ -591,7 +617,7 @@ private def buildAbstractPools (samplePools oblPools : ScrapedPools) : GenPools 
 
 mutual
   private def hasUnintroducibleBrandBase (pol : BoundaryPolicy) (calleeMod : Mod) : BaseTy → Bool
-    | .str | .big | .bool => false
+    | .str | .big | .bool | .strEnum _ => false
     | .brand tag c => (!pol.canIntro tag calleeMod) || hasUnintroducibleBrandBase pol calleeMod c
     | .record fs   => hasUnintroducibleBrandFields pol calleeMod fs
     | .union _ vs  => hasUnintroducibleBrandVariants pol calleeMod vs
@@ -612,7 +638,7 @@ end
 mutual
   private def collectArgBrandsBase (pol : BoundaryPolicy) (calleeMod : Mod) :
       (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → ArgBrandPool
-    | .str, _ | .big, _ | .bool, _ => []
+    | .str, _ | .big, _ | .bool, _ | .strEnum _, _ => []
     | .brand tag c, v =>
         let self : ArgBrandPool := [⟨.brand tag c, v⟩]
         if pol.canElim tag calleeMod then
@@ -660,6 +686,9 @@ mutual
     | .big,       (n : Int)    =>
         (dedupKeepFirst (α := Int) [n + 1, n - 1, n + 2, n - 2, n + 10, n - 10, n + 1000, n - 1000, -n, 0] : List Int)
     | .bool,      (b : Bool)   => ([!b] : List Bool)
+    | .strEnum ls, v           =>
+        let curTag := strEnumTagVal ls v
+        (allStrEnumVals ls).filter fun alt => strEnumTagVal ls alt != curTag
     | .brand tag c, v =>
         if pol.canIntro tag calleeMod then
           abstractPerturbBaseVal pol calleeMod argBrands pools c v

@@ -366,4 +366,75 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
       TypeError,
     );
   });
+
+  it("supports Shape.enum validation, Brand/Opaque enum carriers, optional enum, and host-hazard rejection", () => {
+    const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+    const CheckedCurrency = Brand("CheckedCurrency", CurrencyShape);
+    type CheckedCurrency = Infer<typeof CheckedCurrency>;
+
+    const CurrencyCode = Opaque("CurrencyCode", CurrencyShape);
+    type CurrencyCode = Infer<typeof CurrencyCode>;
+
+    // Brand x enum: transparent string/literal access + nominal protection
+    const usd = CheckedCurrency.wrap("USD");
+    assert.equal(usd, "USD");
+    const rawLit: "USD" | "EUR" | "JPY" = usd;
+    const rawStr: string = usd;
+    assert.equal(rawLit, "USD");
+    assert.equal("currency=" + rawStr, "currency=USD");
+    // @ts-expect-error Raw literal string must NOT satisfy Brand<CheckedCurrency>
+    const _rawBranded: CheckedCurrency = "USD";
+    void _rawBranded;
+
+    // Opaque x enum: completely opaque until .unwrap
+    const code = CurrencyCode.wrap("EUR");
+    assert.equal(CurrencyCode.unwrap(code), "EUR");
+    // @ts-expect-error Opaque enum cannot be assigned to string without .unwrap
+    const _leakedCode: string = code;
+    // @ts-expect-error Opaque enum cannot be compared to carrier literal without .unwrap
+    const _cmpCode = code === "EUR";
+    // @ts-expect-error Opaque enum cannot be concatenated without .unwrap
+    const _catCode = code + "!";
+    void _leakedCode;
+    void _cmpCode;
+    void _catCode;
+
+    // Secret rejects Shape.enum at runtime
+    assert.throws(
+      () => Secret("BadEnumSecret", CurrencyShape as unknown as Shape<string>),
+      TypeError,
+    );
+
+    // boundary + Shape.enum and Shape.opt(Shape.enum)
+    const formatPrice = boundary(
+      [CurrencyShape, Shape.opt(CurrencyShape)],
+      (primary, fallback): string => (fallback === undefined ? primary : `${primary}/${fallback}`),
+    );
+    assert.equal(formatPrice("USD", undefined), "USD");
+    assert.equal(formatPrice("EUR", "JPY"), "EUR/JPY");
+
+    const rawFormat = formatPrice as (...a: unknown[]) => unknown;
+    assert.throws(() => rawFormat("BTC", undefined), TypeError);
+    assert.throws(() => rawFormat("", undefined), TypeError);
+    assert.throws(() => rawFormat(123, undefined), TypeError);
+    assert.throws(() => rawFormat(null, undefined), TypeError);
+    assert.throws(() => rawFormat(undefined, undefined), TypeError);
+    assert.throws(() => rawFormat("\uD800", undefined), TypeError);
+    assert.throws(() => rawFormat("USD", "BTC"), TypeError);
+    assert.throws(() => rawFormat("USD", null), TypeError);
+
+    // Constructor guards for Shape.enum
+    const rawEnum = Shape.enum as (lits: unknown) => unknown;
+    assert.throws(() => rawEnum("USD"), TypeError);
+    assert.throws(() => rawEnum([]), TypeError);
+    assert.throws(() => rawEnum(["USD"]), TypeError);
+    assert.throws(() => rawEnum(["USD", "USD"]), TypeError);
+    assert.throws(() => rawEnum(["USD", 123]), TypeError);
+    assert.throws(() => rawEnum(["USD", "\uD800"]), TypeError);
+    // eslint-disable-next-line no-sparse-arrays
+    assert.throws(() => rawEnum(["USD", , "EUR"]), TypeError);
+    const getterArr = ["USD"];
+    Object.defineProperty(getterArr, 1, { get: () => "EUR", enumerable: true });
+    assert.throws(() => rawEnum(getterArr), TypeError);
+  });
 });

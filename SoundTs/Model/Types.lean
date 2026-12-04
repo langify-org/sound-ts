@@ -52,12 +52,21 @@ def hasDuplicateNames : List String → Bool
   | []      => false
   | x :: xs => xs.contains x || hasDuplicateNames xs
 
+private def insertString (s : String) : List String → List String
+  | [] => [s]
+  | x :: rest => if s < x then s :: x :: rest else x :: insertString s rest
+
+def sortStrings : List String → List String
+  | [] => []
+  | s :: rest => insertString s (sortStrings rest)
+
 /-! ## 2. First-Order Data Types & Top-Level Signatures -/
 
 inductive BaseTy where
   | str
   | big
   | bool
+  | strEnum (lits : List String)
   | record (fields : List (String × Bool × BaseTy))
   | union  (disc : String) (variants : List (String × List (String × Bool × BaseTy)))
   | brand  (tag : Tag) (carrier : BaseTy)
@@ -78,11 +87,12 @@ inductive ExportSig where
 @[reducible] def DataTy.plain (b : BaseTy) : DataTy := ⟨false, b⟩
 @[reducible] def DataTy.optional (b : BaseTy) : DataTy := ⟨true, b⟩
 
-/-- Primitive values (and brands over primitives) are immutable in JS; records and unions are mutable objects. -/
+/-- Primitive values (including string-literal enums and brands over primitives) are immutable in JS;
+    records and discriminated unions are mutable objects. -/
 def BaseTy.isImmutablePrimitive : BaseTy → Bool
-  | .str | .big | .bool     => true
-  | .brand _ c              => c.isImmutablePrimitive
-  | .record _ | .union _ _  => false
+  | .str | .big | .bool | .strEnum _ => true
+  | .brand _ c                       => c.isImmutablePrimitive
+  | .record _ | .union _ _           => false
 
 /-! ## 3. Decidable Equality -/
 
@@ -91,6 +101,10 @@ mutual
     | .str,  .str  => isTrue rfl
     | .big,  .big  => isTrue rfl
     | .bool, .bool => isTrue rfl
+    | .strEnum ls₁, .strEnum ls₂ =>
+        match decEq ls₁ ls₂ with
+        | isTrue h  => isTrue (congrArg BaseTy.strEnum h)
+        | isFalse h => isFalse (fun heq => h (BaseTy.strEnum.inj heq))
     | .record fs₁, .record fs₂ =>
         match fieldsDecEq fs₁ fs₂ with
         | isTrue h  => isTrue (congrArg BaseTy.record h)
@@ -105,12 +119,13 @@ mutual
         | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
         | isFalse h, _         => isFalse (fun heq => h (BaseTy.brand.inj heq).1)
         | _, isFalse h         => isFalse (fun heq => h (BaseTy.brand.inj heq).2)
-    | .str,        .big        | .str,        .bool       | .str,        .record _   | .str,        .union _ _  | .str,        .brand _ _
-    | .big,        .str        | .big,        .bool       | .big,        .record _   | .big,        .union _ _  | .big,        .brand _ _
-    | .bool,       .str        | .bool,       .big        | .bool,       .record _   | .bool,       .union _ _  | .bool,       .brand _ _
-    | .record _,   .str        | .record _,   .big        | .record _,   .bool       | .record _,   .union _ _  | .record _,   .brand _ _
-    | .union _ _,  .str        | .union _ _,  .big        | .union _ _,  .bool       | .union _ _,  .record _   | .union _ _,  .brand _ _
-    | .brand _ _,  .str        | .brand _ _,  .big        | .brand _ _,  .bool       | .brand _ _,  .record _   | .brand _ _,  .union _ _ =>
+    | .str,        .big        | .str,        .bool       | .str,        .strEnum _  | .str,        .record _   | .str,        .union _ _  | .str,        .brand _ _
+    | .big,        .str        | .big,        .bool       | .big,        .strEnum _  | .big,        .record _   | .big,        .union _ _  | .big,        .brand _ _
+    | .bool,       .str        | .bool,       .big        | .bool,       .strEnum _  | .bool,       .record _   | .bool,       .union _ _  | .bool,       .brand _ _
+    | .strEnum _,  .str        | .strEnum _,  .big        | .strEnum _,  .bool       | .strEnum _,  .record _   | .strEnum _,  .union _ _  | .strEnum _,  .brand _ _
+    | .record _,   .str        | .record _,   .big        | .record _,   .bool       | .record _,   .strEnum _  | .record _,   .union _ _  | .record _,   .brand _ _
+    | .union _ _,  .str        | .union _ _,  .big        | .union _ _,  .bool       | .union _ _,  .strEnum _  | .union _ _,  .record _   | .union _ _,  .brand _ _
+    | .brand _ _,  .str        | .brand _ _,  .big        | .brand _ _,  .bool       | .brand _ _,  .strEnum _  | .brand _ _,  .record _   | .brand _ _,  .union _ _ =>
         isFalse (fun h => by cases h)
 
   def fieldsDecEq : (xs ys : List (String × Bool × BaseTy)) → Decidable (xs = ys)
@@ -150,11 +165,20 @@ deriving instance DecidableEq for DataTy, FnSig, ExportSig
   | false => τ
   | true  => .sum τ .bool
 
+/-- Tight right-nested sum erasure for string-literal enums (NO dead `.unit` tail):
+    2 literals erase to `.sum unit unit`, and 3 literals erase to
+    `.sum unit (.sum unit unit)` of exact cardinality 3. -/
+def strEnumToRTy : List String → RTy tsPrimSig
+  | []          => .base .unit
+  | [_]         => .base .unit
+  | _ :: s :: rest => .sum (.base .unit) (strEnumToRTy (s :: rest))
+
 mutual
   def BaseTy.toRTy : BaseTy → RTy tsPrimSig
     | .str        => .base .str
     | .big        => .base .big
     | .bool       => .bool
+    | .strEnum ls => strEnumToRTy ls
     | .record fs  => fieldsToRTy fs
     | .union _ vs => variantsToRTy vs
     | .brand t c  => .box t c.toRTy
@@ -281,6 +305,7 @@ mutual
     | .str        => "string"
     | .big        => "bigint"
     | .bool       => "boolean"
+    | .strEnum ls => String.intercalate " | " (ls.map fun s => s!"\"{s}\"")
     | .brand t _  => t
     | .record fs  =>
         if fs.isEmpty then "{}"
