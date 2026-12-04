@@ -8,6 +8,9 @@ import SoundTs.Verify.Witness
 import SoundTs.Ts.Cst
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.Extract
+import SoundTs.Frontend.TypeRes
+import SoundTs.Frontend.Narrow
+import SoundTs.Frontend.ElabExpr
 import SoundTs.Frontend.Elaborate
 import SoundTs.Cli.Pbt
 import SoundTs.Cli.Manifest
