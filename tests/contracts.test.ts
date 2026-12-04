@@ -11,23 +11,25 @@ const CLI_ENTRY = path.resolve(TESTS_DIR, "../packages/cli/src/cli.ts");
 const CLI_TMP_DIR = path.join(TESTS_DIR, `.tmp-contracts-cli-${process.pid}`);
 
 const MATH_CLAMP_OK = `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return lo;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const clampEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return lo;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
 `;
 
 function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCode: string): void {
@@ -40,15 +42,15 @@ function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCod
   );
 }
 
-describe("SoundTS Milestone 1 Contracts (Concrete + Abstract PBT & Graded Evidence)", () => {
+describe("SoundTS Unified Refinements & Behavioral Contracts (Refined<T, _Ens, _Req?>, Concrete + Abstract PBT)", () => {
   after(() => {
     fs.rmSync(CLI_TMP_DIR, { recursive: true, force: true });
   });
 
-  it("1. promoteAdmin: 2-bit Brand provenance [P] x contract({ ensures }) [T] passes with short-circuit narrowing", () => {
+  it("1. promoteAdmin: 2-bit Brand provenance [P] x Refined postcondition [T] passes with short-circuit narrowing", () => {
     const res = checkSources({
       "auth.sound.ts": `
-import { Brand, Shape, contract, type Infer } from "sound-ts";
+import { Brand, Shape, type Infer, type Refined } from "sound-ts";
 
 export type RawUser = {
   readonly role: string;
@@ -61,17 +63,18 @@ export const AdminUser = Brand(
 );
 export type AdminUser = Infer<typeof AdminUser>;
 
-export const promoteAdmin = contract(
-  {
-    ensures: (_raw, res) => res === undefined || (res.role === "admin" && res.name !== ""),
-  },
-  (raw: RawUser): AdminUser | undefined => {
-    if (raw.role === "admin" && raw.name !== "") {
-      return AdminUser.wrap(raw);
-    }
-    return undefined;
-  },
-);
+const promoteAdminEns = (_raw: RawUser, res: AdminUser | undefined): boolean =>
+  res === undefined || (res.role === "admin" && res.name !== "");
+
+export const promoteAdmin: Refined<
+  (raw: RawUser) => AdminUser | undefined,
+  typeof promoteAdminEns
+> = (raw) => {
+  if (raw.role === "admin" && raw.name !== "") {
+    return AdminUser.wrap(raw);
+  }
+  return undefined;
+};
 `,
       "consumer.sound.ts": `
 import type { AdminUser } from "./auth.sound.ts";
@@ -102,39 +105,42 @@ export function greetAdmin(u: AdminUser): string {
     assert.equal(authMod.obligations[0]?.stratum, "[T]");
     assert.ok((authMod.obligations[0]?.valid ?? 0) >= 16);
 
-    // Type-only consumer has zero runtime deps, zero wrap gates, and stays PROVED [P]
+    // Unrefined type-only consumer has zero runtime deps, zero specDeps, zero wrap gates, and stays PROVED [P]
     assert.deepEqual(consumerMod.wrapGates, []);
     assert.equal(consumerMod.grade, "PROVED");
     assert.equal(consumerMod.stratum, "[P]");
   });
 
-  it("2. clamp + pickBounded: Concrete + Abstract PBT [T] passes with block & explicitly annotated contract clauses", () => {
+  it("2. clamp + pickBounded: Concrete + Abstract PBT [T] passes with block & explicitly annotated predicates", () => {
     const res = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { clamp } from "./math.sound.ts";
 
-const requireMax = contract(
-  {
-    requires: (v: bigint, hi: bigint): boolean => {
-      return v <= hi;
-    },
-    ensures: (v, _hi, res) => res === v,
-  },
-  (v: bigint, hi: bigint): bigint => v,
-);
+const requireMaxReq = (v: bigint, hi: bigint): boolean => {
+  return v <= hi;
+};
+const requireMaxEns = (v: bigint, _hi: bigint, res: bigint): boolean => res === v;
 
-export const pickBounded = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    const clamped = clamp(x, lo, hi);
-    return requireMax(clamped, hi);
-  },
-);
+const requireMax: Refined<
+  (v: bigint, hi: bigint) => bigint,
+  typeof requireMaxEns,
+  typeof requireMaxReq
+> = (v: bigint, _hi: bigint): bigint => v;
+
+const pickReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const pickEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const pickBounded: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof pickEns,
+  typeof pickReq
+> = (x, lo, hi) => {
+  const clamped = clamp(x, lo, hi);
+  return requireMax(clamped, hi);
+};
 `,
     });
 
@@ -175,23 +181,25 @@ export const pickBounded = contract(
 
   it("3. Buggy clamp: REFUTED by Verify.Witness with concrete counterexample and CONTRACT_REFUTED diagnostic", () => {
     const buggySource = `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return hi + 1n;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const clampEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return hi + 1n;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
 `;
     const res = checkSources({ "math.sound.ts": buggySource });
     assert.equal(res.ok, false);
@@ -204,26 +212,27 @@ export const clamp = contract(
     assert.ok(res.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
     assert.equal(res.modules?.[0]?.grade, "REFUTED");
 
-    // Also check real bug `if (x < lo) return hi` with `ensures: x < lo -> res === lo` or returning `lo - 1n`
     const wrongBranch = checkSources({
       "math.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (x, lo, hi, res) => lo <= res && res <= hi && (x < lo ? res === lo : true),
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return hi;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const clampEns = (x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi && (x < lo ? res === lo : true);
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return hi;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
 `,
     });
     assert.equal(wrongBranch.ok, false);
@@ -264,7 +273,6 @@ export function swappedClamp(x: bigint, lo: bigint, hi: bigint): bigint {
     assert.equal(callRef.stratum, "[P]");
     assert.ok(callRef.counterexample && callRef.counterexample.includes("lo ="));
 
-    // Upstream math itself remains clean (blaming caller, not callee)
     const mathMod = res.modules?.find((m) => m.modName === "math")!;
     const badMod = res.modules?.find((m) => m.modName === "bad_caller")!;
     assert.equal(mathMod.grade, "TESTED");
@@ -274,47 +282,50 @@ export function swappedClamp(x: bigint, lo: bigint, hi: bigint): bigint {
   it("5. Undocumented impl dependency: weak clamp ensures passes Concrete, caught by ABSTRACT_FAIL", () => {
     const res = checkSources({
       "math.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    // WEAK ensures: omits 'res <= hi'!
-    ensures: (_x, lo, _hi, res) => lo <= res,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return lo;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+// WEAK ensures: omits 'res <= hi'!
+const clampWeakEns = (_x: bigint, lo: bigint, _hi: bigint, res: bigint): boolean => lo <= res;
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampWeakEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return lo;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
 `,
       "caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { clamp } from "./math.sound.ts";
 
-const requireMax = contract(
-  {
-    requires: (v, hi) => v <= hi,
-    ensures: (v, _hi, res) => res === v,
-  },
-  (v: bigint, hi: bigint): bigint => v,
-);
+const reqMax = (v: bigint, hi: bigint): boolean => v <= hi;
+const ensMax = (v: bigint, _hi: bigint, res: bigint): boolean => res === v;
+const requireMax: Refined<
+  (v: bigint, hi: bigint) => bigint,
+  typeof ensMax,
+  typeof reqMax
+> = (v, _hi) => v;
 
-export const pickBounded = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    const clamped = clamp(x, lo, hi);
-    return requireMax(clamped, hi);
-  },
-);
+const pickReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const pickEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const pickBounded: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof pickEns,
+  typeof pickReq
+> = (x, lo, hi) => {
+  const clamped = clamp(x, lo, hi);
+  return requireMax(clamped, hi);
+};
 `,
     });
 
@@ -338,15 +349,12 @@ export const pickBounded = contract(
   it("6. Vacuous precondition: honestly reported VACUOUS [E] (never TESTED [T], never PROVED [P], propagates [E])", () => {
     const res = checkSources({
       "vac.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const impossible = contract(
-  {
-    requires: (x) => x > 10n && x < 5n,
-    ensures: (_x, res) => res === 42n,
-  },
-  (x: bigint): bigint => x,
-);
+const impReq = (x: bigint): boolean => x > 10n && x < 5n;
+const impEns = (_x: bigint, res: bigint): boolean => res === 42n;
+
+export const impossible: Refined<(x: bigint) => bigint, typeof impEns, typeof impReq> = (x) => x;
 `,
       "down.sound.ts": `
 import { impossible } from "./vac.sound.ts";
@@ -389,18 +397,14 @@ export function clampToUnit(x: bigint): bigint {
 }
 `,
       "pure.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export function addTwo(x: bigint, y: bigint): bigint {
   return x + y;
 }
 
-export const alwaysTrue = contract(
-  {
-    ensures: (_x, _res) => true,
-  },
-  (x: bigint): bigint => x,
-);
+const trivEns = (_x: bigint, _res: bigint): boolean => true;
+export const alwaysTrue: Refined<(x: bigint) => bigint, typeof trivEns> = (x) => x;
 `,
     });
 
@@ -415,115 +419,79 @@ export const alwaysTrue = contract(
     // wrapper depends on [T] math.clamp -> MUST NOT be laundered into PROVED [P]!
     assert.equal(wrapperMod.grade, "TESTED");
     assert.equal(wrapperMod.stratum, "[T]");
-    // wrapper's own callRequires(clamp(x, 0n, 1n)) has 0n <= 1n; even if callRequires is TESTED or PROVED, dep is [T]
     assert.notEqual(wrapperMod.grade, "PROVED");
     assert.notEqual(wrapperMod.stratum, "[P]");
 
-    // Independent module with no [T] obligations and no [T] deps remains PROVED [P]
+    // Independent module with syntactic-true ensures & no [T] deps remains PROVED [P]
     assert.equal(pureMod.grade, "PROVED");
     assert.equal(pureMod.stratum, "[P]");
   });
 
-  it("8. Rejects invalid contract(...) shapes, nesting, expression misuse, and arity/type mismatches", () => {
-    // Empty spec {}
+  it("8. Rejects deleted contract(...), value-imported Refined, invalid Refined syntax, and arity/type mismatches", () => {
+    // Legacy contract(...) call and import are cleanly rejected
     assertRejectedCode(
       {
         "bad.sound.ts": `
 import { contract } from "sound-ts";
-export const f = contract({}, (x: bigint): bigint => x);
+export const f = contract({ ensures: (_x, r) => r >= 0n }, (x: bigint): bigint => x);
 `,
       },
       "E_SYNTAX",
     );
 
-    // Unknown spec key
     assertRejectedCode(
       {
         "bad.sound.ts": `
 import { contract } from "sound-ts";
-export const f = contract({ invariant: (x) => x > 0n }, (x: bigint): bigint => x);
+export const x: bigint = 1n;
+`,
+      },
+      "E_UNKNOWN_RUNTIME_IMPORT",
+    );
+
+    // Value-importing Refined (which is 0-byte erased) is rejected
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { Refined } from "sound-ts";
+const isPos = (x: bigint): boolean => x > 0n;
+export type Pos = Refined<bigint, typeof isPos>;
+`,
+      },
+      "E_UNKNOWN_RUNTIME_IMPORT",
+    );
+
+    // Refined requires typeof <ident> predicate argument
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import type { Refined } from "sound-ts";
+export type Bad = Refined<bigint, boolean>;
 `,
       },
       "E_SYNTAX",
     );
 
-    // Duplicate requires key
+    // Value refinement does NOT allow 3rd (_Req) type argument
     assertRejectedCode(
       {
         "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ requires: (x) => x > 0n, requires: (x) => x < 10n }, (x: bigint): bigint => x);
+import type { Refined } from "sound-ts";
+const isPos = (x: bigint): boolean => x > 0n;
+export type Bad = Refined<bigint, typeof isPos, typeof isPos>;
 `,
       },
-      "E_SYNTAX",
-    );
-
-    // Non-object spec
-    assertRejectedCode(
-      {
-        "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract(123n, (x: bigint): bigint => x);
-`,
-      },
-      "E_SYNTAX",
-    );
-
-    // Nested contract(contract(...))
-    assertRejectedCode(
-      {
-        "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract(
-  { requires: (x) => x > 0n },
-  contract({ ensures: (_x, r) => r > 0n }, (x: bigint): bigint => x),
-);
-`,
-      },
-      "E_SYNTAX",
-    );
-
-    // contract(...) inside expression body
-    assertRejectedCode(
-      {
-        "bad.sound.ts": `
-import { contract } from "sound-ts";
-export function f(x: bigint): bigint {
-  return contract({ requires: (y) => y > 0n }, (y: bigint): bigint => y);
-}
-`,
-      },
-      "E_SYNTAX",
-    );
-
-    // Missing param annotation on fn
-    assertRejectedCode(
-      {
-        "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ requires: (x) => x > 0n }, (x): bigint => x);
-`,
-      },
-      "E_SYNTAX",
-    );
-
-    // Type annotation on top-level const = contract(...)
-    assertRejectedCode(
-      {
-        "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f: string = contract({ requires: (x) => x !== "" }, (x: string): string => x);
-`,
-      },
-      "E_SYNTAX",
+      "E_CONTRACT_TYPE_MISMATCH",
     );
 
     // requires arity mismatch
     assertRejectedCode(
       {
         "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ requires: (x) => x > 0n }, (x: bigint, y: bigint): bigint => x + y);
+import type { Refined } from "sound-ts";
+const badReq = (x: bigint): boolean => x > 0n;
+const okEns = (_x: bigint, _y: bigint, res: bigint): boolean => res >= 0n;
+export const f: Refined<(x: bigint, y: bigint) => bigint, typeof okEns, typeof badReq> = (x, y) => x + y;
 `,
       },
       "E_CONTRACT_ARITY",
@@ -533,8 +501,9 @@ export const f = contract({ requires: (x) => x > 0n }, (x: bigint, y: bigint): b
     assertRejectedCode(
       {
         "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ ensures: (x) => x > 0n }, (x: bigint): bigint => x);
+import type { Refined } from "sound-ts";
+const badEns = (x: bigint): boolean => x > 0n;
+export const f: Refined<(x: bigint) => bigint, typeof badEns> = (x) => x;
 `,
       },
       "E_CONTRACT_ARITY",
@@ -544,8 +513,10 @@ export const f = contract({ ensures: (x) => x > 0n }, (x: bigint): bigint => x);
     assertRejectedCode(
       {
         "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ requires: (x: string) => x !== "" }, (x: bigint): bigint => x);
+import type { Refined } from "sound-ts";
+const badReq = (x: string): boolean => x !== "";
+const okEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+export const f: Refined<(x: bigint) => bigint, typeof okEns, typeof badReq> = (x) => x;
 `,
       },
       "E_CONTRACT_TYPE_MISMATCH",
@@ -555,8 +526,9 @@ export const f = contract({ requires: (x: string) => x !== "" }, (x: bigint): bi
     assertRejectedCode(
       {
         "bad.sound.ts": `
-import { contract } from "sound-ts";
-export const f = contract({ ensures: (_x, r: string) => r !== "" }, (x: bigint): bigint => x);
+import type { Refined } from "sound-ts";
+const badEns = (_x: bigint, r: string): boolean => r !== "";
+export const f: Refined<(x: bigint) => bigint, typeof badEns> = (x) => x;
 `,
       },
       "E_CONTRACT_TYPE_MISMATCH",
@@ -565,7 +537,7 @@ export const f = contract({ ensures: (_x, r: string) => r !== "" }, (x: bigint):
 
   it("9. CallObl: cross-module Opaque.unwrap requires and imported-constant requires work natively", () => {
     const MONEY_OWNER = `
-import { Opaque, Shape, contract, type Infer } from "sound-ts";
+import { Opaque, Shape, type Infer, type Refined } from "sound-ts";
 
 export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
 export type Money = Infer<typeof Money>;
@@ -578,13 +550,16 @@ export function hasFunds(bal: Money, amt: Money): boolean {
   return Money.unwrap(bal).cents >= Money.unwrap(amt).cents;
 }
 
-export const withdraw = contract(
-  {
-    requires: (bal, amt) => Money.unwrap(bal).cents >= Money.unwrap(amt).cents,
-    ensures: (bal, amt, res) => Money.unwrap(res).cents === Money.unwrap(bal).cents - Money.unwrap(amt).cents,
-  },
-  (bal: Money, amt: Money): Money => Money.wrap({ cents: Money.unwrap(bal).cents - Money.unwrap(amt).cents }),
-);
+const withdrawReq = (bal: Money, amt: Money): boolean =>
+  Money.unwrap(bal).cents >= Money.unwrap(amt).cents;
+const withdrawEns = (bal: Money, amt: Money, res: Money): boolean =>
+  Money.unwrap(res).cents === Money.unwrap(bal).cents - Money.unwrap(amt).cents;
+
+export const withdraw: Refined<
+  (bal: Money, amt: Money) => Money,
+  typeof withdrawEns,
+  typeof withdrawReq
+> = (bal, amt) => Money.wrap({ cents: Money.unwrap(bal).cents - Money.unwrap(amt).cents });
 `;
 
     // Guarded non-owner caller succeeds without needing Money.unwrap permissions
@@ -642,16 +617,13 @@ export function unsafeWithdraw(balCents: bigint, amtCents: bigint): Money {
     // Cross-module requires referencing an imported constant MAX
     const CFG_MOD = `export const MAX: bigint = 100n;`;
     const LIB_MOD = `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { MAX } from "./cfg.sound.ts";
 
-export const bounded = contract(
-  {
-    requires: (x) => 0n <= x && x <= MAX,
-    ensures: (x, res) => res === x,
-  },
-  (x: bigint): bigint => x,
-);
+const boundedReq = (x: bigint): boolean => 0n <= x && x <= MAX;
+const boundedEns = (x: bigint, res: bigint): boolean => res === x;
+
+export const bounded: Refined<(x: bigint) => bigint, typeof boundedEns, typeof boundedReq> = (x) => x;
 `;
     const constOk = checkSources({
       "cfg.sound.ts": CFG_MOD,
@@ -697,25 +669,21 @@ export function badBounded(x: bigint): bigint {
     assert.equal(constRef.stratum, "[P]");
   });
 
-  it("10. Violating callee requires inside an ensures clause is caught as CONTRACT_REFUTED [P]", () => {
+  it("10. Violating callee requires inside a postcondition predicate is caught as CONTRACT_REFUTED [P]", () => {
     const badEns = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "bad_ens.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { clamp } from "./math.sound.ts";
 
-export const sneaky = contract(
-  {
-    ensures: (x, res) => res === clamp(x, 10n, 0n),
-  },
-  (x: bigint): bigint => x,
-);
+const sneakyEns = (x: bigint, res: bigint): boolean => res === clamp(x, 10n, 0n);
+export const sneaky: Refined<(x: bigint) => bigint, typeof sneakyEns> = (x) => x;
 `,
     });
     assert.equal(badEns.ok, false);
     assert.ok(badEns.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
     const callRef = badEns.refuted?.find(
-      (o) => o.kind === "callRequires" && o.fnName === "sneaky" && o.calleeMod === "math" && o.calleeName === "clamp",
+      (o) => o.kind === "callRequires" && o.calleeMod === "math" && o.calleeName === "clamp",
     );
     assert.ok(callRef, JSON.stringify(badEns));
     assert.equal(callRef.verdict, "REFUTED");
@@ -725,16 +693,18 @@ export const sneaky = contract(
     const goodEns = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "good_ens.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { clamp } from "./math.sound.ts";
 
-export const mirrorClamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (x, lo, hi, res) => res === clamp(x, lo, hi),
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => clamp(x, lo, hi),
-);
+const mirrorReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const mirrorEns = (x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= hi ? res === clamp(x, lo, hi) : true;
+
+export const mirrorClamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof mirrorEns,
+  typeof mirrorReq
+> = (x, lo, hi) => clamp(x, lo, hi);
 `,
     });
     assert.equal(goodEns.ok, true, JSON.stringify(goodEns));
@@ -744,15 +714,12 @@ export const mirrorClamp = contract(
   it("11. Distinct-input vacuity check: singleton requires (x === 42n) stays VACUOUS [E], never TESTED", () => {
     const res = checkSources({
       "singleton.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const only42 = contract(
-  {
-    requires: (x) => x === 42n,
-    ensures: (_x, res) => res === 42n,
-  },
-  (x: bigint): bigint => x,
-);
+const is42 = (x: bigint): boolean => x === 42n;
+const out42 = (_x: bigint, res: bigint): boolean => res === 42n;
+
+export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> = (x) => x;
 `,
     });
     assert.equal(res.ok, true, JSON.stringify(res));
@@ -768,19 +735,19 @@ export const only42 = contract(
   it("12. Multi-arg scraped literal refutation and non-starved Abstract Mode branch coverage", () => {
     const multiLit = checkSources({
       "multi.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const needle = contract(
-  {
-    ensures: (_a, _b, _c, res) => res === true,
-  },
-  (a: bigint, b: bigint, c: bigint): boolean => {
-    if (a === 5000n && b === 5000n && c === 5000n) {
-      return false;
-    }
-    return true;
-  },
-);
+const alwaysTrue = (_a: bigint, _b: bigint, _c: bigint, res: boolean): boolean => res === true;
+
+export const needle: Refined<
+  (a: bigint, b: bigint, c: bigint) => boolean,
+  typeof alwaysTrue
+> = (a, b, c) => {
+  if (a === 5000n && b === 5000n && c === 5000n) {
+    return false;
+  }
+  return true;
+};
 `,
     });
     assert.equal(multiLit.ok, false);
@@ -792,40 +759,43 @@ export const needle = contract(
     // Branch guarded by x > 5n must not be starved by arg0 = 0n boundary combos in Abstract Mode
     const branchAbs = checkSources({
       "math.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, _hi, res) => lo <= res,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return lo;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const clampWeakEns = (_x: bigint, lo: bigint, _hi: bigint, res: bigint): boolean => lo <= res;
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampWeakEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return lo;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
 `,
       "branch_caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { clamp } from "./math.sound.ts";
 
-export const guardedPick = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x > 5n) {
-      return clamp(x, lo, hi);
-    }
-    return lo;
-  },
-);
+const pickReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const pickEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const guardedPick: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof pickEns,
+  typeof pickReq
+> = (x, lo, hi) => {
+  if (x > 5n) {
+    return clamp(x, lo, hi);
+  }
+  return lo;
+};
 `,
     });
     assert.equal(branchAbs.ok, false);
@@ -841,16 +811,17 @@ export const Token = Brand("Token", Shape.str);
 export type Token = Infer<typeof Token>;
 `;
     const PASS_MOD = `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import type { Token } from "./tok.sound.ts";
 
-export const chooseToken = contract(
-  {
-    requires: (a, b) => a !== "" && b !== "",
-    ensures: (_a, _b, res) => res !== "",
-  },
-  (a: Token, _b: Token): Token => a,
-);
+const twoNonEmpty = (a: Token, b: Token): boolean => a !== "" && b !== "";
+const outNonEmpty = (_a: Token, _b: Token, res: Token): boolean => res !== "";
+
+export const chooseToken: Refined<
+  (a: Token, b: Token) => Token,
+  typeof outNonEmpty,
+  typeof twoNonEmpty
+> = (a, _b) => a;
 `;
 
     // Non-owner chooseToken cannot mint fresh Tokens: chooseToken(tok, tok) === tok is [P]-forced!
@@ -858,17 +829,16 @@ export const chooseToken = contract(
       "tok.sound.ts": TOK_OWNER,
       "pass.sound.ts": PASS_MOD,
       "caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import type { Token } from "./tok.sound.ts";
 import { chooseToken } from "./pass.sound.ts";
 
-export const keepSame = contract(
-  {
-    requires: (tok) => tok !== "",
-    ensures: (tok, res) => res === tok,
-  },
-  (tok: Token): Token => chooseToken(tok, tok),
-);
+const tokNonEmpty = (tok: Token): boolean => tok !== "";
+const sameTok = (tok: Token, res: Token): boolean => res === tok;
+
+export const keepSame: Refined<(tok: Token) => Token, typeof sameTok, typeof tokNonEmpty> = (
+  tok,
+) => chooseToken(tok, tok);
 `,
     });
     assert.equal(okRes.ok, true, JSON.stringify(okRes));
@@ -883,17 +853,18 @@ export const keepSame = contract(
       "tok.sound.ts": TOK_OWNER,
       "pass.sound.ts": PASS_MOD,
       "bad_caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import type { Token } from "./tok.sound.ts";
 import { chooseToken } from "./pass.sound.ts";
 
-export const assumeFirst = contract(
-  {
-    requires: (a, b) => a !== "" && b !== "",
-    ensures: (a, _b, res) => res === a,
-  },
-  (a: Token, b: Token): Token => chooseToken(a, b),
-);
+const twoNonEmpty = (a: Token, b: Token): boolean => a !== "" && b !== "";
+const isFirst = (a: Token, _b: Token, res: Token): boolean => res === a;
+
+export const assumeFirst: Refined<
+  (a: Token, b: Token) => Token,
+  typeof isFirst,
+  typeof twoNonEmpty
+> = (a, b) => chooseToken(a, b);
 `,
     });
     assert.equal(badRes.ok, false);
@@ -902,30 +873,26 @@ export const assumeFirst = contract(
   });
 
   it("14. Finite-domain [P] discharge: boolean & boolean | undefined PROVED [P], contradictory VACUOUS [E], buggy REFUTED [P]", () => {
-    // 14a. Valid boolean & boolean | undefined (RTy.sum) contracts -> PROVED [P] (fixes finite-domain VACUOUS bug)
     const okFin = checkSources({
       "fin.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const requireTrue = contract(
-  {
-    requires: (b) => b === true,
-    ensures: (_b, res) => res === false,
-  },
-  (b: boolean): boolean => !b,
-);
+const isTrue = (b: boolean): boolean => b === true;
+const isFalseOut = (_b: boolean, res: boolean): boolean => res === false;
 
-export const optBool = contract(
-  {
-    ensures: (b, res) => (b === undefined ? res === false : res === !b),
-  },
-  (b: boolean | undefined): boolean => {
-    if (b === undefined) {
-      return false;
-    }
-    return !b;
-  },
-);
+export const requireTrue: Refined<(b: boolean) => boolean, typeof isFalseOut, typeof isTrue> = (
+  b,
+) => !b;
+
+const optBoolEns = (b: boolean | undefined, res: boolean): boolean =>
+  b === undefined ? res === false : res === !b;
+
+export const optBool: Refined<(b: boolean | undefined) => boolean, typeof optBoolEns> = (b) => {
+  if (b === undefined) {
+    return false;
+  }
+  return !b;
+};
 `,
     });
     assert.equal(okFin.ok, true, JSON.stringify(okFin));
@@ -940,18 +907,14 @@ export const optBool = contract(
       assert.equal(obl.stratum, "[P]");
     }
 
-    // 14b. Contradictory requires (b && !b) on finite domain -> instant VACUOUS [E], NEVER PROVED [P]
     const vacFin = checkSources({
       "vac_bool.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const contraBool = contract(
-  {
-    requires: (b) => b && !b,
-    ensures: (_b, res) => res === true,
-  },
-  (b: boolean): boolean => b,
-);
+const contra = (b: boolean): boolean => b && !b;
+const outTrue = (_b: boolean, res: boolean): boolean => res === true;
+
+export const contraBool: Refined<(b: boolean) => boolean, typeof outTrue, typeof contra> = (b) => b;
 `,
     });
     assert.equal(vacFin.ok, true, JSON.stringify(vacFin));
@@ -965,17 +928,12 @@ export const contraBool = contract(
     assert.equal(vacMod.obligations[0]?.trials, 0);
     assert.equal(vacMod.obligations[0]?.valid, 0);
 
-    // 14c. Buggy ensures on boolean -> CONTRACT_REFUTED [P] with concrete counterexample
     const badFin = checkSources({
       "bad_bool.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const buggyBool = contract(
-  {
-    ensures: (b, res) => res === !b,
-  },
-  (b: boolean): boolean => b,
-);
+const negEns = (b: boolean, res: boolean): boolean => res === !b;
+export const buggyBool: Refined<(b: boolean) => boolean, typeof negEns> = (b) => b;
 `,
     });
     assert.equal(badFin.ok, false);
@@ -990,31 +948,24 @@ export const buggyBool = contract(
 
   it("15. Unified CallObl finite-domain [P]: same-module & cross-module callRequires PROVED [P] and REFUTED [P]", () => {
     const FLAGS_MOD = `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const onlyTrue = contract(
-  {
-    requires: (b) => b === true,
-    ensures: (_b, res) => res === true,
-  },
-  (b: boolean): boolean => b,
-);
+const isTrue = (b: boolean): boolean => b === true;
+const outTrue = (_b: boolean, res: boolean): boolean => res === true;
+
+export const onlyTrue: Refined<(b: boolean) => boolean, typeof outTrue, typeof isTrue> = (b) => b;
 `;
 
-    // Guarded same-module + cross-module finite-domain calls -> PROVED [P]
     const okCalls = checkSources({
       "flags.sound.ts": FLAGS_MOD,
       "use_flags.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { onlyTrue } from "./flags.sound.ts";
 
-const localOnlyFalse = contract(
-  {
-    requires: (b) => b === false,
-    ensures: (_b, res) => res === true,
-  },
-  (b: boolean): boolean => !b,
-);
+const isFalse = (b: boolean): boolean => b === false;
+const outTrue = (_b: boolean, res: boolean): boolean => res === true;
+
+const localOnlyFalse: Refined<(b: boolean) => boolean, typeof outTrue, typeof isFalse> = (b) => !b;
 
 export function dispatchFlag(b: boolean): boolean {
   if (b) {
@@ -1058,20 +1009,15 @@ export function dispatchFlag(b: boolean): boolean {
       JSON.stringify(useMod.obligations),
     );
 
-    // Unguarded same-module + cross-module finite-domain calls -> CONTRACT_REFUTED [P] with exact witnesses
     const badCalls = checkSources({
       "flags.sound.ts": FLAGS_MOD,
       "bad_flags.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { onlyTrue } from "./flags.sound.ts";
 
-const localOnlyFalse = contract(
-  {
-    requires: (b) => b === false,
-    ensures: (_b, res) => res === true,
-  },
-  (b: boolean): boolean => !b,
-);
+const isFalse = (b: boolean): boolean => b === false;
+const outTrue = (_b: boolean, res: boolean): boolean => res === true;
+const localOnlyFalse: Refined<(b: boolean) => boolean, typeof outTrue, typeof isFalse> = (b) => !b;
 
 export function badCross(b: boolean): boolean {
   return onlyTrue(b);
@@ -1085,7 +1031,11 @@ export function badLocal(b: boolean): boolean {
     assert.equal(badCalls.ok, false);
     assert.ok(badCalls.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
     const crossRef = badCalls.refuted?.find(
-      (o) => o.kind === "callRequires" && o.fnName === "badCross" && o.calleeMod === "flags" && o.calleeName === "onlyTrue",
+      (o) =>
+        o.kind === "callRequires" &&
+        o.fnName === "badCross" &&
+        o.calleeMod === "flags" &&
+        o.calleeName === "onlyTrue",
     );
     assert.ok(crossRef, JSON.stringify(badCalls.refuted));
     assert.equal(crossRef.verdict, "REFUTED");
@@ -1093,7 +1043,11 @@ export function badLocal(b: boolean): boolean {
     assert.equal(crossRef.counterexample, "b = false");
 
     const localRef = badCalls.refuted?.find(
-      (o) => o.kind === "callRequires" && o.fnName === "badLocal" && o.calleeMod === "bad_flags" && o.calleeName === "localOnlyFalse",
+      (o) =>
+        o.kind === "callRequires" &&
+        o.fnName === "badLocal" &&
+        o.calleeMod === "bad_flags" &&
+        o.calleeName === "localOnlyFalse",
     );
     assert.ok(localRef, JSON.stringify(badCalls.refuted));
     assert.equal(localRef.verdict, "REFUTED");
@@ -1115,15 +1069,12 @@ export function clampSpecial(x: bigint): bigint {
 }
 `,
       "singleton_ens.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const only42 = contract(
-  {
-    requires: (x) => x === 42n,
-    ensures: (_x, res) => res === 42n,
-  },
-  (x: bigint): bigint => x,
-);
+const is42 = (x: bigint): boolean => x === 42n;
+const out42 = (_x: bigint, res: bigint): boolean => res === 42n;
+
+export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> = (x) => x;
 `,
     });
 
@@ -1149,7 +1100,6 @@ export const only42 = contract(
     assert.equal(singleMod.obligations[0]?.verdict, "VACUOUS");
     assert.equal(singleMod.obligations[0]?.valid, 1);
 
-    // A violating point-branch call is still REFUTED [P] with x = 42n
     const badPoint = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "bad_point.sound.ts": `
@@ -1171,5 +1121,428 @@ export function badSpecial(x: bigint): bigint {
     assert.equal(badCall.verdict, "REFUTED");
     assert.equal(badCall.stratum, "[P]");
     assert.equal(badCall.counterexample, "x = 42n");
+  });
+
+  it("17. Wave 2 Value Refinement: Refined<bigint, typeof isNonNeg> flow subtyping, if(pred(x)) 0-obligation narrowing, and REFUTED [P]", () => {
+    // 17a. Already-refined parameter & predicate narrowing emit ZERO obligations -> PROVED [P]!
+    const zeroObl = checkSources({
+      "nonneg.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+export function passThrough(n: NonNeg): NonNeg {
+  return n;
+}
+
+export function narrowPos(x: bigint): NonNeg | undefined {
+  if (isNonNeg(x)) {
+    return x;
+  }
+  return undefined;
+}
+
+export function narrowNeg(x: bigint): NonNeg {
+  if (!isNonNeg(x)) {
+    return 0n;
+  }
+  return x;
+}
+
+export function narrowTernary(x: bigint): NonNeg | undefined {
+  return isNonNeg(x) ? x : undefined;
+}
+`,
+    });
+    assert.equal(zeroObl.ok, true, JSON.stringify(zeroObl));
+    const mod = zeroObl.modules.find((m) => m.modName === "nonneg")!;
+    // passThrough, narrowPos, narrowTernary emit 0 obligations; narrowNeg only checks literal `0n`!
+    assert.ok(
+      mod.obligations.every((o) => o.fnName === "narrowNeg"),
+      `Expected 0 obligations on passThrough/narrowPos/narrowTernary, got: ${JSON.stringify(mod.obligations)}`,
+    );
+
+    // 17b. Arithmetic refinement Intro (`a + b` of two `NonNeg` -> `NonNeg`) passes `[T]`
+    const arithOk = checkSources({
+      "arith.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+export function addNonNeg(a: NonNeg, b: NonNeg): NonNeg {
+  return a + b;
+}
+`,
+    });
+    assert.equal(arithOk.ok, true, JSON.stringify(arithOk));
+    const arithMod = arithOk.modules.find((m) => m.modName === "arith")!;
+    assert.equal(arithMod.grade, "TESTED");
+    assert.ok(
+      arithMod.obligations.some(
+        (o) => o.kind === "refinement" && o.fnName === "addNonNeg" && o.calleeName === "isNonNeg",
+      ),
+      JSON.stringify(arithMod.obligations),
+    );
+
+    // 17c. Violating NonNeg on return (`a - b`!) or argument -> CONTRACT_REFUTED [P] (`kind = "refinement"`)
+    const badSub = checkSources({
+      "bad_sub.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+export function badSub(a: NonNeg, b: NonNeg): NonNeg {
+  return a - b;
+}
+`,
+    });
+    assert.equal(badSub.ok, false);
+    assert.ok(badSub.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    const refObl = badSub.refuted?.find(
+      (o) => o.kind === "refinement" && o.fnName === "badSub" && o.calleeName === "isNonNeg",
+    );
+    assert.ok(refObl, JSON.stringify(badSub.refuted));
+    assert.equal(refObl.verdict, "REFUTED");
+    assert.equal(refObl.stratum, "[P]");
+  });
+
+  it("18. Wave 2 Σ×Π Record Refinement (Range) + import type specDeps grade propagation with 0 runtime deps", () => {
+    const res = checkSources({
+      "range.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isRange = (r: { readonly min: bigint; readonly max: bigint }): boolean =>
+  r.min <= r.max;
+export type Range = Refined<{ readonly min: bigint; readonly max: bigint }, typeof isRange>;
+
+const clampRangeEns = (_x: bigint, r: Range, res: bigint): boolean =>
+  r.min <= res && res <= r.max;
+
+export const clampRange: Refined<(x: bigint, r: Range) => bigint, typeof clampRangeEns> = (
+  x,
+  r,
+) => {
+  if (x < r.min) {
+    return r.min;
+  }
+  if (x > r.max) {
+    return r.max;
+  }
+  return x;
+};
+`,
+      // Pure type-only consumer (`import type { Range }`): 0 runtime deps, YET inherits [T] via specDepNames!
+      "consumer.sound.ts": `
+import type { Range } from "./range.sound.ts";
+
+export function rangeWidth(r: Range): bigint {
+  return r.max - r.min;
+}
+
+export function widenRange(r: Range): Range {
+  return { min: r.min - 1n, max: r.max + 1n };
+}
+`,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.deepEqual(res.refuted, []);
+    assert.deepEqual(res.abstractFailures, []);
+
+    const rangeMod = res.modules.find((m) => m.modName === "range")!;
+    const consMod = res.modules.find((m) => m.modName === "consumer")!;
+    assert.equal(rangeMod.grade, "TESTED");
+    assert.equal(rangeMod.stratum, "[T]");
+    assert.ok((rangeMod.obligations[0]?.valid ?? 0) >= 16);
+
+    assert.deepEqual(consMod.deps, []); // 0 runtime V8 deps!
+    assert.equal(consMod.grade, "TESTED"); // inherited via specDepNames + local refinement!
+    assert.equal(consMod.stratum, "[T]");
+    assert.ok(
+      consMod.obligations.some(
+        (o) => o.kind === "refinement" && o.fnName === "widenRange" && o.calleeMod === "range" && o.calleeName === "isRange",
+      ),
+      JSON.stringify(consMod.obligations),
+    );
+
+    // Even a consumer with ZERO local obligations inherits [T] from `import type { Range }` via specDepNames!
+    const pureSpecConsumer = checkSources({
+      "range.sound.ts": `
+import type { Refined } from "sound-ts";
+export const isRange = (r: { readonly min: bigint; readonly max: bigint }): boolean => r.min <= r.max;
+export type Range = Refined<{ readonly min: bigint; readonly max: bigint }, typeof isRange>;
+export function mkUnitRange(): Range {
+  return { min: 0n, max: 1n };
+}
+export function mkRangeFrom(lo: bigint): Range {
+  return { min: lo, max: lo + 1n };
+}
+`,
+      "reader.sound.ts": `
+import type { Range } from "./range.sound.ts";
+export function span(r: Range): bigint {
+  return r.max - r.min;
+}
+`,
+    });
+    assert.equal(pureSpecConsumer.ok, true, JSON.stringify(pureSpecConsumer));
+    const rangeMod2 = pureSpecConsumer.modules.find((m) => m.modName === "range")!;
+    const unitObl = rangeMod2.obligations.find((o) => o.fnName === "mkUnitRange")!;
+    assert.equal(unitObl.verdict, "PROVED");
+    assert.equal(unitObl.stratum, "[P]");
+    assert.equal(rangeMod2.grade, "TESTED");
+    const readerMod = pureSpecConsumer.modules.find((m) => m.modName === "reader")!;
+    assert.deepEqual(readerMod.deps, []);
+    assert.deepEqual(readerMod.obligations, []);
+    assert.equal(readerMod.grade, "TESTED");
+    assert.equal(readerMod.stratum, "[T]");
+  });
+
+  it("19. Wave 2 Opaque Companion Invariant: checked at owner .wrap, assumed downstream while preserving [P] opacity, rejects late companion", () => {
+    // 19a. Buggy owner .wrap violating companion invariant is CONTRACT_REFUTED [P]
+    const buggyWrap = checkSources({
+      "money.sound.ts": `
+import { Opaque, Shape, type Infer, type Refined } from "sound-ts";
+
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
+export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
+
+export function badWrap(x: bigint): Money {
+  return Money.wrap({ cents: x });
+}
+`,
+    });
+    assert.equal(buggyWrap.ok, false);
+    const wrapRef = buggyWrap.refuted?.find(
+      (o) => o.kind === "refinement" && o.fnName === "badWrap" && o.calleeName === "isMoney",
+    );
+    assert.ok(wrapRef, JSON.stringify(buggyWrap.refuted));
+    assert.equal(wrapRef.verdict, "REFUTED");
+    assert.equal(wrapRef.stratum, "[P]");
+
+    // 19b. Non-owner STILL cannot unwrap or read fields of refined Opaque Money ([P] opacity intact!)
+    const GOOD_MONEY = `
+import { Opaque, Shape, type Infer, type Refined } from "sound-ts";
+
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
+export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
+
+export function getCents(m: Money): bigint {
+  return Money.unwrap(m).cents;
+}
+`;
+    assertRejectedCode(
+      {
+        "money.sound.ts": GOOD_MONEY,
+        "sneaky.sound.ts": `
+import { Money, type Money as M } from "./money.sound.ts";
+export function peek(m: M): bigint {
+  return Money.unwrap(m).cents;
+}
+`,
+      },
+      "E_UNAUTHORIZED_UNWRAP",
+    );
+
+    // 19c. Companion `Refined<Infer<typeof X>, typeof inv>` declared AFTER wrapping/returning X -> E_COMPANION_ORDER
+    assertRejectedCode(
+      {
+        "late.sound.ts": `
+import { Opaque, Shape, type Infer, type Refined } from "sound-ts";
+
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+
+export function sneakWrap(x: bigint): Infer<typeof Money> {
+  return Money.wrap({ cents: x });
+}
+
+const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
+export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
+`,
+      },
+      "E_COMPANION_ORDER",
+    );
+  });
+
+  it("20. Wave 2 Boundary Soundness: Shape.refined + Refined<fn, typeof post> = boundary(...), E_BOUNDARY_UNREFINED_SHAPE, E_BOUNDARY_REQUIRES", () => {
+    // 20a. Valid boundary with Shape.refined + Refined postcondition directly (no *Core split!)
+    const okBoundary = checkSources({
+      "api.sound.ts": `
+import { Shape, boundary, type Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+const incEns = (x: NonNeg, res: NonNeg): boolean => res === x + 1n && res > 0n;
+
+export const incNonNeg: Refined<(x: NonNeg) => NonNeg, typeof incEns> = boundary(
+  [Shape.refined(Shape.big, isNonNeg)],
+  (x): NonNeg => x + 1n,
+);
+`,
+    });
+    assert.equal(okBoundary.ok, true, JSON.stringify(okBoundary));
+    const apiMod = okBoundary.modules.find((m) => m.modName === "api")!;
+    assert.equal(apiMod.grade, "TESTED");
+    assert.ok(apiMod.exports.some(([n, s]) => n === "incNonNeg" && s.startsWith("[boundary]")));
+
+    // 20b. Unrefined Shape.big paired with NonNeg param -> E_BOUNDARY_UNREFINED_SHAPE
+    assertRejectedCode(
+      {
+        "bad_boundary.sound.ts": `
+import { Shape, boundary, type Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+export const badEntry = boundary(
+  [Shape.big],
+  (x: NonNeg): bigint => x,
+);
+`,
+      },
+      "E_BOUNDARY_UNREFINED_SHAPE",
+    );
+
+    // 20c. Wrong predicate in Shape.refined paired with NonNeg param -> E_BOUNDARY_UNREFINED_SHAPE
+    assertRejectedCode(
+      {
+        "wrong_pred.sound.ts": `
+import { Shape, boundary, type Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const isSmall = (n: bigint): boolean => n < 100n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+export const wrongEntry = boundary(
+  [Shape.refined(Shape.big, isSmall)],
+  (x: NonNeg): bigint => x,
+);
+`,
+      },
+      "E_BOUNDARY_UNREFINED_SHAPE",
+    );
+
+    // 20d. Precondition _Req on boundary(...) is rejected with E_BOUNDARY_REQUIRES
+    assertRejectedCode(
+      {
+        "bad_req_boundary.sound.ts": `
+import { Shape, boundary, type Refined } from "sound-ts";
+
+const isPos = (x: bigint): boolean => x > 0n;
+const ens = (_x: bigint, res: bigint): boolean => res > 0n;
+
+export const badReqEntry: Refined<(x: bigint) => bigint, typeof ens, typeof isPos> = boundary(
+  [Shape.big],
+  (x): bigint => x,
+);
+`,
+      },
+      "E_BOUNDARY_REQUIRES",
+    );
+  });
+
+  it("21. Wave 2 Cycle-Free Predicate Ordering: rejects circular predicates (E_REFINEMENT_CYCLE) and refined predicate params (E_REFINED_PRED_PARAM)", () => {
+    // 21a. Forward/circular predicate reference -> E_REFINEMENT_CYCLE
+    assertRejectedCode(
+      {
+        "cycle.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export type Bad = Refined<bigint, typeof isBad>;
+const isBad = (x: bigint): boolean => x >= 0n;
+`,
+      },
+      "E_REFINEMENT_CYCLE",
+    );
+
+    // 21b. Self-referential predicate taking refined type -> E_REFINEMENT_CYCLE
+    assertRejectedCode(
+      {
+        "self_cycle.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const badPred = (x: Bad): boolean => x >= 0n;
+export type Bad = Refined<bigint, typeof badPred>;
+`,
+      },
+      "E_REFINEMENT_CYCLE",
+    );
+
+    // 21c. Predicate whose parameter is itself a refined type -> E_REFINED_PRED_PARAM
+    assertRejectedCode(
+      {
+        "refined_param.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const isNonNeg = (x: bigint): boolean => x >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+const isPosFromNonNeg = (x: NonNeg): boolean => x > 0n;
+export type Pos = Refined<bigint, typeof isPosFromNonNeg>;
+`,
+      },
+      "E_REFINED_PRED_PARAM",
+    );
+  });
+
+  it("22. Wave 2 Per-Param-Pool Vacuity & Abstract Mode retRef Filtering: Impossible/Only42 VACUOUS [E] and callee retRef respected", () => {
+    // 22a. Unsatisfiable and singleton value refinements stay VACUOUS [E]
+    const vacRef = checkSources({
+      "vac_ref.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const isImpossible = (x: bigint): boolean => x > 10n && x < 5n;
+export type Impossible = Refined<bigint, typeof isImpossible>;
+
+const impEns = (_x: Impossible, res: bigint): boolean => res === 42n;
+export const fromImpossible: Refined<(x: Impossible) => bigint, typeof impEns> = (x) => x;
+
+const is42 = (x: bigint): boolean => x === 42n;
+export type Only42 = Refined<bigint, typeof is42>;
+
+const only42Ens = (_x: Only42, res: bigint): boolean => res === 42n;
+export const fromOnly42: Refined<(x: Only42) => bigint, typeof only42Ens> = (x) => x;
+`,
+    });
+    assert.equal(vacRef.ok, true, JSON.stringify(vacRef));
+    const vacMod = vacRef.modules.find((m) => m.modName === "vac_ref")!;
+    assert.equal(vacMod.grade, "VACUOUS");
+    assert.equal(vacMod.stratum, "[E]");
+    const impObl = vacMod.obligations.find((o) => o.fnName === "fromImpossible")!;
+    const s42Obl = vacMod.obligations.find((o) => o.fnName === "fromOnly42")!;
+    assert.equal(impObl.verdict, "VACUOUS");
+    assert.equal(impObl.valid, 0);
+    assert.equal(s42Obl.verdict, "VACUOUS");
+    assert.equal(s42Obl.valid, 1);
+
+    // 22b. Abstract Mode filters callee return mutations by BOTH retRef.validAt AND ensures:
+    // callee returns NonNeg with ensures `res <= x`, caller relies on `res >= 0n` (from NonNeg) -> PASSES [T]!
+    const absRetRef = checkSources({
+      "prod.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+const halfEns = (x: NonNeg, res: NonNeg): boolean => res <= x;
+export const clampToHalf: Refined<(x: NonNeg) => NonNeg, typeof halfEns> = (x) =>
+  x > 10n ? 10n : x;
+`,
+      "cons.sound.ts": `
+import type { Refined } from "sound-ts";
+import { clampToHalf, type NonNeg } from "./prod.sound.ts";
+
+const useHalfEns = (x: NonNeg, res: bigint): boolean => 0n <= res && res <= x;
+export const useHalf: Refined<(x: NonNeg) => bigint, typeof useHalfEns> = (x) => clampToHalf(x);
+`,
+    });
+    assert.equal(absRetRef.ok, true, JSON.stringify(absRetRef));
+    assert.deepEqual(absRetRef.abstractFailures, []);
+    assert.deepEqual(absRetRef.refuted, []);
   });
 });

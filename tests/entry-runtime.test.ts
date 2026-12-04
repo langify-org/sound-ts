@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Brand, Opaque, Secret, Shape, boundary, contract, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, boundary, type Infer, type Refined } from "sound-ts";
 
 const AdminUser = Brand("AdminUser", Shape.record({ role: Shape.str, name: Shape.str }));
 type AdminUser = Infer<typeof AdminUser>;
@@ -200,44 +200,97 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     );
   });
 
-  it("provides zero-cost contract(spec, fn) returning fn untouched with NoInfer parameter typing", () => {
-    const innerClamp = (x: bigint, lo: bigint, hi: bigint): bigint =>
-      x < lo ? lo : x > hi ? hi : x;
+  it("provides 0-byte erasable Refined<T, _Ens, _Req?> for values, unions, records, Opaque, and functions, plus Shape.refined validation", () => {
+    // 1. Value & record Σ-type refinements are 0-byte erasable type aliases
+    const isNonNeg = (n: bigint): boolean => n >= 0n;
+    type NonNeg = Refined<bigint, typeof isNonNeg>;
 
-    // Unannotated requires/ensures params infer exact (bigint, bigint, bigint) / bigint via NoInfer
-    const clamped = contract(
-      {
-        requires: (_x, lo, hi) => lo <= hi,
-        ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-      },
-      innerClamp,
-    );
-    assert.strictEqual(clamped, innerClamp);
-    assert.equal(clamped(5n, 0n, 10n), 5n);
-    assert.equal(clamped(-3n, 0n, 10n), 0n);
-    assert.equal(clamped(42n, 0n, 10n), 10n);
+    const isRange = (r: { readonly min: bigint; readonly max: bigint }): boolean => r.min <= r.max;
+    type Range = Refined<{ readonly min: bigint; readonly max: bigint }, typeof isRange>;
 
-    // Explicit matching annotations on requires/ensures also typecheck cleanly
-    const explicit = contract(
-      {
-        requires: (x: bigint, lo: bigint, hi: bigint): boolean => x >= lo || lo <= hi,
-        ensures: (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean => lo <= res && res <= hi,
-      },
-      innerClamp,
-    );
-    assert.strictEqual(explicit, innerClamp);
+    // Non-distributive union refinement (`[T] extends [...]` prevents distributing over union members)
+    type Status = "draft" | "paid" | "shipped";
+    const isActive = (s: Status): boolean => s !== "shipped";
+    type ActiveStatus = Refined<Status, typeof isActive>;
 
-    // Compile-time checks: NoInfer flows fn param/return types into spec and rejects bad clauses
-    const _badSpec = contract(
-      {
-        // @ts-expect-error lo is inferred as bigint, not string
-        requires: (_x, lo) => lo.startsWith("a"),
-        // @ts-expect-error ensures must return boolean, not bigint
-        ensures: (_x, _lo, _hi, res) => res + 1n,
-      },
-      innerClamp,
+    // Opaque companion invariant
+    const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
+    type PosMoney = Refined<Infer<typeof Money>, typeof isMoney>;
+
+    // Function Π-type refinement with post & pre predicates
+    const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+    const clampEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+      lo <= res && res <= hi;
+    const clamp: Refined<
+      (x: bigint, lo: bigint, hi: bigint) => bigint,
+      typeof clampEns,
+      typeof clampReq
+    > = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
+
+    const n: NonNeg = 5n;
+    const r: Range = { min: 0n, max: 10n };
+    const s: ActiveStatus = "paid";
+    const m: PosMoney = Money.wrap({ cents: 50n });
+    assert.equal(typeof clamp, "function");
+    assert.equal(clamp(n, r.min, r.max), 5n);
+    assert.equal(clamp(-3n, 0n, 10n), 0n);
+    assert.equal(clamp(42n, 0n, 10n), 10n);
+    assert.equal(s, "paid");
+    assert.equal(Money.unwrap(m).cents, 50n);
+
+    // Compile-time checks: PostPred / PrePred reject mismatched predicate signatures
+    const badPred = (x: string): boolean => x !== "";
+    const badReturnPred = (x: bigint): bigint => x + 1n;
+    // @ts-expect-error badPred expects string, not bigint
+    type _BadValRef = Refined<bigint, typeof badPred>;
+    // @ts-expect-error badReturnPred returns bigint, not boolean
+    type _BadRetRef = Refined<bigint, typeof badReturnPred>;
+    // @ts-expect-error _Req on non-function value refinement must be rejected
+    type _BadValReq = Refined<bigint, typeof isNonNeg, typeof isNonNeg>;
+    const badFnEns = (_x: bigint, res: string): boolean => res !== "";
+    // @ts-expect-error Function postcondition return-value parameter must match return type bigint
+    type _BadFnEns = Refined<(x: bigint) => bigint, typeof badFnEns>;
+    void badPred;
+    void badReturnPred;
+    void badFnEns;
+
+    // 2. Shape.refined validates inner shape, deep-freezes, and enforces pred === true once at boundary
+    const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+    const RangeShape = Shape.refined(
+      Shape.record({ min: Shape.big, max: Shape.big }),
+      (val) => Object.isFrozen(val) && val.min <= val.max,
     );
-    void _badSpec;
+
+    const useBoundary = boundary(
+      [NonNegShape, RangeShape],
+      (x, range): bigint => clamp(x, range.min, range.max),
+    );
+
+    assert.equal(useBoundary(5n, { min: 0n, max: 10n }), 5n);
+    assert.equal(useBoundary(0n, { min: 0n, max: 0n }), 0n);
+
+    // Rejects predicate failure (-1n, min > max), wrong inner type, and non-boolean pred return
+    const rawUse = useBoundary as (...a: unknown[]) => unknown;
+    assert.throws(() => rawUse(-1n, { min: 0n, max: 10n }), TypeError);
+    assert.throws(() => rawUse(5n, { min: 10n, max: 5n }), TypeError);
+    assert.throws(() => rawUse(5, { min: 0n, max: 10n }), TypeError);
+    assert.throws(() => rawUse(5n, { min: 0n, max: 10n, extra: 1n }), TypeError);
+
+    // Non-strict truthy predicate return (e.g. returning 1 instead of true) MUST fail (`=== true`)
+    const truthyPred = Shape.refined(Shape.big, (() => 1) as unknown as (v: bigint) => boolean);
+    const withTruthy = boundary([truthyPred], (x): bigint => x);
+    assert.throws(() => withTruthy(1n), TypeError);
+
+    // Constructor guards for Shape.refined + Brand/Opaque rejecting Shape.opt inside Shape.refined
+    const rawRefined = Shape.refined as (inner: unknown, pred: unknown) => unknown;
+    assert.throws(() => rawRefined({}, isNonNeg), TypeError);
+    assert.throws(() => rawRefined(Shape.big, "not-a-fn"), TypeError);
+    assert.throws(() => Brand("BadRefOpt", Shape.refined(Shape.opt(Shape.big), () => true)), TypeError);
+    assert.throws(() => Opaque("BadRefOpt", Shape.refined(Shape.opt(Shape.big), () => true)), TypeError);
+    assert.throws(
+      () => Secret("BadRefSecret", Shape.refined(Shape.str, () => true) as unknown as Shape<string>),
+      TypeError,
+    );
   });
 
   it("supports Shape.union validation, deep-freezing, Brand/Opaque union carriers, and host-hazard rejection", () => {

@@ -30,6 +30,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(moneyMod.grade, "TESTED");
     assert.equal(moneyMod.stratum, "[T]");
     assert.ok(moneyMod.brands.some((b) => b.name === "Money" && b.mode === "opaque"));
+    assert.ok(moneyMod.obligations.some((o) => o.kind === "refinement" && o.calleeName === "isMoney"));
     assert.ok(moneyMod.obligations.every((o) => o.verdict === "TESTED"));
 
     const authMod = byName.get("auth")!;
@@ -38,6 +39,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.ok(authMod.brands.some((b) => b.name === "ApprovedPayment" && b.mode === "transparent"));
     assert.deepEqual(authMod.secrets, ["PaymentApiKey"]);
     assert.equal(authMod.wrapGates.length, 1);
+    assert.ok(authMod.obligations.some((o) => o.kind === "refinement" && o.calleeName === "isApprovedPayment"));
     assert.ok(authMod.obligations.every((o) => o.verdict === "TESTED"));
 
     const checkoutMod = byName.get("checkout")!;
@@ -46,6 +48,8 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.deepEqual(checkoutMod.secrets, ["PaymentApiKey"]);
     assert.equal(checkoutMod.wrapGates.length, 0);
     assert.ok(checkoutMod.obligations.every((o) => o.verdict === "TESTED"));
+    // Zero redundant refinement checks inside checkout (validated once at boundary via Shape.refined!)
+    assert.ok(checkoutMod.obligations.every((o) => o.kind !== "refinement"));
   });
 
   it("executes examples/order-flow/demo.ts directly on Node 26 with zero build step", () => {
@@ -56,6 +60,6 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(run.status, 0, `demo.ts failed:\nSTDOUT:\n${run.stdout}\nSTDERR:\n${run.stderr}`);
     assert.match(run.stdout, /Happy checkout:/);
     assert.match(run.stdout, /Non-interfering audit summary: order=ord-1001 state=shipped currency=USD/);
-    assert.match(run.stdout, /Boundary TypeError checks & deep-freeze verified!/);
+    assert.match(run.stdout, /Boundary Shape\.refined \/ Shape\.enum TypeError checks & deep-freeze verified!/);
   });
 });

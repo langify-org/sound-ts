@@ -178,16 +178,91 @@ def scrapePath {pol : BoundaryPolicy} {m : Mod} :
   | _, _, .assumeInl scrut rest => (scrapeTerm scrut).append (scrapePath rest)
   | _, _, .assumeInr scrut rest => (scrapeTerm scrut).append (scrapePath rest)
 
+private def scrapePredRefs {pol : BoundaryPolicy} {carrier : RTy tsPrimSig}
+    (ps : List (PredRef pol carrier)) : ScrapedPools :=
+  ps.foldl (fun acc pr => acc.append (scrapeTerm pr.predTerm)) {}
+
+mutual
+  private def scrapeRefBaseTy {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → ScrapedPools
+    | .str, .str refs => scrapePredRefs refs
+    | .big, .big refs => scrapePredRefs refs
+    | .bool, .bool refs => scrapePredRefs refs
+    | .strEnum _, .strEnum _ refs => scrapePredRefs refs
+    | .brand _ _, .brand _ inner refs => (scrapeRefBaseTy inner).append (scrapePredRefs refs)
+    | .record _, .record fs refs => (scrapeRefFields fs).append (scrapePredRefs refs)
+    | .union _ _, .union _ vs refs => (scrapeRefVariants vs).append (scrapePredRefs refs)
+
+  private def scrapeRefFields {pol : BoundaryPolicy} :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → ScrapedPools
+    | [], .nil => {}
+    | (_, _, _) :: _, .cons _ _ hb hOpt rest =>
+        ((scrapeRefBaseTy hb).append (scrapePredRefs hOpt)).append (scrapeRefFields rest)
+
+  private def scrapeRefVariants {pol : BoundaryPolicy} :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → ScrapedPools
+    | [], .nil => {}
+    | (_, _) :: _, .cons _ rfs rest =>
+        (scrapeRefFields rfs).append (scrapeRefVariants rest)
+end
+
+private def scrapeRefOf {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : ScrapedPools :=
+  (scrapeRefBaseTy r.base).append (scrapePredRefs r.optRefs)
+
+private def scrapeRefParams {pol : BoundaryPolicy} :
+    ∀ {ps : List DataTy}, RefParams pol ps → ScrapedPools
+  | [], .nil => {}
+  | _ :: _, .cons pRef rest => (scrapeRefOf pRef).append (scrapeRefParams rest)
+
+private def scrapeModule {pol : BoundaryPolicy} (cm : CheckedMod pol) : ScrapedPools :=
+  let bodyPools := scrapeTerm cm.body
+  let ecPools := cm.contracts.exportContracts.foldl (fun acc (_, ⟨_, ec⟩) =>
+    (((acc.append (scrapeTerm ec.req)).append (scrapeTerm ec.ens)).append
+      (scrapeRefParams ec.paramRefs)).append (scrapeRefOf ec.retRef)) {}
+  let moblPools := cm.contracts.localObls.foldl (fun acc m =>
+    ((acc.append (scrapePath m.obl.path)).append (scrapeTerm m.obl.check)).append
+      (scrapeRefParams m.paramRefs)) {}
+  let coblPools := cm.contracts.callObls.foldl (fun acc c =>
+    (((acc.append (scrapePath c.path)).append (scrapeTerm c.argsTerm)).append
+      (scrapeTerm c.calleeReq)).append (scrapeRefParams c.paramRefs)) {}
+  ((bodyPools.append ecPools).append moblPools).append coblPools
+
+/-- Project-wide literal scraper across module `i` and its transitive runtime `deps` AND
+    type-only `specDepNames` (single reverse topological pass). -/
+private def scrapeTransitiveMods (p : VerifiedProject) (i : Fin p.numMods) : ScrapedPools := Id.run do
+  let mut visited : Array Bool := Array.replicate p.numMods false
+  visited := visited.set! i.val true
+  let mut pools : ScrapedPools := {}
+  let mut k := i.val + 1
+  while k > 0 do
+    k := k - 1
+    if h : k < p.numMods then
+      if visited[k]! then
+        let fk : Fin p.numMods := ⟨k, h⟩
+        let cm := p.dag.impl fk
+        pools := pools.append (scrapeModule cm)
+        for dep in p.dag.deps fk do
+          visited := visited.set! dep.val true
+        for specName in cm.contracts.specDepNames do
+          for j in List.finRange p.numMods do
+            if j.val < k && (p.dag.impl j).surface.modName == specName then
+              visited := visited.set! j.val true
+  return pools
+
 private structure GenPools where
   bigs : Array Int
   strs : Array String
 
-private def buildGenPools (scraped : ScrapedPools) : GenPools :=
-  let exactBigs := dedupKeepFirst scraped.bigs
+private def buildGenPools (oblPools : ScrapedPools) (projectPools : ScrapedPools := {}) : GenPools :=
+  let exactBigs := dedupKeepFirst oblPools.bigs
   let neighborBigs := exactBigs.flatMap fun k => [k - 1, k + 1]
-  let bigList := dedupKeepFirst (exactBigs ++ neighborBigs ++ [0, 1, -1, 2, -2, 10, -10])
-  let exactStrs := dedupKeepFirst scraped.strs
-  let strList := dedupKeepFirst (exactStrs ++ ["", "a", "x"] ++ exactStrs.map (· ++ "!"))
+  let projBigs := dedupKeepFirst projectPools.bigs
+  let projNeighbors := projBigs.flatMap fun k => [k - 1, k + 1]
+  let bigList := dedupKeepFirst
+    (exactBigs ++ neighborBigs ++ [0, 1, -1] ++ projBigs ++ projNeighbors ++ [2, -2, 10, -10])
+  let exactStrs := dedupKeepFirst oblPools.strs
+  let projStrs := dedupKeepFirst projectPools.strs
+  let strList := dedupKeepFirst
+    (exactStrs ++ ["", "a", "x"] ++ projStrs ++ exactStrs.map (· ++ "!"))
   { bigs := bigList.toArray, strs := strList.toArray }
 
 /-! ## 3. Typed `SemEnv` Pretty-Printer, Value Equality & Sample Pool Extractor -/
@@ -559,6 +634,320 @@ private def genRandParamEnvs (pools : GenPools) (tys : List DataTy) (count : Nat
         go n rng' (env :: acc)
   go count r []
 
+/-! ## 4b. Independent Per-Parameter Valid Pool Generators (Refined Σ-Types) -/
+
+private def dedupByKey {α : Type} (keyOf : α → String) (xs : List α) : List α := Id.run do
+  let mut seen : Std.HashSet String := {}
+  let mut acc : List α := []
+  for x in xs do
+    let k := keyOf x
+    if !seen.contains k then
+      seen := seen.insert k
+      acc := x :: acc
+  return acc.reverse
+
+mutual
+  private def validBoundaryBaseVals {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) (cap : Nat) :
+      ∀ {b : BaseTy}, RefBaseTy pol b → List (SemTy (fun _ => Unit) b.toRTy)
+    | .str, .str refs =>
+        let raw := pools.strs.toList
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .big, .big refs =>
+        let raw :=
+          if refs.isEmpty then pools.bigs.toList
+          else dedupKeepFirst (pools.bigs.toList ++
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 50, 100,
+             -1, -2, -3, -4, -5, -10, -20, -100])
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .bool, .bool refs =>
+        let raw := [false, true]
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .strEnum ls, .strEnum _ refs =>
+        let raw := allStrEnumVals ls
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .brand tag car, .brand _ inner refs =>
+        let innerCap := if refs.isEmpty then cap else max 32 (cap * 3)
+        let raw : List (SemTy (fun _ => Unit) (BaseTy.brand tag car).toRTy) :=
+          validBoundaryBaseVals resolveEnv pools innerCap (b := car) inner
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .record _, .record fs refs =>
+        let innerCap := if refs.isEmpty then cap else max 64 (cap * 4)
+        let raw := validBoundaryFieldsVals resolveEnv pools innerCap fs
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+    | .union _ vs, .union _ rvs refs =>
+        let innerCap := if refs.isEmpty then cap else max 48 (cap * 3)
+        let nVars := max 1 vs.length
+        let perVar := max 2 ((innerCap + nVars - 1) / nVars)
+        let raw := interleaveCap innerCap (validBoundaryVariantsBuckets resolveEnv pools perVar rvs)
+        let filt := if refs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv refs)
+        filt.take cap
+  termination_by b _ => (sizeOf b, 0)
+
+  private def validBoundaryFieldsVals {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) (cap : Nat) :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs →
+      List (SemTy (fun _ => Unit) (fieldsToRTy fs))
+    | [], .nil => [()]
+    | [(_, opt, _)], .cons _ _ hb hOpt .nil =>
+        (validBoundaryOptVals resolveEnv pools cap opt hb hOpt).map fun v => (v, ())
+    | (_, opt, _) :: _ :: _, .cons _ _ hb hOpt rest =>
+        let fieldCap := min (max 6 (cap / 2)) cap
+        let vs := validBoundaryOptVals resolveEnv pools fieldCap opt hb hOpt
+        let rs := validBoundaryFieldsVals resolveEnv pools cap rest
+        cartesianCap cap Prod.mk vs rs
+  termination_by fs _ => (sizeOf fs, 0)
+
+  private def validBoundaryVariantsBuckets {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) (perVar : Nat) :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs →
+      List (List (SemTy (fun _ => Unit) (variantsToRTy vs)))
+    | [], .nil => [[()]]
+    | [(_, _)], .cons _ rfs .nil => [validBoundaryFieldsVals resolveEnv pools perVar rfs]
+    | (_, _) :: _ :: _, .cons _ rfs rest =>
+        let headBucket := (validBoundaryFieldsVals resolveEnv pools perVar rfs).map Sum.inl
+        let tailBuckets := (validBoundaryVariantsBuckets resolveEnv pools perVar rest).map (·.map Sum.inr)
+        headBucket :: tailBuckets
+  termination_by vs _ => (sizeOf vs, 0)
+
+  private def validBoundaryOptVals {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) (cap : Nat) :
+      (opt : Bool) → ∀ {b : BaseTy}, RefBaseTy pol b → List (PredRef pol (optRTy opt b.toRTy)) →
+      List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
+    | false, _, rb, optRefs =>
+        let innerCap := if optRefs.isEmpty then cap else max 32 (cap * 3)
+        let raw := validBoundaryBaseVals resolveEnv pools innerCap rb
+        let filt := if optRefs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv optRefs)
+        filt.take cap
+    | true, _, rb, optRefs =>
+        let innerCap := if optRefs.isEmpty then cap else max 32 (cap * 3)
+        let raw := .inr false :: (validBoundaryBaseVals resolveEnv pools innerCap rb).map .inl
+        let filt := if optRefs.isEmpty then raw else raw.filter (PredRef.allValidAt resolveEnv optRefs)
+        filt.take cap
+  termination_by _ b _ _ => (sizeOf b, 1)
+end
+
+private def retryPred {α : Type} (retries : Nat) (draw : Rng → Option α × Rng)
+    (pred : α → Bool) (r : Rng) : Option α × Rng :=
+  match retries with
+  | 0 => (none, r)
+  | n + 1 =>
+      let (v?, r1) := draw r
+      match v? with
+      | some v => if pred v then (some v, r1) else retryPred n draw pred r1
+      | none   => retryPred n draw pred r1
+
+mutual
+  private def genRandValidBase {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) :
+      ∀ {b : BaseTy}, RefBaseTy pol b → Rng → Option (SemTy (fun _ => Unit) b.toRTy) × Rng
+    | .str, .str refs, r =>
+        if refs.isEmpty then
+          let (v, r') := genRandBaseVal pools .str r
+          (some v, r')
+        else
+          retryPred 32 (fun rng => let (v, rng') := genRandBaseVal pools .str rng; (some v, rng'))
+            (PredRef.allValidAt resolveEnv refs) r
+    | .big, .big refs, r =>
+        if refs.isEmpty then
+          let (v, r') := genRandBaseVal pools .big r
+          (some v, r')
+        else
+          retryPred 32 (fun rng => let (v, rng') := genRandBaseVal pools .big rng; (some v, rng'))
+            (PredRef.allValidAt resolveEnv refs) r
+    | .bool, .bool refs, r =>
+        if refs.isEmpty then
+          let (v, r') := genRandBaseVal pools .bool r
+          (some v, r')
+        else
+          retryPred 8 (fun rng => let (v, rng') := genRandBaseVal pools .bool rng; (some v, rng'))
+            (PredRef.allValidAt resolveEnv refs) r
+    | .strEnum ls, .strEnum _ refs, r =>
+        if refs.isEmpty then
+          let (v, r') := genRandBaseVal pools (.strEnum ls) r
+          (some v, r')
+        else
+          retryPred 16 (fun rng => let (v, rng') := genRandBaseVal pools (.strEnum ls) rng; (some v, rng'))
+            (PredRef.allValidAt resolveEnv refs) r
+    | .brand tag car, .brand _ inner refs, r =>
+        let drawInner (rng : Rng) : Option (SemTy (fun _ => Unit) (BaseTy.brand tag car).toRTy) × Rng :=
+          genRandValidBase resolveEnv pools (b := car) inner rng
+        if refs.isEmpty then drawInner r
+        else retryPred 32 drawInner (PredRef.allValidAt resolveEnv refs) r
+    | .record _, .record fs refs, r =>
+        if refs.isEmpty then genRandValidFields resolveEnv pools fs r
+        else retryPred 32 (fun rng => genRandValidFields resolveEnv pools fs rng)
+          (PredRef.allValidAt resolveEnv refs) r
+    | .union _ vs, .union _ rvs refs, r =>
+        let drawVar rng :=
+          let (idx, rng1) := rng.nextNat vs.length
+          genRandValidVariantAt resolveEnv pools rvs idx rng1
+        if refs.isEmpty then drawVar r
+        else retryPred 32 drawVar (PredRef.allValidAt resolveEnv refs) r
+  termination_by b _ _ => (sizeOf b, 0)
+
+  private def genRandValidFields {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → Rng →
+      Option (SemTy (fun _ => Unit) (fieldsToRTy fs)) × Rng
+    | [], .nil, r => (some (), r)
+    | (_, opt, _) :: _, .cons _ _ hb hOpt rest, r =>
+        let (v?, r1) := genRandValidOpt resolveEnv pools opt hb hOpt r
+        match v? with
+        | none => (none, r1)
+        | some v =>
+            let (rs?, r2) := genRandValidFields resolveEnv pools rest r1
+            match rs? with
+            | none => (none, r2)
+            | some rs => (some (v, rs), r2)
+  termination_by fs _ _ => (sizeOf fs, 0)
+
+  private def genRandValidVariantAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → Nat → Rng →
+      Option (SemTy (fun _ => Unit) (variantsToRTy vs)) × Rng
+    | [], .nil, _, r => (some (), r)
+    | [(_, _)], .cons _ rfs .nil, _, r => genRandValidFields resolveEnv pools rfs r
+    | (_, _) :: _ :: _, .cons _ rfs _, 0, r =>
+        let (v?, r') := genRandValidFields resolveEnv pools rfs r
+        (v?.map Sum.inl, r')
+    | (_, _) :: _ :: _, .cons _ _ rest, idx + 1, r =>
+        let (v?, r') := genRandValidVariantAt resolveEnv pools rest idx r
+        (v?.map Sum.inr, r')
+  termination_by vs _ _ _ => (sizeOf vs, 0)
+
+  private def genRandValidOpt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+      (pools : GenPools) :
+      (opt : Bool) → ∀ {b : BaseTy}, RefBaseTy pol b → List (PredRef pol (optRTy opt b.toRTy)) → Rng →
+      Option (SemTy (fun _ => Unit) (optRTy opt b.toRTy)) × Rng
+    | false, _, rb, optRefs, r =>
+        if optRefs.isEmpty then genRandValidBase resolveEnv pools rb r
+        else retryPred 32 (fun rng => genRandValidBase resolveEnv pools rb rng)
+          (PredRef.allValidAt resolveEnv optRefs) r
+    | true, _, rb, optRefs, r =>
+        let drawOpt rng :=
+          let (pick, rng1) := rng.nextNat 4
+          if pick == 0 then (some (.inr false), rng1)
+          else
+            let (v?, rng2) := genRandValidBase resolveEnv pools rb rng1
+            (v?.map .inl, rng2)
+        if optRefs.isEmpty then drawOpt r
+        else retryPred 32 drawOpt (PredRef.allValidAt resolveEnv optRefs) r
+  termination_by _ b _ _ _ => (sizeOf b, 1)
+end
+
+private structure ParamPool (d : DataTy) where
+  bPool   : List (SemTy (fun _ => Unit) d.toRTy)
+  rPool?  : Option (Array (SemTy (fun _ => Unit) d.toRTy))
+
+private def buildSingleParamPool {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+    (pools : GenPools) (perParam : Nat) {d : DataTy} (pRef : RefOf pol d) (r : Rng) :
+    ParamPool d × Rng :=
+  if !pRef.hasRefs then
+    ({ bPool := boundaryOptVals none pools perParam d.opt d.base, rPool? := none }, r)
+  else
+    let keyOf := optBaseValKey d.opt d.base
+    let rawBVals := validBoundaryOptVals resolveEnv pools (max 24 perParam) d.opt pRef.base pRef.optRefs
+    let bVals := dedupByKey keyOf (rawBVals.filter (pRef.validAt resolveEnv))
+    let rec drawPool (steps target : Nat) (rng : Rng)
+        (seen : Std.HashSet String) (acc : List (SemTy (fun _ => Unit) d.toRTy)) :
+        List (SemTy (fun _ => Unit) d.toRTy) × Rng :=
+      match steps with
+      | 0 => (acc.reverse, rng)
+      | n + 1 =>
+          if acc.length ≥ target then (acc.reverse, rng)
+          else
+            let (v?, rng') := genRandValidOpt resolveEnv pools d.opt pRef.base pRef.optRefs rng
+            match v? with
+            | some v =>
+                if pRef.validAt resolveEnv v then
+                  let k := keyOf v
+                  if seen.contains k then drawPool n target rng' seen acc
+                  else drawPool n target rng' (seen.insert k) (v :: acc)
+                else drawPool n target rng' seen acc
+            | none => drawPool n target rng' seen acc
+    let (rVals, r') := drawPool 96 64 r {} []
+    let bPool := (dedupByKey keyOf (bVals ++ rVals)).take perParam
+    let rPool := (dedupByKey keyOf (rVals ++ bVals)).toArray
+    ({ bPool := bPool, rPool? := some rPool }, r')
+
+private inductive ParamPools : List DataTy → Type where
+  | nil  : ParamPools []
+  | cons : {d : DataTy} → {ds : List DataTy} → ParamPool d → ParamPools ds → ParamPools (d :: ds)
+
+private def buildAllParamPools {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+    (pools : GenPools) (perParam : Nat) :
+    ∀ {ps : List DataTy}, RefParams pol ps → Rng → ParamPools ps × Rng
+  | [], .nil, r => (.nil, r)
+  | _ :: _, .cons pRef rest, r =>
+      let (p, r1) := buildSingleParamPool resolveEnv pools perParam pRef r
+      let (ps', r2) := buildAllParamPools resolveEnv pools perParam rest r1
+      (.cons p ps', r2)
+
+private def boundaryEnvsFromPools (maxCombos : Nat) :
+    ∀ {ps : List DataTy}, ParamPools ps → List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy))
+  | [], .nil => [()]
+  | [_], .cons p .nil => (p.bPool.take maxCombos).map fun v => (v, ())
+  | _ :: _ :: _, .cons p rest =>
+      let rs := boundaryEnvsFromPools maxCombos rest
+      cartesianCap maxCombos Prod.mk p.bPool rs
+
+private def drawRandEnvFromPools (pools : GenPools) :
+    ∀ {ps : List DataTy}, ParamPools ps → Rng →
+    Option (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) × Rng
+  | [], .nil, r => (some (), r)
+  | d :: _, .cons p rest, r =>
+      let (v?, r1) :=
+        match p.rPool? with
+        | none =>
+            let (v, r') := genRandOptVal pools d.opt d.base r
+            (some v, r')
+        | some arr =>
+            if arr.size == 0 then (none, r)
+            else
+              let (idx, r') := r.nextNat arr.size
+              (arr[idx]?, r')
+      match v? with
+      | none => (none, r1)
+      | some v =>
+          let (env?, r2) := drawRandEnvFromPools pools rest r1
+          (env?.map fun env => (v, env), r2)
+
+private def genRandEnvsFromPools (pools : GenPools) {ps : List DataTy} (pp : ParamPools ps)
+    (count : Nat) (r : Rng) : List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) :=
+  let rec go (k : Nat) (rng : Rng) (acc : List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy))) :
+      List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) :=
+    match k with
+    | 0 => acc.reverse
+    | n + 1 =>
+        let (env?, rng') := drawRandEnvFromPools pools pp rng
+        match env? with
+        | some env => go n rng' (env :: acc)
+        | none     => acc.reverse
+  go count r []
+
+private def buildRefParamCands {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
+    (pools : GenPools) (maxCombos maxRandTrials : Nat)
+    {ps : List DataTy} (paramRefs : RefParams pol ps) (r : Rng) :
+    List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) ×
+      List (SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) :=
+  if !paramRefs.hasRefs then
+    (boundaryParamEnvs pools maxCombos ps, genRandParamEnvs pools ps maxRandTrials r)
+  else
+    let perParam := match ps.length with
+      | 0 | 1 => min 16 maxCombos
+      | 2     => 8
+      | 3     => 5
+      | _     => 4
+    let (pp, r1) := buildAllParamPools resolveEnv pools perParam paramRefs r
+    (boundaryEnvsFromPools maxCombos pp, genRandEnvsFromPools pools pp maxRandTrials r1)
+
 /-! ## 5. Abstract Mode Callee Mutation (`mutDepEnv` + `Verify.Witness.checkScopedWitness`) -/
 
 private def buildMutatedDepEnv (p : VerifiedProject) (i targetDep : Fin p.numMods)
@@ -590,6 +979,7 @@ private def replaceExportFn (targetName : String) (targetSig : FnSig)
 
 private def wrapContractedFn {pol : BoundaryPolicy} {m : Mod} {depImpTys : List (RTy tsPrimSig)}
     {sig : FnSig} (ec : ExportContract pol m depImpTys sig)
+    (calleeResolveEnv : PredEnvResolver)
     (calleeDepEnv : SemEnv (fun _ => Unit) depImpTys)
     (origFn : SemTy (fun _ => Unit) sig.toRTy)
     (proposeAlts : SemEnv (fun _ => Unit) (sig.params.map DataTy.toRTy) →
@@ -598,8 +988,10 @@ private def wrapContractedFn {pol : BoundaryPolicy} {m : Mod} {depImpTys : List 
   sig.toRTy_eq_arrs.symm ▸
     curryEnv fun args =>
       let res := evalAppEnv (sig.toRTy_eq_arrs ▸ origFn) args
-      if denote (ρ := fun _ => Unit) ec.req (appendEnv args calleeDepEnv) then
+      if ec.paramRefs.allValidAt calleeResolveEnv args &&
+          denote (ρ := fun _ => Unit) ec.req (appendEnv args calleeDepEnv) then
         match (proposeAlts args res).find? fun alt =>
+            ec.retRef.validAt calleeResolveEnv alt &&
             denote (ρ := fun _ => Unit) ec.ens (alt, appendEnv args calleeDepEnv) with
         | some alt => alt
         | none     => res
@@ -744,7 +1136,10 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
   let depCm := p.dag.impl depIdx
   let depModName := depCm.surface.modName
   let depEnv := p.evalDepEnv depIdx
-  let calleePools := (scrapeTerm calleeEc.req).append (scrapeTerm calleeEc.ens)
+  let calleeResolveEnv := p.resolvePredEnv depIdx
+  let calleePools :=
+    (((scrapeTerm calleeEc.req).append (scrapeTerm calleeEc.ens)).append
+      (scrapeRefParams calleeEc.paramRefs)).append (scrapeRefOf calleeEc.retRef)
   let baseOblPools := oblPools.append calleePools
   -- Phase 1: Exact constant overrides per sample (ONLY when return type contains no unintroducible
   -- Brand/Opaque/Secret, so Phase 1 never forges a brand outside its owner module).
@@ -757,7 +1152,7 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
         let cands := boundaryDataVals (some (p.pol, depModName, [])) sPools 24 calleeSig.ret
         cands.findSome? fun c =>
           let mutExpVal := replaceExportFn calleeName calleeSig
-            (fun origFn => wrapContractedFn calleeEc depEnv origFn (fun _ _ => [c]))
+            (fun origFn => wrapContractedFn calleeEc calleeResolveEnv depEnv origFn (fun _ _ => [c]))
             depCm.surface.exports (p.eval depIdx)
           match buildMutatedDepEnv p i depIdx mutExpVal with
           | none => none
@@ -776,7 +1171,7 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
       let pickIndices : List Nat := [0, 1, 2, 3]
       pickIndices.findSome? fun pickIdx =>
         let mutExpVal := replaceExportFn calleeName calleeSig
-          (fun origFn => wrapContractedFn calleeEc depEnv origFn fun args res =>
+          (fun origFn => wrapContractedFn calleeEc calleeResolveEnv depEnv origFn fun args res =>
             let argBrands := collectArgBrandsEnv p.pol depModName calleeSig.params args
             let argPools := buildAbstractPools (extractParamPools calleeSig.params args) baseOblPools
             let rawAlts :=
@@ -784,6 +1179,7 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
               (boundaryDataVals (some (p.pol, depModName, argBrands)) argPools 8 calleeSig.ret)
             let diffAlts := rawAlts.filter (fun alt => !dataValEq calleeSig.ret alt res)
             let validAlts := diffAlts.filter (fun alt =>
+              calleeEc.retRef.validAt calleeResolveEnv alt &&
               denote (ρ := fun _ => Unit) calleeEc.ens (alt, appendEnv args depEnv))
             match validAlts[pickIdx]? with
             | some chosen => [chosen]
@@ -870,17 +1266,19 @@ private def runConcretePhase {tys : List DataTy}
 private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (kind fnName : String) (calleeMod? calleeName? : Option String)
     (paramNames : List String) (paramTys : List DataTy)
+    (paramRefs : RefParams p.pol paramTys)
     (calleeDepIdx? : Option (Nat × String))
-    (oblPools : ScrapedPools)
+    (oblPools projectPools : ScrapedPools)
     (evalReach : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (checkConcrete : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (checkScoped : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
       SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
-  let genPools := buildGenPools oblPools
-  let boundaryCands := boundaryParamEnvs genPools 64 paramTys
+  let resolveEnv := p.resolvePredEnv i
+  let genPools := buildGenPools oblPools projectPools
   let rng := seedOf (p.dag.impl i).surface.modName fnName oblIdx
-  let randCands := genRandParamEnvs genPools paramTys maxRandTrials rng
+  let (boundaryCands, randCands) :=
+    buildRefParamCands resolveEnv genPools 64 maxRandTrials paramRefs rng
   let concreteRes := do
     -- Phase A: up to 16 distinct boundary valid samples (checking all boundary candidates)
     let (t1, v1, seen1, bSamplesRev) ←
@@ -904,7 +1302,7 @@ private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (ob
           trials := trials, valid := valid }
       else
         -- Step 3: Abstract Mode (undocumented implementation dependency detector)
-        match runAbstractMode p i paramNames paramTys calleeDepIdx? checkScoped oblPools validSamples with
+        match runAbstractMode p i paramNames paramTys calleeDepIdx? checkScoped (oblPools.append projectPools) validSamples with
         | some (cex, detail) =>
             { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
               verdict := .abstractFail, stratum := .testing,
@@ -919,9 +1317,11 @@ private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (ob
 private def checkOblPipeline (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (kind fnName : String) (calleeMod? calleeName? : Option String)
     (paramNames : List String) (paramTys : List DataTy)
+    (paramRefs : RefParams p.pol paramTys)
     (calleeHint? : Option (Nat × String))
     (outcome : DischargeOutcome (paramTys.map DataTy.toRTy))
     (oblPools : Unit → ScrapedPools)
+    (projectPools : Unit → ScrapedPools)
     (evalReach : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (checkConcrete : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (checkScoped : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
@@ -940,71 +1340,89 @@ private def checkOblPipeline (p : VerifiedProject) (i : Fin p.numMods) (oblIdx :
         verdict := .vacuous, stratum := .external, trials := 0, valid := 0 }
   | .unknown =>
       runConcreteAndAbstract p i oblIdx kind fnName calleeMod? calleeName?
-        paramNames paramTys calleeHint? (oblPools ()) evalReach checkConcrete checkScoped
-        maxRandTrials minValid
+        paramNames paramTys paramRefs calleeHint? (oblPools ()) (projectPools ())
+        evalReach checkConcrete checkScoped maxRandTrials minValid
 
 def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (projectPools : ScrapedPools := {})
     (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
   let depEnv := p.evalDepEnv i
+  let resolveEnv := p.resolvePredEnv i
   checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
-    mobl.paramNames mobl.paramTys none
+    mobl.paramNames mobl.paramTys mobl.paramRefs none
     (dischargeEnsures p i mobl)
-    (fun () => (scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check))
-    (fun γ => (evalPath (ρ := fun _ => Unit) mobl.obl.path
-      (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome)
+    (fun () => ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
+      (scrapeRefParams mobl.paramRefs))
+    (fun () => projectPools)
+    (fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
+      (evalPath (ρ := fun _ => Unit) mobl.obl.path
+        (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome)
     (checkProjectWitness p i mobl)
-    (fun mutDepEnv γ => checkScopedWitness p i mobl mutDepEnv γ)
+    (fun mutDepEnv γ => checkScopedWitness p i mobl (p.resolvePredEnvWithSelf i mutDepEnv) mutDepEnv γ)
     maxRandTrials minValid
 
 def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (projectPools : ScrapedPools := {})
     (maxRandTrials : Nat := 256) (minValid : Nat := 1) : OblCheckResult :=
   match p.resolveCalleeDepEnv? i cobl with
   | none =>
-      { kind := "callRequires", fnName := cobl.fnName,
+      { kind := cobl.kind, fnName := cobl.fnName,
         calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
         verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
         counterexample := some "<unresolved callee dependency>" }
   | some calleeDepEnv =>
       let depEnv := p.evalDepEnv i
+      let resolveEnv := p.resolvePredEnv i
       let calleeHint? := cobl.calleeDepIdx?.map (fun idx => (idx, cobl.calleeName))
       let checkScoped mutDepEnv γ :=
+        let mutResolve := p.resolvePredEnvWithSelf i mutDepEnv
         match cobl.calleeDepIdx? with
         | none =>
             if hImp : (p.dag.impl i).impTys = cobl.calleeImpTys then
-              checkScopedCallWitness cobl mutDepEnv (hImp ▸ mutDepEnv) γ
+              checkScopedCallWitness cobl mutResolve mutDepEnv (hImp ▸ mutDepEnv) γ
             else
-              checkScopedCallWitness cobl mutDepEnv calleeDepEnv γ
+              checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
         | some _ =>
-            checkScopedCallWitness cobl mutDepEnv calleeDepEnv γ
-      checkOblPipeline p i oblIdx "callRequires" cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
-        cobl.paramNames cobl.paramTys calleeHint?
+            checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
+      checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+        cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
         (dischargeCall p i cobl)
-        (fun () => ((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append (scrapeTerm cobl.calleeReq))
-        (fun γ => (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome)
+        (fun () => (((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append
+          (scrapeTerm cobl.calleeReq)).append (scrapeRefParams cobl.paramRefs))
+        (fun () => projectPools)
+        (fun γ => cobl.paramRefs.allValidAt resolveEnv γ &&
+          (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome)
         (checkCallWitness p i cobl)
         checkScoped
         maxRandTrials minValid
 
-/-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires` `CallObl`)
-    across `p.dag` in topological order and propagate weakest-link graded trust strata directly
-    via `Residual.checklistStratum` and `Residual.Stratum.join` (never laundering `[E]` or `[T]`
-    into stronger strata). -/
+/-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
+    across `p.dag` in topological order and propagate weakest-link graded trust strata across BOTH
+    runtime `deps` AND type-only `specDepNames` directly via `Residual.checklistStratum` and
+    `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata). -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
   for hIdx : idx in [0:p.numMods] do
     let i : Fin p.numMods := ⟨idx, hIdx.upper⟩
     let cm := p.dag.impl i
+    let projectPools := scrapeTransitiveMods p i
     let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
-      checkModObl p i oIdx mobl
+      checkModObl p i oIdx mobl projectPools
     let callOffset := cm.contracts.localObls.length
     let callOblResults := (cm.contracts.callObls.zipIdx).map fun (cobl, cIdx) =>
-      checkCallObl p i (callOffset + cIdx) cobl
+      checkCallObl p i (callOffset + cIdx) cobl projectPools
     let oblResults := localOblResults ++ callOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
     let localStratum := Residual.checklistStratum (·.stratum) oblResults
-    let depResults := (p.dag.deps i).filterMap fun dep => results[dep.val]?
+    let runtimeDeps := p.dag.deps i
+    let specDepIndices : List (Fin p.numMods) :=
+      (List.finRange p.numMods).filter fun j =>
+        j.val < i.val && cm.contracts.specDepNames.contains (p.dag.impl j).surface.modName
+    let allDepIndices := (runtimeDeps ++ specDepIndices).foldl (fun acc j =>
+      if acc.contains j then acc else j :: acc) []
+    let depResults := allDepIndices.filterMap fun dep => results[dep.val]?
     let modGrade := depResults.foldl (fun g d => g.join d.grade) localGrade
     let modStratum := localStratum.join (Residual.checklistStratum (·.stratum) depResults)
     results := results.push {

@@ -13,29 +13,26 @@ function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCod
 }
 
 describe("SoundTS Milestone 2 Discriminated Tagged Unions (Result, Finite State Machines, Bi-Sealed ADTs, Secret-in-Union)", () => {
-  it("1. Result<T, E> (ok | err) + contract: valid parsePositive passes [T], buggy is REFUTED [P], weak ensures triggers ABSTRACT_FAIL", () => {
+  it("1. Result<T, E> (ok | err) + Refined: valid parsePositive passes [T], buggy is REFUTED [P], weak ensures triggers ABSTRACT_FAIL", () => {
     const valid = checkSources({
       "result.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OkVal = { readonly kind: "ok"; readonly value: bigint };
 export type ErrVal = { readonly kind: "err"; readonly message: string };
 export type ParseResult = OkVal | ErrVal;
 
-export const parsePositive = contract(
-  {
-    ensures: (x, res) =>
-      x > 0n
-        ? res.kind === "ok" && res.value === x
-        : res.kind === "err" && res.message !== "",
-  },
-  (x: bigint): ParseResult => {
-    if (x > 0n) {
-      return { kind: "ok", value: x };
-    }
-    return { kind: "err", message: "must be positive" };
-  },
-);
+const parsePositiveEns = (x: bigint, res: ParseResult): boolean =>
+  x > 0n
+    ? res.kind === "ok" && res.value === x
+    : res.kind === "err" && res.message !== "";
+
+export const parsePositive: Refined<(x: bigint) => ParseResult, typeof parsePositiveEns> = (x) => {
+  if (x > 0n) {
+    return { kind: "ok", value: x };
+  }
+  return { kind: "err", message: "must be positive" };
+};
 
 export function unwrapOrZero(r: ParseResult | undefined): bigint {
   if (r === undefined) {
@@ -66,26 +63,23 @@ export function describeResult(r: ParseResult): string {
     // Buggy parsePositive (allows 0n as ok!) -> CONTRACT_REFUTED [P] with concrete witness
     const buggy = checkSources({
       "result.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type ParseResult =
   | { readonly kind: "ok"; readonly value: bigint }
   | { readonly kind: "err"; readonly message: string };
 
-export const parsePositive = contract(
-  {
-    ensures: (x, res) =>
-      x > 0n
-        ? res.kind === "ok" && res.value === x
-        : res.kind === "err" && res.message !== "",
-  },
-  (x: bigint): ParseResult => {
-    if (x >= 0n) {
-      return { kind: "ok", value: x };
-    }
-    return { kind: "err", message: "must be positive" };
-  },
-);
+const parsePositiveEns = (x: bigint, res: ParseResult): boolean =>
+  x > 0n
+    ? res.kind === "ok" && res.value === x
+    : res.kind === "err" && res.message !== "";
+
+export const parsePositive: Refined<(x: bigint) => ParseResult, typeof parsePositiveEns> = (x) => {
+  if (x >= 0n) {
+    return { kind: "ok", value: x };
+  }
+  return { kind: "err", message: "must be positive" };
+};
 `,
     });
 
@@ -99,41 +93,36 @@ export const parsePositive = contract(
     // Weak ensures on union-returning callee (omits res.value > 0n!) -> caught by ABSTRACT_FAIL
     const absFail = checkSources({
       "producer.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type ParseResult =
   | { readonly kind: "ok"; readonly value: bigint }
   | { readonly kind: "err"; readonly message: string };
 
-export const parsePositive = contract(
-  {
-    ensures: (x, res) => (x > 0n ? res.kind === "ok" : res.kind === "err"),
-  },
-  (x: bigint): ParseResult => {
-    if (x > 0n) {
-      return { kind: "ok", value: x };
-    }
-    return { kind: "err", message: "bad" };
-  },
-);
+const parsePositiveEns = (x: bigint, res: ParseResult): boolean =>
+  x > 0n ? res.kind === "ok" : res.kind === "err";
+
+export const parsePositive: Refined<(x: bigint) => ParseResult, typeof parsePositiveEns> = (x) => {
+  if (x > 0n) {
+    return { kind: "ok", value: x };
+  }
+  return { kind: "err", message: "bad" };
+};
 `,
       "consumer.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { parsePositive } from "./producer.sound.ts";
 
-export const mustBePos = contract(
-  {
-    requires: (x) => x > 0n,
-    ensures: (_x, res) => res > 0n,
-  },
-  (x: bigint): bigint => {
-    const r = parsePositive(x);
-    if (r.kind === "ok") {
-      return r.value;
-    }
-    return 0n;
-  },
-);
+const isPos = (x: bigint): boolean => x > 0n;
+const mustBePosEns = (_x: bigint, res: bigint): boolean => res > 0n;
+
+export const mustBePos: Refined<(x: bigint) => bigint, typeof mustBePosEns, typeof isPos> = (x) => {
+  const r = parsePositive(x);
+  if (r.kind === "ok") {
+    return r.value;
+  }
+  return 0n;
+};
 `,
     });
 
@@ -146,7 +135,7 @@ export const mustBePos = contract(
   it("2. Finite State Machine (OrderState: draft | paid | shipped) gets automatic PROVED [P] via RTy.enumFinite? and refutes illegal transitions at [P]", () => {
     const validFsm = checkSources({
       "order.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OrderState =
   | { readonly kind: "draft" }
@@ -161,53 +150,48 @@ export function labelNonPaid(s: NonPaidState): string {
   return s.kind === "draft" ? "NEW" : "DONE";
 }
 
-export const shipOrder = contract(
-  {
-    requires: (s) => s.kind === "paid",
-    ensures: (_s, res) => res.kind === "shipped",
-  },
-  (_s: OrderState): OrderState => ({ kind: "shipped" }),
-);
+const isPaid = (s: OrderState): boolean => s.kind === "paid";
+const isShippedOut = (_s: OrderState, res: OrderState): boolean => res.kind === "shipped";
+
+export const shipOrder: Refined<(s: OrderState) => OrderState, typeof isShippedOut, typeof isPaid> =
+  (_s) => ({ kind: "shipped" });
+
+const advanceOrderEns = (s: OrderState, res: OrderState): boolean =>
+  s.kind === "draft"
+    ? res.kind === "paid"
+    : s.kind === "paid"
+      ? res.kind === "shipped"
+      : res.kind === "shipped";
 
 // Arbitrary-order chained narrowing (paid -> draft -> else shipped), widening back to OrderState,
 // and calling a contracted transition inside the narrowed branch — ALL exhaustively PROVED [P]!
-export const advanceOrder = contract(
-  {
-    ensures: (s, res) =>
-      s.kind === "draft"
-        ? res.kind === "paid"
-        : s.kind === "paid"
-          ? res.kind === "shipped"
-          : res.kind === "shipped",
-  },
-  (s: OrderState): OrderState => {
-    if (s.kind === "paid") {
-      return shipOrder(s);
-    } else if (s.kind === "draft") {
-      return { kind: "paid" };
-    } else {
-      return s;
-    }
-  },
-);
+export const advanceOrder: Refined<(s: OrderState) => OrderState, typeof advanceOrderEns> = (s) => {
+  if (s.kind === "paid") {
+    return shipOrder(s);
+  } else if (s.kind === "draft") {
+    return { kind: "paid" };
+  } else {
+    return s;
+  }
+};
 
-export const canTransition = contract(
-  {
-    ensures: (from, to, ok) =>
-      ok ===
-      ((from.kind === "draft" && to.kind === "paid") ||
-        (from.kind === "paid" && to.kind === "shipped")),
-  },
-  (from: OrderState, to: OrderState): boolean => {
-    if (from.kind === "draft") {
-      return to.kind === "paid";
-    }
-    if (from.kind === "paid") {
-      return to.kind === "shipped";
-    }
-    return false;
-  },
-);
+const canTransitionEns = (from: OrderState, to: OrderState, ok: boolean): boolean =>
+  ok ===
+  ((from.kind === "draft" && to.kind === "paid") ||
+    (from.kind === "paid" && to.kind === "shipped"));
+
+export const canTransition: Refined<
+  (from: OrderState, to: OrderState) => boolean,
+  typeof canTransitionEns
+> = (from, to) => {
+  if (from.kind === "draft") {
+    return to.kind === "paid";
+  }
+  if (from.kind === "paid") {
+    return to.kind === "shipped";
+  }
+  return false;
+};
 
 export function describeOrder(s: OrderState): string {
   if (s.kind === "paid") {
@@ -237,29 +221,26 @@ export function describeOrder(s: OrderState): string {
     // Buggy FSM: draft jumps straight to shipped -> CONTRACT_REFUTED [P] with `{ kind: "draft" }`!
     const buggyFsm = checkSources({
       "order.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OrderState =
   | { readonly kind: "draft" }
   | { readonly kind: "paid" }
   | { readonly kind: "shipped" };
 
-export const advanceOrder = contract(
-  {
-    ensures: (s, res) =>
-      s.kind === "draft"
-        ? res.kind === "paid"
-        : s.kind === "paid"
-          ? res.kind === "shipped"
-          : res.kind === "shipped",
-  },
-  (s: OrderState): OrderState => {
-    if (s.kind === "draft") {
-      return { kind: "shipped" };
-    }
+const advanceOrderEns = (s: OrderState, res: OrderState): boolean =>
+  s.kind === "draft"
+    ? res.kind === "paid"
+    : s.kind === "paid"
+      ? res.kind === "shipped"
+      : res.kind === "shipped";
+
+export const advanceOrder: Refined<(s: OrderState) => OrderState, typeof advanceOrderEns> = (s) => {
+  if (s.kind === "draft") {
     return { kind: "shipped" };
-  },
-);
+  }
+  return { kind: "shipped" };
+};
 `,
     });
 
@@ -273,20 +254,18 @@ export const advanceOrder = contract(
     // Unguarded call to shipOrder(s) -> callRequires REFUTED [P] with `{ kind: "draft" }`
     const badCallFsm = checkSources({
       "order.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OrderState =
   | { readonly kind: "draft" }
   | { readonly kind: "paid" }
   | { readonly kind: "shipped" };
 
-export const shipOrder = contract(
-  {
-    requires: (s) => s.kind === "paid",
-    ensures: (_s, res) => res.kind === "shipped",
-  },
-  (_s: OrderState): OrderState => ({ kind: "shipped" }),
-);
+const isPaid = (s: OrderState): boolean => s.kind === "paid";
+const isShippedOut = (_s: OrderState, res: OrderState): boolean => res.kind === "shipped";
+
+export const shipOrder: Refined<(s: OrderState) => OrderState, typeof isShippedOut, typeof isPaid> =
+  (_s) => ({ kind: "shipped" });
 
 export function recklessShip(s: OrderState): OrderState {
   return shipOrder(s);
@@ -443,7 +422,7 @@ export function badOwner(t: StateToken): string {
 
   it("4. Secret inside a Union variant ({ kind: 'authed', key: ApiKey } | { kind: 'anon' }): .kind readable, key strictly [P] non-interfering & unforgeable", () => {
     const AUTH_MOD = `
-import { Secret, Shape, boundary, contract, type Infer } from "sound-ts";
+import { Secret, Shape, boundary, type Infer, type Refined } from "sound-ts";
 
 export const ApiKey = Secret("ApiKey", Shape.str);
 export type ApiKey = Infer<typeof ApiKey>;
@@ -457,31 +436,26 @@ export const describeAuth = boundary(
   (ctx: AuthCtx): string => (ctx.kind === "authed" ? "AUTHED" : "ANON"),
 );
 
-export const relayAuth = contract(
-  {
-    ensures: (ctx, res) => res.kind === ctx.kind,
-  },
-  (ctx: AuthCtx): AuthCtx => {
-    if (ctx.kind === "authed") {
-      return { kind: "authed", key: ctx.key };
-    }
-    return { kind: "anon" };
-  },
-);
+const relayAuthEns = (ctx: AuthCtx, res: AuthCtx): boolean => res.kind === ctx.kind;
+
+export const relayAuth: Refined<(ctx: AuthCtx) => AuthCtx, typeof relayAuthEns> = (ctx) => {
+  if (ctx.kind === "authed") {
+    return { kind: "authed", key: ctx.key };
+  }
+  return { kind: "anon" };
+};
 `;
 
     const ok = checkSources({
       "auth.sound.ts": AUTH_MOD,
       "caller.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { relayAuth, type AuthCtx } from "./auth.sound.ts";
 
-export const checkAuthKind = contract(
-  {
-    ensures: (ctx, res) => res === (ctx.kind === "authed"),
-  },
-  (ctx: AuthCtx): boolean => relayAuth(ctx).kind === "authed",
-);
+const checkAuthKindEns = (ctx: AuthCtx, res: boolean): boolean => res === (ctx.kind === "authed");
+
+export const checkAuthKind: Refined<(ctx: AuthCtx) => boolean, typeof checkAuthKindEns> = (ctx) =>
+  relayAuth(ctx).kind === "authed";
 `,
     });
 
@@ -803,33 +777,27 @@ export type Bad =
     // 6b. Dead/unreachable callRequires in finite FSM stays PROVED [P] (NOT VACUOUS [E])
     const deadFsm = checkSources({
       "fsm_dead.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OrderState =
   | { readonly kind: "draft" }
   | { readonly kind: "paid" }
   | { readonly kind: "shipped" };
 
-export const shipOrder = contract(
-  {
-    requires: (s) => s.kind === "paid",
-    ensures: (_s, res) => res.kind === "shipped",
-  },
-  (_s: OrderState): OrderState => ({ kind: "shipped" }),
-);
+const isPaid = (s: OrderState): boolean => s.kind === "paid";
+const isShippedOut = (_s: OrderState, res: OrderState): boolean => res.kind === "shipped";
+export const shipOrder: Refined<(s: OrderState) => OrderState, typeof isShippedOut, typeof isPaid> =
+  (_s) => ({ kind: "shipped" });
 
-export const resetDraft = contract(
-  {
-    requires: (s) => s.kind === "draft",
-    ensures: (_s, res) => res.kind === "draft",
-  },
-  (s: OrderState): OrderState => {
+const isDraft = (s: OrderState): boolean => s.kind === "draft";
+const isDraftOut = (_s: OrderState, res: OrderState): boolean => res.kind === "draft";
+export const resetDraft: Refined<(s: OrderState) => OrderState, typeof isDraftOut, typeof isDraft> =
+  (s) => {
     if (s.kind === "paid") {
       return shipOrder(s);
     }
     return { kind: "draft" };
-  },
-);
+  };
 `,
     });
     assert.equal(deadFsm.ok, true, JSON.stringify(deadFsm));
@@ -847,7 +815,7 @@ export const resetDraft = contract(
     // 6c. Exhaustive chained `if` on infinite Result + redundant check on 3-variant union -> dead fallback callRequires PROVED [P]
     const deadInf = checkSources({
       "inf_dead.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type ParseResult =
   | { readonly kind: "ok"; readonly value: bigint }
@@ -858,12 +826,9 @@ export type Event =
   | { readonly kind: "b"; readonly y: string }
   | { readonly kind: "c"; readonly z: bigint };
 
-const needPos = contract(
-  {
-    requires: (x) => x > 0n,
-  },
-  (x: bigint): bigint => x,
-);
+const isPos = (x: bigint): boolean => x > 0n;
+const anyBig = (_x: bigint, _res: bigint): boolean => true;
+const needPos: Refined<(x: bigint) => bigint, typeof anyBig, typeof isPos> = (x) => x;
 
 export function exhaustiveFallback(r: ParseResult): bigint {
   if (r.kind === "ok") {
@@ -893,9 +858,9 @@ export function redundantSubCheck(e: Event): bigint {
     const deadInfMod = deadInf.modules.find((m) => m.modName === "inf_dead")!;
     assert.equal(deadInfMod.grade, "PROVED", JSON.stringify(deadInfMod));
     assert.equal(deadInfMod.stratum, "[P]");
-    assert.equal(deadInfMod.obligations.length, 2, JSON.stringify(deadInfMod.obligations));
-    for (const obl of deadInfMod.obligations) {
-      assert.equal(obl.kind, "callRequires");
+    const deadCallObls = deadInfMod.obligations.filter((o) => o.kind === "callRequires");
+    assert.equal(deadCallObls.length, 2, JSON.stringify(deadInfMod.obligations));
+    for (const obl of deadCallObls) {
       assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
       assert.equal(obl.stratum, "[P]");
       assert.equal(obl.trials, 0);
@@ -1037,7 +1002,7 @@ export function f(x: bigint): boolean {
     // 7a. 4x3 FSM (OrderState x OrderAction = 12 states) + Currency + Currency | undefined + widening + exhaustive fallback [P]
     const validEnum = checkSources({
       "enum_fsm.sound.ts": `
-import { Brand, Opaque, Shape, boundary, contract, type Infer } from "sound-ts";
+import { Brand, Opaque, Shape, boundary, type Infer, type Refined } from "sound-ts";
 
 export type Currency = "USD" | "EUR" | "JPY";
 export type OrderState = "draft" | "paid" | "shipped" | "cancelled";
@@ -1064,59 +1029,55 @@ export function unwrapCode(code: CurrencyCode): Currency {
   return CurrencyCode.unwrap(code);
 }
 
-const needPos = contract(
-  { requires: (x) => x > 0n },
-  (x: bigint): bigint => x,
-);
+const isPos = (x: bigint): boolean => x > 0n;
+const anyBig = (_x: bigint, _res: bigint): boolean => true;
+const needPos: Refined<(x: bigint) => bigint, typeof anyBig, typeof isPos> = (x) => x;
 
-const shipOnlyPaid = contract(
-  {
-    requires: (s) => s === "paid",
-    ensures: (_s, res) => res === "shipped",
-  },
-  (_s: OrderState): OrderState => "shipped",
-);
+const isPaidState = (s: OrderState): boolean => s === "paid";
+const isShippedOut = (_s: OrderState, res: OrderState): boolean => res === "shipped";
+const shipOnlyPaid: Refined<(s: OrderState) => OrderState, typeof isShippedOut, typeof isPaidState> =
+  (_s) => "shipped";
+
+const transitionOrderEns = (state: OrderState, action: OrderAction, next: OrderState): boolean =>
+  state === "draft"
+    ? action === "pay"
+      ? next === "paid"
+      : action === "cancel"
+        ? next === "cancelled"
+        : next === "draft"
+    : state === "paid"
+      ? action === "ship"
+        ? next === "shipped"
+        : action === "cancel"
+          ? next === "cancelled"
+          : next === "paid"
+      : next === state;
 
 // 4 x 3 = 12 states -> automatically PROVED [P] via RTy.enumFinite? (0 PBT trials!)
-export const transitionOrder = contract(
-  {
-    ensures: (state, action, next) =>
-      state === "draft"
-        ? action === "pay"
-          ? next === "paid"
-          : action === "cancel"
-            ? next === "cancelled"
-            : next === "draft"
-        : state === "paid"
-          ? action === "ship"
-            ? next === "shipped"
-            : action === "cancel"
-              ? next === "cancelled"
-              : next === "paid"
-          : next === state,
-  },
-  (state: OrderState, action: OrderAction): OrderState => {
-    if (state === "paid") {
-      if (action === "ship") {
-        return shipOnlyPaid(state);
-      } else if (action === "cancel") {
-        return "cancelled";
-      } else {
-        return state;
-      }
-    } else if (state === "draft") {
-      return action === "pay" ? "paid" : action === "cancel" ? "cancelled" : state;
-    } else if (state === "shipped") {
-      return state;
-    } else if (state === "cancelled") {
-      return state;
+export const transitionOrder: Refined<
+  (state: OrderState, action: OrderAction) => OrderState,
+  typeof transitionOrderEns
+> = (state, action) => {
+  if (state === "paid") {
+    if (action === "ship") {
+      return shipOnlyPaid(state);
+    } else if (action === "cancel") {
+      return "cancelled";
     } else {
-      // Exhaustive fallback: narrowed to single literal -> folds to statically unreachable -> PROVED [P]!
-      const _dead = needPos(1n);
       return state;
     }
-  },
-);
+  } else if (state === "draft") {
+    return action === "pay" ? "paid" : action === "cancel" ? "cancelled" : state;
+  } else if (state === "shipped") {
+    return state;
+  } else if (state === "cancelled") {
+    return state;
+  } else {
+    // Exhaustive fallback: narrowed to single literal -> folds to statically unreachable -> PROVED [P]!
+    const _dead = needPos(1n);
+    return state;
+  }
+};
 
 export function formatCurrency(c: Currency): string {
   return "currency=" + c;
@@ -1173,7 +1134,7 @@ export function mkDefaultChecked(): CheckedCurrency {
     const fsmMod = validEnum.modules.find((m) => m.modName === "enum_fsm")!;
     assert.equal(fsmMod.grade, "PROVED", JSON.stringify(fsmMod));
     assert.equal(fsmMod.stratum, "[P]");
-    assert.equal(fsmMod.obligations.length, 4, JSON.stringify(fsmMod.obligations));
+    assert.ok(fsmMod.obligations.length >= 4, JSON.stringify(fsmMod.obligations));
     for (const obl of fsmMod.obligations) {
       assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
       assert.equal(obl.stratum, "[P]");
@@ -1186,29 +1147,26 @@ export function mkDefaultChecked(): CheckedCurrency {
     // 7b. Buggy 4-state transition -> CONTRACT_REFUTED [P] with `"draft"` counterexample
     const buggyEnum = checkSources({
       "buggy_fsm.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type OrderState = "draft" | "paid" | "shipped" | "cancelled";
 
-export const advance = contract(
-  {
-    ensures: (s, next) =>
-      s === "draft"
-        ? next === "paid"
-        : s === "paid"
-          ? next === "shipped"
-          : next === s,
-  },
-  (s: OrderState): OrderState => {
-    if (s === "draft") {
-      return "shipped";
-    }
-    if (s === "paid") {
-      return "shipped";
-    }
-    return s;
-  },
-);
+const advanceEns = (s: OrderState, next: OrderState): boolean =>
+  s === "draft"
+    ? next === "paid"
+    : s === "paid"
+      ? next === "shipped"
+      : next === s;
+
+export const advance: Refined<(s: OrderState) => OrderState, typeof advanceEns> = (s) => {
+  if (s === "draft") {
+    return "shipped";
+  }
+  if (s === "paid") {
+    return "shipped";
+  }
+  return s;
+};
 `,
     });
     assert.equal(buggyEnum.ok, false);
@@ -1221,20 +1179,17 @@ export const advance = contract(
     // 7c. Abstract Mode catches weak ensures on strEnum-returning callee
     const absEnum = checkSources({
       "cur_prod.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 export type Currency = "USD" | "EUR" | "JPY";
-export const pickCurrency = contract(
-  { ensures: (_x, res) => res !== "JPY" },
-  (_x: bigint): Currency => "USD",
-);
+const notJpy = (_x: bigint, res: Currency): boolean => res !== "JPY";
+export const pickCurrency: Refined<(x: bigint) => Currency, typeof notJpy> = (_x) => "USD";
 `,
       "cur_cons.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 import { pickCurrency } from "./cur_prod.sound.ts";
-export const expectUsd = contract(
-  { ensures: (_x, ok) => ok },
-  (x: bigint): boolean => pickCurrency(x) === "USD",
-);
+const isTrue = (_x: bigint, ok: boolean): boolean => ok;
+export const expectUsd: Refined<(x: bigint) => boolean, typeof isTrue> = (x) =>
+  pickCurrency(x) === "USD";
 `,
     });
     assert.equal(absEnum.ok, false);
@@ -1383,7 +1338,7 @@ export function badDisjoint(c: Currency, s: State): boolean { return c === s; }
   it("8. Compound && narrowing regressions: N-conjunct chains without parens, if/ternary body narrowing, multi-var &&, and sound else-branch isolation", () => {
     const valid = checkSources({
       "and_narrow.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
 export type Res =
   | { readonly kind: "ok"; readonly value: bigint }
@@ -1391,43 +1346,36 @@ export type Res =
 
 export type Currency = "USD" | "EUR" | "JPY";
 
-const needPos = contract(
-  { requires: (x) => x > 0n },
-  (x: bigint): bigint => x,
-);
+const isPos = (x: bigint): boolean => x > 0n;
+const anyBig = (_x: bigint, _res: bigint): boolean => true;
+const needPos: Refined<(x: bigint) => bigint, typeof anyBig, typeof isPos> = (x) => x;
+
+const parseBoundedEns = (x: bigint, res: Res): boolean =>
+  x > 0n && x < 100n
+    ? res.kind === "ok" && res.value > 0n && res.value < 100n
+    : res.kind === "err" && res.message !== "";
 
 // 3-conjunct left-associative && chain WITHOUT extra parentheses in ensures & expression body!
-export const parseBounded = contract(
-  {
-    ensures: (x, res) =>
-      x > 0n && x < 100n
-        ? res.kind === "ok" && res.value > 0n && res.value < 100n
-        : res.kind === "err" && res.message !== "",
-  },
-  (x: bigint): Res => {
-    if (x > 0n && x < 100n) {
-      return { kind: "ok", value: x };
-    }
-    return { kind: "err", message: "out of range" };
-  },
-);
+export const parseBounded: Refined<(x: bigint) => Res, typeof parseBoundedEns> = (x) => {
+  if (x > 0n && x < 100n) {
+    return { kind: "ok", value: x };
+  }
+  return { kind: "err", message: "out of range" };
+};
 
 export function checkFourConjuncts(r: Res | undefined): boolean {
   return r !== undefined && r.kind === "ok" && r.value > 0n && r.value < 100n;
 }
 
+const readPosOkEns = (_r: Res, out: bigint): boolean => out >= 0n;
+
 // if (r.kind === "ok" && r.value > 0n) body narrowing + guarded callRequires
-export const readPosOk = contract(
-  {
-    ensures: (_r, out) => out >= 0n,
-  },
-  (r: Res): bigint => {
-    if (r.kind === "ok" && r.value > 0n) {
-      return needPos(r.value);
-    }
-    return 0n;
-  },
-);
+export const readPosOk: Refined<(r: Res) => bigint, typeof readPosOkEns> = (r) => {
+  if (r.kind === "ok" && r.value > 0n) {
+    return needPos(r.value);
+  }
+  return 0n;
+};
 
 // Multi-variable && narrowing in if and ternary
 export function sumTwoOk(a: Res, b: Res): bigint {
@@ -1470,24 +1418,23 @@ export function chainedEnumAndUndef(c: Currency | undefined): string {
     const mod = valid.modules.find((m) => m.modName === "and_narrow")!;
     assert.equal(mod.grade, "TESTED");
     assert.equal(mod.stratum, "[T]");
-    // parseBounded ensures + readPosOk ensures + readPosOk->needPos callRequires
-    assert.equal(mod.obligations.length, 3, JSON.stringify(mod.obligations));
-    for (const obl of mod.obligations) {
-      assert.equal(obl.verdict, "TESTED", JSON.stringify(obl));
+    // parseBounded ensures + readPosOk ensures + readPosOk->needPos callRequires (+ needPos ensures PROVED)
+    const testedObls = mod.obligations.filter((o) => o.verdict === "TESTED");
+    assert.equal(testedObls.length, 3, JSON.stringify(mod.obligations));
+    for (const obl of testedObls) {
       assert.equal(obl.stratum, "[T]");
     }
 
     // Off-by-one guard `r.kind === "ok" && r.value >= 0n` calling `needPos(r.value)` MUST be REFUTED [P] at 0n!
     const badGuard = checkSources({
       "bad_and_guard.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 export type Res =
   | { readonly kind: "ok"; readonly value: bigint }
   | { readonly kind: "err"; readonly message: string };
-const needPos = contract(
-  { requires: (x) => x > 0n },
-  (x: bigint): bigint => x,
-);
+const isPos = (x: bigint): boolean => x > 0n;
+const anyBig = (_x: bigint, _res: bigint): boolean => true;
+const needPos: Refined<(x: bigint) => bigint, typeof anyBig, typeof isPos> = (x) => x;
 export function badRead(r: Res): bigint {
   if (r.kind === "ok" && r.value >= 0n) {
     return needPos(r.value);

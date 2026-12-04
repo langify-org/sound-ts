@@ -2,14 +2,15 @@
 // Zero dependencies, Node.js 26 `erasableSyntaxOnly` compatible.
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
-// All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries, zero pred execution):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `record`, `union`, `secret`).
+// All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries):
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `record`, `union`, `secret`, `refined`).
 // - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
 // - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
+// - `Refined<T, _Ens, _Req?>`: 0-byte erasable type mark unifying value/record/Opaque refinements
+//   (Σ-types) and function post/pre-conditions (Π-types, including `boundary` functions).
 // - `boundary(argShapes, fn)`: validates + deep-clones + deep-freezes all incoming arguments
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
-// - `contract(spec, fn)`: zero-cost verification annotation returning `fn` untouched at runtime.
 
 declare const BRAND_TAG: unique symbol;
 declare const OPAQUE_BRAND: unique symbol;
@@ -85,6 +86,17 @@ export type Infer<B> =
         ? SecretValue<Name, T>
         : never;
 
+type PostPred<T> =
+  [T] extends [(...args: infer A) => infer R]
+    ? (...args: [...A, R]) => boolean
+    : (value: T) => boolean;
+type PrePred<T> =
+  [T] extends [(...args: infer A) => unknown]
+    ? (...args: A) => boolean
+    : never;
+
+export type Refined<T, _Ens extends PostPred<T>, _Req extends PrePred<T> = PrePred<T>> = T;
+
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 
 type ShapeNode =
@@ -98,7 +110,8 @@ type ShapeNode =
       readonly kind: "union";
       readonly disc: string;
       readonly variants: ReadonlyMap<string, readonly (readonly [string, ShapeNode])[]>;
-    };
+    }
+  | { readonly kind: "refined"; readonly inner: ShapeNode; readonly pred: (v: unknown) => boolean };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
 const secretVault = new WeakMap<object, ShapeNode>();
@@ -194,6 +207,11 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       } finally {
         active.delete(input);
       }
+    }
+    case "refined": {
+      const frozen = validateAndFreeze(node.inner, input, active);
+      if (frozen === FAIL) return FAIL;
+      return node.pred(frozen) === true ? frozen : FAIL;
     }
   }
 }
@@ -358,7 +376,25 @@ export const Shape = Object.freeze({
     if (!node) throw new TypeError("Shape.secret: unrecognized Secret object.");
     return registerShape<SecretValue<Name, T>>(node);
   },
+
+  refined<T>(inner: Shape<T>, pred: (value: T) => boolean): Shape<T> {
+    const innerNode = getShapeNode(inner, "Shape.refined");
+    if (typeof pred !== "function") {
+      throw new TypeError("Shape.refined: predicate must be a function.");
+    }
+    return registerShape<T>({
+      kind: "refined",
+      inner: innerNode,
+      pred: pred as (v: unknown) => boolean,
+    });
+  },
 });
+
+function unwrapRefinedNode(node: ShapeNode): ShapeNode {
+  let cur = node;
+  while (cur.kind === "refined") cur = cur.inner;
+  return cur;
+}
 
 export function Brand<const Name extends string, T>(
   name: Name,
@@ -368,7 +404,7 @@ export function Brand<const Name extends string, T>(
     throw new TypeError("Brand: name must be a non-empty well-formed string.");
   }
   const shapeNode = getShapeNode(shape, `Brand(${name})`);
-  if (shapeNode.kind === "opt") {
+  if (unwrapRefinedNode(shapeNode).kind === "opt") {
     throw new TypeError(`Brand(${name}): carrier cannot be optional (Shape.opt).`);
   }
   return Object.freeze({
@@ -388,7 +424,7 @@ export function Opaque<const Name extends string, T>(
     throw new TypeError("Opaque: name must be a non-empty well-formed string.");
   }
   const shapeNode = getShapeNode(shape, `Opaque(${name})`);
-  if (shapeNode.kind === "opt") {
+  if (unwrapRefinedNode(shapeNode).kind === "opt") {
     throw new TypeError(`Opaque(${name}): carrier cannot be optional (Shape.opt).`);
   }
   return Object.freeze({
@@ -430,18 +466,6 @@ export function Secret<const Name extends string, T extends string | bigint | bo
   });
   secretVault.set(secret, shapeNode);
   return secret;
-}
-
-export interface ContractSpec<Args extends readonly unknown[], R> {
-  readonly requires?: (...args: Args) => boolean;
-  readonly ensures?: (...args: [...Args, R]) => boolean;
-}
-
-export function contract<Args extends unknown[], R>(
-  _spec: NoInfer<ContractSpec<Args, R>>,
-  fn: (...args: Args) => R,
-): (...args: Args) => R {
-  return fn;
 }
 
 export function boundary<const Shapes extends readonly Shape<any>[], R>(

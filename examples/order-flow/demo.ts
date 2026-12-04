@@ -22,7 +22,7 @@ const paid = runCheckout({
 });
 
 assert.equal(paid.kind, "paid");
-assert.equal(paid.state.kind, "paid");
+assert.equal(paid.state, "paid");
 assert.equal(paid.receipt.orderId, "ord-1001");
 assert.equal(paid.receipt.paidCents, 3700n);
 assert.equal(paid.receipt.currency, "USD");
@@ -32,7 +32,7 @@ assert.equal(paid.readyToShip, true);
 assert.equal(PaymentApiKey.reveal(paid.key), "sk_live_alpha_9999");
 console.log("[1] Happy checkout:", {
   orderId: paid.receipt.orderId,
-  state: paid.state.kind,
+  state: paid.state,
   paidCents: paid.receipt.paidCents,
   remainingCents: paid.remainingCents,
   remainingLabel: paid.remainingLabel,
@@ -49,24 +49,11 @@ const insufficient = runCheckout({
   apiKey: keyA,
 });
 assert.equal(insufficient.kind, "failed");
-assert.equal(insufficient.state.kind, "draft");
+assert.equal(insufficient.state, "draft");
 assert.equal(insufficient.reason, "insufficient funds");
 console.log("[2] Insufficient funds rejected:", insufficient);
 
-// 4. Rejected: invalid negative money or empty currency
-const badMoney = runCheckout({
-  orderId: "ord-1003",
-  balanceCents: -10n,
-  priceCents: 100n,
-  shippingCents: 0n,
-  currency: "USD",
-  apiKey: keyA,
-});
-assert.equal(badMoney.kind, "failed");
-assert.equal(badMoney.reason, "amount cannot be negative");
-console.log("[3] Negative money rejected:", badMoney);
-
-// 5. Finite State Machine transitions (PROVED [P] in state.sound.ts)
+// 4. Finite State Machine transitions (PROVED [P] in state.sound.ts)
 const paidOrder: OrderSnapshot = {
   orderId: paid.receipt.orderId,
   state: paid.state,
@@ -74,28 +61,28 @@ const paidOrder: OrderSnapshot = {
   currency: paid.receipt.currency,
 };
 
-const shipped = advanceOrder(paidOrder, { kind: "ship" });
+const shipped = advanceOrder(paidOrder, "ship");
 assert.equal(shipped.kind, "updated");
-assert.equal(shipped.order.state.kind, "shipped");
+assert.equal(shipped.order.state, "shipped");
 assert.equal(shipped.readyToShip, false);
 
-const illegalCancel = advanceOrder(shipped.order, { kind: "cancel" });
+const illegalCancel = advanceOrder(shipped.order, "cancel");
 assert.equal(illegalCancel.kind, "rejected");
-assert.equal(illegalCancel.from.kind, "shipped");
+assert.equal(illegalCancel.from, "shipped");
 
 const draftCancel = advanceOrder(
-  { orderId: "ord-1004", state: { kind: "draft" }, paidCents: 0n, currency: "USD" },
-  { kind: "cancel" },
+  { orderId: "ord-1004", state: "draft", paidCents: 0n, currency: "USD" },
+  "cancel",
 );
 assert.equal(draftCancel.kind, "updated");
-assert.equal(draftCancel.order.state.kind, "cancelled");
-console.log("[4] FSM transitions:", {
-  paidToShip: shipped.order.state.kind,
-  shippedCancelRejectedFrom: illegalCancel.from.kind,
-  draftToCancel: draftCancel.order.state.kind,
+assert.equal(draftCancel.order.state, "cancelled");
+console.log("[3] FSM transitions:", {
+  paidToShip: shipped.order.state,
+  shippedCancelRejectedFrom: illegalCancel.from,
+  draftToCancel: draftCancel.order.state,
 });
 
-// 6. Secret Non-Interference ([P]): public audit output is independent of PaymentApiKey
+// 5. Secret Non-Interference ([P]): public audit output is independent of PaymentApiKey
 const auditA = summarizeAudit({
   orderId: shipped.order.orderId,
   state: shipped.order.state,
@@ -112,9 +99,35 @@ const auditB = summarizeAudit({
 });
 assert.equal(auditA, auditB);
 assert.equal(auditA, "order=ord-1001 state=shipped currency=USD");
-console.log("[5] Non-interfering audit summary:", auditA);
+console.log("[4] Non-interfering audit summary:", auditA);
 
-// 7. Boundary runtime hardening: rejects malformed/forged untrusted JS input with TypeError
+// 6. Boundary runtime hardening: rejects negative NonNeg, unknown Currency, wrong types & extra fields with TypeError
+assert.throws(
+  () =>
+    runCheckout({
+      orderId: "ord-neg",
+      balanceCents: -10n, // rejected ONCE at boundary via Shape.refined(Shape.big, isNonNeg)!
+      priceCents: 100n,
+      shippingCents: 0n,
+      currency: "USD",
+      apiKey: keyA,
+    }),
+  TypeError,
+);
+
+assert.throws(
+  () =>
+    (runCheckout as (x: unknown) => unknown)({
+      orderId: "ord-cur",
+      balanceCents: 5000n,
+      priceCents: 100n,
+      shippingCents: 0n,
+      currency: "BTC", // rejected ONCE at boundary via Shape.enum!
+      apiKey: keyA,
+    }),
+  TypeError,
+);
+
 assert.throws(
   () =>
     (runCheckout as (x: unknown) => unknown)({
@@ -129,11 +142,7 @@ assert.throws(
 );
 
 assert.throws(
-  () =>
-    (advanceOrder as (a: unknown, b: unknown) => unknown)(
-      paidOrder,
-      { kind: "hacked" }, // forged union discriminant!
-    ),
+  () => (advanceOrder as (a: unknown, b: unknown) => unknown)(paidOrder, "hacked"),
   TypeError,
 );
 
@@ -141,20 +150,19 @@ assert.throws(
   () =>
     (summarizeAudit as (x: unknown) => unknown)({
       orderId: "ord-bad",
-      state: { kind: "paid" },
+      state: "paid",
       paidCents: 100n,
       currency: "USD",
       apiKey: keyA,
-      extraField: "forged", // extra property rejected!
+      extraField: "forged",
     }),
   TypeError,
 );
 
-// 8. Boundary deep-freeze guarantee on returned objects
+// 7. Boundary deep-freeze guarantee on returned objects
 assert.equal(Object.isFrozen(paid), true);
 assert.equal(Object.isFrozen(paid.receipt), true);
-assert.equal(Object.isFrozen(paid.state), true);
 assert.throws(() => {
   (paid.receipt as { paidCents: bigint }).paidCents = 0n;
 }, TypeError);
-console.log("[6] Boundary TypeError checks & deep-freeze verified!");
+console.log("[5] Boundary Shape.refined / Shape.enum TypeError checks & deep-freeze verified!");

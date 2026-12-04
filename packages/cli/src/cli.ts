@@ -54,7 +54,7 @@ export interface ContractManifest {
 }
 
 export interface OblReport {
-  readonly kind: "ensures" | "callRequires";
+  readonly kind: "ensures" | "callRequires" | "refinement";
   readonly fnName: string;
   readonly calleeMod?: string;
   readonly calleeName?: string;

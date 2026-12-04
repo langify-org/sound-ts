@@ -422,14 +422,39 @@ theorem VerifiedProject.eval_eq_denote_evalDepEnv (p : VerifiedProject) (i : Fin
   dsimp [Option.map, ModuleDAG.mapImpl, CheckedMod.base] at hev
   exact (eq_of_heq (Sigma.mk.inj (Option.some.inj hev)).2).symm
 
-/-- Local linked obligations of module `i`, binding `p.evalDepEnv i` onto each `ModObl`. -/
+/-- Owner-pinned predicate environment resolver for module `selfIdx`, overriding `selfIdx`'s own
+    dependency environment with `selfDepEnv` (enabling Abstract-mode callee mutation while
+    resolving cross-module predicates `some k` against their own `p.evalDepEnv k`). -/
+def VerifiedProject.resolvePredEnvWithSelf (p : VerifiedProject) (selfIdx : Fin p.numMods)
+    (selfDepEnv : SemEnv (fun _ => Unit) (p.dag.impl selfIdx).impTys) : PredEnvResolver :=
+  fun modIdx? impTys =>
+    match modIdx? with
+    | none =>
+        if hImp : (p.dag.impl selfIdx).impTys = impTys then
+          some (hImp ▸ selfDepEnv)
+        else none
+    | some k =>
+        if hLt : k < p.numMods then
+          let predIdx : Fin p.numMods := ⟨k, hLt⟩
+          if hImp : (p.dag.impl predIdx).impTys = impTys then
+            some (hImp ▸ p.evalDepEnv predIdx)
+          else none
+        else none
+
+/-- Standard concrete predicate environment resolver for module `selfIdx`. -/
+def VerifiedProject.resolvePredEnv (p : VerifiedProject) (selfIdx : Fin p.numMods) :
+    PredEnvResolver :=
+  p.resolvePredEnvWithSelf selfIdx (p.evalDepEnv selfIdx)
+
+/-- Local linked obligations of module `i`, binding `p.resolvePredEnv i` and `p.evalDepEnv i`
+    onto each `ModObl`. -/
 def VerifiedProject.localFixedObls (p : VerifiedProject) (i : Fin p.numMods) :
-    List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit)) :=
-  (p.dag.impl i).contracts.localObls.map (fun mobl => mobl.toFixedEnvObl (p.evalDepEnv i))
+    List (LinkedModObl p.pol) :=
+  (p.dag.impl i).contracts.localObls.map (fun mobl => mobl.toLinked (p.resolvePredEnv i) (p.evalDepEnv i))
 
 /-- Transitive linked obligations across module `root` and all reachable upstream dependencies. -/
 def VerifiedProject.transitiveFixedObls (p : VerifiedProject) (root : Fin p.numMods) :
-    List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit)) :=
+    List (LinkedModObl p.pol) :=
   p.localFixedObls root ++
     (mapAttach (p.dag.deps root) (fun j hj =>
       have : j.val < root.val := p.dag.acyclic root j hj
@@ -437,7 +462,7 @@ def VerifiedProject.transitiveFixedObls (p : VerifiedProject) (root : Fin p.numM
 termination_by root.val
 
 theorem VerifiedProject.mem_transitiveFixedObls (p : VerifiedProject) (root : Fin p.numMods)
-    (f : FixedEnvObl tsPrimSig p.pol (fun _ => Unit)) :
+    (f : LinkedModObl p.pol) :
     f ∈ p.transitiveFixedObls root ↔
       f ∈ p.localFixedObls root ∨ ∃ j ∈ p.dag.deps root, f ∈ p.transitiveFixedObls j := by
   rw [VerifiedProject.transitiveFixedObls, List.mem_append, mem_flatMap_mapAttach]
@@ -445,7 +470,7 @@ theorem VerifiedProject.mem_transitiveFixedObls (p : VerifiedProject) (root : Fi
 
 theorem VerifiedProject.reachable_localFixedObls_in_transitive (p : VerifiedProject)
     {src dst : Fin p.numMods} (hReach : Reachable p.dag src dst)
-    {f : FixedEnvObl tsPrimSig p.pol (fun _ => Unit)} (hLoc : f ∈ p.localFixedObls dst) :
+    {f : LinkedModObl p.pol} (hLoc : f ∈ p.localFixedObls dst) :
     f ∈ p.transitiveFixedObls src := by
   induction hReach with
   | refl i => exact (p.mem_transitiveFixedObls i f).mpr (Or.inl hLoc)
@@ -454,22 +479,24 @@ theorem VerifiedProject.reachable_localFixedObls_in_transitive (p : VerifiedProj
 /-- Local linked contract certificate for module `root`: verifying `p.localFixedObls root`
     guarantees every exported function contract of `root` holds on `p.eval root`. -/
 theorem verifiedProject_contracts_cert (p : VerifiedProject) (root : Fin p.numMods) :
-    Cert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    Cert (LinkedModObl.holds (pol := p.pol))
          (p.localFixedObls root)
-         ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)) := by
+         ((p.dag.impl root).contracts.allExportContractsHold
+           (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)) := by
   refine ⟨fun hAll => ?_⟩
   rw [p.eval_eq_denote_evalDepEnv root]
-  apply (p.dag.impl root).hContracts (p.evalDepEnv root)
+  apply (p.dag.impl root).hContracts (p.resolvePredEnv root) (p.evalDepEnv root)
   intro mobl hMem
-  exact hAll (mobl.toFixedEnvObl (p.evalDepEnv root)) (List.mem_map_of_mem hMem)
+  exact hAll (mobl.toLinked (p.resolvePredEnv root) (p.evalDepEnv root)) (List.mem_map_of_mem hMem)
 
 /-- Transitive linked contract certificate over `p.transitiveFixedObls root`: guarantees every
     module reachable from `root` (including `root`) satisfies all of its export contracts. -/
 theorem verifiedProject_transitive_contracts_cert (p : VerifiedProject) (root : Fin p.numMods) :
-    Cert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    Cert (LinkedModObl.holds (pol := p.pol))
          (p.transitiveFixedObls root)
          (∀ k, Reachable p.dag root k →
-           (p.dag.impl k).contracts.allExportContractsHold (p.evalDepEnv k) (p.eval k)) :=
+           (p.dag.impl k).contracts.allExportContractsHold
+             (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) :=
   ⟨fun hAll k hReach =>
     (verifiedProject_contracts_cert p k).sound
       (fun f hf => hAll f (p.reachable_localFixedObls_in_transitive hReach hf))⟩
@@ -498,32 +525,33 @@ def VerifiedProject.callOblEval (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (paramEnv : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Option Bool :=
   match p.resolveCalleeDepEnv? i cobl with
-  | some calleeDepEnv => cobl.evalAt (p.evalDepEnv i) calleeDepEnv paramEnv
+  | some calleeDepEnv => cobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) calleeDepEnv paramEnv
   | none              => some false
 
-/-- Project-linked validity of a unified `callRequires` obligation `cobl` in module `i`:
+/-- Project-linked validity of a unified `callRequires` / `refinement` obligation `cobl` in module `i`:
     callee dependency resolves cleanly to `calleeDepEnv` and `cobl.holdsAt` holds under
-    `(p.evalDepEnv i, calleeDepEnv)`. -/
+    `(p.resolvePredEnv i, p.evalDepEnv i, calleeDepEnv)`. -/
 def VerifiedProject.callOblHolds (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) : Prop :=
   ∃ calleeDepEnv,
     p.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
-    cobl.holdsAt (p.evalDepEnv i) calleeDepEnv
+    cobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) calleeDepEnv
 
 theorem VerifiedProject.callOblHolds_of_resolve (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     {calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys}
     (hRes : p.resolveCalleeDepEnv? i cobl = some calleeDepEnv) :
-    p.callOblHolds i cobl ↔ EvalHolds (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) := by
+    p.callOblHolds i cobl ↔ EvalHolds (cobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) calleeDepEnv) := by
   constructor
   · rintro ⟨env', hRes', hHolds⟩
     rw [hRes] at hRes'
     cases Option.some.inj hRes'
-    exact (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mp hHolds
+    exact (cobl.holdsAt_iff_eval (p.resolvePredEnv i) (p.evalDepEnv i) calleeDepEnv).mp hHolds
   · intro hEval
-    exact ⟨calleeDepEnv, hRes, (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mpr hEval⟩
+    exact ⟨calleeDepEnv, hRes,
+      (cobl.holdsAt_iff_eval (p.resolvePredEnv i) (p.evalDepEnv i) calleeDepEnv).mpr hEval⟩
 
-/-- Any non-contracted module (`localObls = []`) emits zero local `FixedEnvObl`s. -/
+/-- Any non-contracted module (`localObls = []`) emits zero local `LinkedModObl`s. -/
 theorem verifiedProject_non_contracted_zero_obls (p : VerifiedProject) (i : Fin p.numMods)
     (hEmpty : (p.dag.impl i).contracts.localObls = []) :
     p.localFixedObls i = [] := by
@@ -532,32 +560,35 @@ theorem verifiedProject_non_contracted_zero_obls (p : VerifiedProject) (i : Fin 
 /-- Graded contract certificate over `p.localFixedObls root` carrying weakest-link trust stratum
     `checklistStratum stratum (p.localFixedObls root)`. -/
 theorem verifiedProject_contracts_gradedCert (p : VerifiedProject) (root : Fin p.numMods)
-    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum) :
-    GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    (stratum : LinkedModObl p.pol → Stratum) :
+    GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum (p.localFixedObls root)
       (checklistStratum stratum (p.localFixedObls root))
-      ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)) :=
+      ((p.dag.impl root).contracts.allExportContractsHold
+        (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)) :=
   GradedCert.ofCert stratum (verifiedProject_contracts_cert p root)
 
 /-- Transitive graded contract certificate over `p.transitiveFixedObls root`. -/
 theorem verifiedProject_transitive_contracts_gradedCert (p : VerifiedProject) (root : Fin p.numMods)
-    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum) :
-    GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    (stratum : LinkedModObl p.pol → Stratum) :
+    GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum (p.transitiveFixedObls root)
       (checklistStratum stratum (p.transitiveFixedObls root))
       (∀ k, Reachable p.dag root k →
-        (p.dag.impl k).contracts.allExportContractsHold (p.evalDepEnv k) (p.eval k)) :=
+        (p.dag.impl k).contracts.allExportContractsHold
+          (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) :=
   GradedCert.ofCert stratum (verifiedProject_transitive_contracts_cert p root)
 
 /-- Trust-stratum non-laundering: any `GradedCert` for `root`'s export contracts containing an
     empirically tested (`[T]`) obligation can never be laundered to `.platform` (`[P]`). -/
 theorem verifiedProject_graded_no_launder (p : VerifiedProject) (root : Fin p.numMods)
-    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum)
-    {Γ : List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit))} {g : Stratum}
-    (c : GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    (stratum : LinkedModObl p.pol → Stratum)
+    {Γ : List (LinkedModObl p.pol)} {g : Stratum}
+    (c : GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum Γ g
-      ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)))
-    {f : FixedEnvObl tsPrimSig p.pol (fun _ => Unit)}
+      ((p.dag.impl root).contracts.allExportContractsHold
+        (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)))
+    {f : LinkedModObl p.pol}
     (hf : f ∈ Γ) (hT : stratum f = .testing) :
     g ≠ .platform :=
   c.no_launder_testing hf hT
@@ -566,12 +597,13 @@ theorem verifiedProject_graded_no_launder (p : VerifiedProject) (root : Fin p.nu
     obligation (such as a vacuous contract) MUST carry overall grade `.external` (`[E]`),
     never laundering into `.testing` (`[T]`) or `.platform` (`[P]`). -/
 theorem verifiedProject_graded_no_launder_external (p : VerifiedProject) (root : Fin p.numMods)
-    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum)
-    {Γ : List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit))} {g : Stratum}
-    (c : GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    (stratum : LinkedModObl p.pol → Stratum)
+    {Γ : List (LinkedModObl p.pol)} {g : Stratum}
+    (c : GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum Γ g
-      ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)))
-    {f : FixedEnvObl tsPrimSig p.pol (fun _ => Unit)}
+      ((p.dag.impl root).contracts.allExportContractsHold
+        (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)))
+    {f : LinkedModObl p.pol}
     (hf : f ∈ Γ) (hE : stratum f = .external) :
     g = .external := by
   have hle := c.grade_covers f hf
@@ -584,15 +616,17 @@ theorem verifiedProject_graded_no_launder_external (p : VerifiedProject) (root :
     `[T]`-graded contract certificate preserves weakest-link grade `[T]` (`≠ [P]`). -/
 theorem verifiedProject_combine_platform_and_testing_no_launder (p : VerifiedProject)
     (root : Fin p.numMods)
-    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum)
-    {Γ : List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit))} {P : Prop}
+    (stratum : LinkedModObl p.pol → Stratum)
+    {Γ : List (LinkedModObl p.pol)} {P : Prop}
     (hPlatform : P)
-    (c : GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+    (c : GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum Γ .testing
-      ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root))) :
-    GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+      ((p.dag.impl root).contracts.allExportContractsHold
+        (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root))) :
+    GradedCert (LinkedModObl.holds (pol := p.pol))
       stratum ([] ++ Γ) (Stratum.platform.join .testing)
-      (P ∧ (p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)) ∧
+      (P ∧ (p.dag.impl root).contracts.allExportContractsHold
+        (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)) ∧
     Stratum.platform.join .testing ≠ .platform :=
   ⟨(GradedCert.proven hPlatform).and c, Stratum.no_launder_testing_right .platform⟩
 

@@ -218,6 +218,15 @@ private def parseDecimalBigInt (fp raw : String) (sp : TsSpan) : ExtractM Int :=
 
 /-! ### 1. Type Extraction (`TsCstNode → RawType`) -/
 
+private def expectTypeQueryIdent (fp : String) (n : TsCstNode) (ctx : String) : ExtractM String :=
+  match n with
+  | .branch "TypeQuery" sp [toKw, target] => do
+      guardSyntax (isTok "TypeOfKeyword" "typeof" toKw)
+        fp s!"{ctx}: expected 'typeof <ident>'." sp
+      expectIdent fp target ctx
+  | other =>
+      fail fp "E_SYNTAX" s!"{ctx}: expected 'typeof <ident>', got '{other.kind}'." other.span
+
 mutual
   private def extractType (fp : String) (n : TsCstNode) : ExtractM RawType :=
     match n with
@@ -237,14 +246,47 @@ mutual
         | "TypeReference", [ident] => do
             pure (.ref (← expectIdent fp ident "Type reference"))
         | "TypeReference", [fnIdent, lt, argsNode, gt] => do
-            guardSyntax (isIdentRaw "Infer" fnIdent && isTok "LessThanToken" "<" lt && isTok "GreaterThanToken" ">" gt)
-              fp "Generic type references are not supported in v0.1." sp
-            match argsNode with
-            | .branch "SyntaxList" _ [.branch "TypeQuery" _ [toKw, target]] => do
-                guardSyntax (isTok "TypeOfKeyword" "typeof" toKw)
-                  fp "Infer<...> requires 'Infer<typeof BrandName>'." sp
-                pure (.ref (← expectIdent fp target "Infer<typeof ...>"))
-            | _ => fail fp "E_SYNTAX" "Infer<...> requires 'Infer<typeof BrandName>'." sp
+            guardSyntax (isTok "LessThanToken" "<" lt && isTok "GreaterThanToken" ">" gt)
+              fp "Malformed generic type reference." sp
+            if isIdentRaw "Infer" fnIdent then
+              match argsNode with
+              | .branch "SyntaxList" _ [tqNode] =>
+                  pure (.ref (← expectTypeQueryIdent fp tqNode "Infer<typeof ...>"))
+              | _ => fail fp "E_SYNTAX" "Infer<...> requires 'Infer<typeof BrandName>'." sp
+            else if isIdentRaw "Refined" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Refined"
+              match hTA : typeArgs with
+              | [baseNode, ensNode] =>
+                  have : sizeOf baseNode < sizeOf argsNode := by
+                    have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  let baseTy ← extractType fp baseNode
+                  let ensPred ← expectTypeQueryIdent fp ensNode "Refined<T, typeof ens>"
+                  pure (.refined baseTy ensPred none)
+              | [baseNode, ensNode, reqNode] =>
+                  have : sizeOf baseNode < sizeOf argsNode := by
+                    have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  let baseTy ← extractType fp baseNode
+                  let ensPred ← expectTypeQueryIdent fp ensNode "Refined<T, typeof ens, typeof req>"
+                  let reqPred ← expectTypeQueryIdent fp reqNode "Refined<T, typeof ens, typeof req>"
+                  pure (.refined baseTy ensPred (some reqPred))
+              | _ =>
+                  fail fp "E_SYNTAX"
+                    "Refined<...> requires 2 or 3 arguments: 'Refined<T, typeof ens>' or 'Refined<T, typeof ens, typeof req>'." sp
+            else
+              fail fp "E_SYNTAX"
+                "Generic type references are only supported for 'Infer<typeof ...>' and 'Refined<T, typeof ens, typeof req?>'." sp
+        | "FunctionType", [lp, paramsNode, rp, arrow, retNode] => do
+            guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
+              isTok "EqualsGreaterThanToken" "=>" arrow)
+              fp "Malformed function type." sp
+            let ⟨pNodes, hp⟩ ← splitCommaList fp true paramsNode "FunctionType"
+            have : sizeOf pNodes < sizeOf (TsCstNode.branch "FunctionType" sp [lp, paramsNode, rp, arrow, retNode]) := by
+              simp; omega
+            let params ← extractFnTypeParams fp pNodes
+            let ret ← extractType fp retNode
+            pure (.fnType params ret)
         | "LiteralType", [litNode] => do
             pure (.strLit (← expectStringLit fp litNode "Literal type"))
         | "TypeLiteral", [l, membersNode, r] => do
@@ -264,6 +306,23 @@ mutual
     | other =>
         fail fp "E_SYNTAX" s!"Unsupported type syntax ({other.kind})." other.span
   termination_by sizeOf n
+
+  private def extractFnTypeParams (fp : String) :
+      (ns : List TsCstNode) → ExtractM (List (String × RawType))
+    | [] => pure []
+    | p :: rest => do
+        let param ← match p with
+          | .branch "Parameter" psp [identNode, col, tyNode] => do
+              guardSyntax (isTok "ColonToken" ":" col)
+                fp "Function type parameters must be required 'name: Type' pairs." psp
+              let pName ← expectIdent fp identNode "Function type parameter"
+              guardSyntax (pName != "this") fp "Function type 'this' parameters are not allowed." psp
+              pure (pName, ← extractType fp tyNode)
+          | other =>
+              fail fp "E_SYNTAX"
+                "Function type parameters must be required 'name: Type' pairs." other.span
+        pure (param :: (← extractFnTypeParams fp rest))
+  termination_by ns => sizeOf ns
 
   private def extractTypeList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawType)
     | [] => pure []
@@ -351,12 +410,13 @@ mutual
                         pure (.record (← extractShapeFields fp "Shape.record" props))
                     | other => fail fp "E_SYNTAX" "Shape.record(...) requires an object literal." other.span
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
-            | [discArg, variantsArg] =>
-                have hlt : sizeOf variantsArg < sizeOf args := by rw [hArgs]; simp; omega
+            | [arg1, arg2] =>
+                have hlt1 : sizeOf arg1 < sizeOf args := by rw [hArgs]; simp; omega
+                have hlt2 : sizeOf arg2 < sizeOf args := by rw [hArgs]; simp; omega
                 match method with
                 | "union" =>
-                    let disc ← expectStringLit fp (unwrapParens discArg).1 "Shape.union discriminant"
-                    let ⟨v', hv'⟩ := unwrapParens variantsArg
+                    let disc ← expectStringLit fp (unwrapParens arg1).1 "Shape.union discriminant"
+                    let ⟨v', hv'⟩ := unwrapParens arg2
                     match hV' : v' with
                     | .branch "ObjectLiteralExpression" _ [lb, propsNode, rb] => do
                         guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
@@ -367,6 +427,10 @@ mutual
                           omega
                         pure (.union disc (← extractShapeFields fp "Shape.union" props))
                     | other => fail fp "E_SYNTAX" "Shape.union(...) requires an object literal of variant shapes." other.span
+                | "refined" =>
+                    let innerShape ← extractShape fp arg1
+                    let predIdent ← expectIdent fp (unwrapParens arg2).1 "Shape.refined predicate"
+                    pure (.refined innerShape predIdent)
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
         | _, _ =>
@@ -479,7 +543,7 @@ mutual
             | .leaf "Identifier" _ _ none false => do
                 let fnName ← expectIdent fp callee "Call target"
                 guardSyntax (fnName != "contract") fp
-                  "contract(...) is only allowed as a top-level const declaration." sp
+                  "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
                 pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
             | _ => fail fp "E_SYNTAX" "Only direct calls to named functions or Brand/Opaque .wrap/.unwrap are supported." sp
         | "CallExpression", _ =>
@@ -712,6 +776,26 @@ private def zipBoundaryParams (fp : String) (sp : TsSpan) :
   | shs, ps =>
       fail fp "E_SYNTAX" s!"boundary(...) has {shs.length} shape(s) but {ps.length} parameter(s)." sp
 
+private def zipTypedArrowParams (fp : String) (sp : TsSpan) :
+    List (String × RawType) → List (String × Option RawType) → ExtractM (List RawParam)
+  | [], [] => pure []
+  | (_, lhsTy) :: ls, (pName, rhsTy?) :: rs => do
+      pure ({ name := pName, ty? := some lhsTy, rhsTy? := rhsTy?, shape? := none } ::
+        (← zipTypedArrowParams fp sp ls rs))
+  | ls, rs =>
+      fail fp "E_SYNTAX"
+        s!"Function type has {ls.length} parameter(s), but arrow initializer has {rs.length}." sp
+
+private def zipTypedBoundaryParams (fp : String) (sp : TsSpan) :
+    List (String × RawType) → List RawShape → List (String × Option RawType) → ExtractM (List RawParam)
+  | [], [], [] => pure []
+  | (_, lhsTy) :: ls, sh :: shs, (pName, rhsTy?) :: rs => do
+      pure ({ name := pName, ty? := some lhsTy, rhsTy? := rhsTy?, shape? := some sh } ::
+        (← zipTypedBoundaryParams fp sp ls shs rs))
+  | ls, shs, rs =>
+      fail fp "E_SYNTAX"
+        s!"boundary(...) arity mismatch: type has {ls.length}, shapes has {shs.length}, arrow has {rs.length} parameter(s)." sp
+
 private def isReservedBuilderCall (n : TsCstNode) : Bool :=
   match (unwrapParens n).1 with
   | .branch "CallExpression" _ (callee :: _) =>
@@ -720,53 +804,52 @@ private def isReservedBuilderCall (n : TsCstNode) : Bool :=
       isIdentRaw "boundary" c || isIdentRaw "contract" c || isIdentRaw "Sealed" c
   | _ => false
 
-private def extractContractSpecFields (fp : String)
-    (req? : Option RawContractClause) (ens? : Option RawContractClause) :
-    List TsCstNode → ExtractM (Option RawContractClause × Option RawContractClause)
-  | [] => pure (req?, ens?)
-  | prop :: rest =>
-      match prop with
-      | .branch "PropertyAssignment" psp [keyNode, col, valNode] => do
-          guardSyntax (isTok "ColonToken" ":" col)
-            fp "contract(...) spec only allows plain 'requires: ...' and 'ensures: ...' properties." psp
-          let key ← expectPropKey fp keyNode "contract spec property"
-          match key with
-          | "requires" => do
-              guardSyntax req?.isNone fp "Duplicate 'requires' clause in contract(...)." psp
-              let (params, retTy?, body) ← extractArrow fp "contract.requires" (unwrapParens valNode).1
-              extractContractSpecFields fp (some { params, retTy?, body, span := toSpan psp }) ens? rest
-          | "ensures" => do
-              guardSyntax ens?.isNone fp "Duplicate 'ensures' clause in contract(...)." psp
-              let (params, retTy?, body) ← extractArrow fp "contract.ensures" (unwrapParens valNode).1
-              extractContractSpecFields fp req? (some { params, retTy?, body, span := toSpan psp }) rest
-          | other =>
-              fail fp "E_SYNTAX"
-                s!"Unknown contract spec key '{other}'; only 'requires' and 'ensures' are allowed." psp
-      | other =>
-          fail fp "E_SYNTAX"
-            "contract(...) spec only allows plain 'requires: ...' and 'ensures: ...' properties." other.span
+private def isBoundaryCall (n : TsCstNode) : Bool :=
+  match (unwrapParens n).1 with
+  | .branch "CallExpression" _ (callee :: _) => isIdentRaw "boundary" (unwrapParens callee).1
+  | _ => false
 
-private def extractContractSpec (fp : String) (specNode : TsCstNode) :
-    ExtractM RawContractSpec :=
-  match (unwrapParens specNode).1 with
-  | .branch "ObjectLiteralExpression" osp [lb, propsNode, rb] => do
-      guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
-        fp "contract(...) first argument must be an object literal ({ requires?, ensures? })." osp
-      let ⟨props, _⟩ ← splitCommaList fp true propsNode "contract spec"
-      guardSyntax (!props.isEmpty)
-        fp "contract(...) spec object cannot be empty; provide 'requires' and/or 'ensures'." osp
-      let (req?, ens?) ← extractContractSpecFields fp none none props
-      pure { requires? := req?, ensures? := ens?, span := toSpan osp }
-  | other =>
-      fail fp "E_SYNTAX"
-        "contract(...) first argument must be an object literal ({ requires?, ensures? })." other.span
+private def extractBoundaryParts (fp : String) (sp : TsSpan) (initNode : TsCstNode) :
+    ExtractM (List RawShape × List (String × Option RawType) × Option RawType × List RawStmt) :=
+  match (unwrapParens initNode).1 with
+  | .branch "CallExpression" _ [callee, lp, argsNode, rp] => do
+      guardSyntax (isIdentRaw "boundary" (unwrapParens callee).1 &&
+        isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+        fp "Malformed boundary(...) call (generics and '?.' are forbidden)." sp
+      let ⟨args, _⟩ ← splitCommaList fp true argsNode "boundary"
+      match args with
+      | [shapesArg, fnArg] => do
+          let shapes ← match (unwrapParens shapesArg).1 with
+            | .branch "ArrayLiteralExpression" asp [lb, elsNode, rb] => do
+                guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+                  fp "boundary(...) first argument must be an array literal of Shapes." asp
+                let ⟨els, _⟩ ← splitCommaList fp true elsNode "boundary shapes"
+                els.mapM (extractShape fp)
+            | other => fail fp "E_SYNTAX" "boundary(...) first argument must be an array literal of Shapes." other.span
+          let fnNode := (unwrapParens fnArg).1
+          guardSyntax (!isReservedBuilderCall fnNode)
+            fp "Nested boundary(...) wrappers are not supported." fnNode.span
+          let (arrowParams, retTy?, body) ← extractArrow fp "boundary" fnNode
+          pure (shapes, arrowParams, retTy?, body)
+      | _ => fail fp "E_SYNTAX" "boundary(...) requires exactly 2 arguments: ([shapes...], fn)." sp
+  | _ => fail fp "E_SYNTAX" "Malformed boundary(...) call." sp
 
 private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan)
     (initNode : TsCstNode) : ExtractM RawDecl :=
   match (unwrapParens initNode).1 with
+  | .branch "ArrowFunction" _ _ => do
+      let (arrowParams, retTy?, body) ← extractArrow fp s!"const {name}" (unwrapParens initNode).1
+      let params ← arrowParams.mapM fun (pName, pTy?) => do
+        match pTy? with
+        | some ty => pure ({ name := pName, ty? := some ty, shape? := none : RawParam })
+        | none =>
+            fail fp "E_SYNTAX" s!"Arrow function '{name}': parameter '{pName}' requires an explicit type annotation." sp
+      let some retTy := retTy?
+        | fail fp "E_SYNTAX" s!"Arrow function '{name}' requires an explicit return type annotation." sp
+      pure (.fnDecl exported false name params retTy body (toSpan sp) none none)
   | .branch "CallExpression" _ [callee, lp, argsNode, rp] => do
       guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
-        fp "Malformed Brand/Opaque/Secret/boundary/contract declaration (generics and '?.' are forbidden)." sp
+        fp "Malformed Brand/Opaque/Secret/boundary declaration (generics and '?.' are forbidden)." sp
       if isIdentRaw "Brand" callee then
         let ⟨args, _⟩ ← splitCommaList fp true argsNode "Brand"
         match args with
@@ -789,51 +872,37 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
               (← extractShape fp shapeArg) (toSpan sp))
         | _ => fail fp "E_SYNTAX" "Secret(...) requires exactly 2 arguments: (tag, shape)." sp
       else if isIdentRaw "boundary" callee then
-        let ⟨args, _⟩ ← splitCommaList fp true argsNode "boundary"
-        match args with
-        | [shapesArg, fnArg] => do
-            let shapes ← match (unwrapParens shapesArg).1 with
-              | .branch "ArrayLiteralExpression" asp [lb, elsNode, rb] => do
-                  guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
-                    fp "boundary(...) first argument must be an array literal of Shapes." asp
-                  let ⟨els, _⟩ ← splitCommaList fp true elsNode "boundary shapes"
-                  els.mapM (extractShape fp)
-              | other => fail fp "E_SYNTAX" "boundary(...) first argument must be an array literal of Shapes." other.span
-            let fnNode := (unwrapParens fnArg).1
-            guardSyntax (!isReservedBuilderCall fnNode)
-              fp "Nested boundary(...)/contract(...) wrappers are not supported." fnNode.span
-            let (arrowParams, retTy?, body) ← extractArrow fp "boundary" fnNode
-            let some retTy := retTy?
-              | fail fp "E_SYNTAX" "boundary(...) arrow function requires an explicit return type annotation." sp
-            pure (.fnDecl exported true name (← zipBoundaryParams fp sp shapes arrowParams) retTy body (toSpan sp) none)
-        | _ => fail fp "E_SYNTAX" "boundary(...) requires exactly 2 arguments: ([shapes...], fn)." sp
+        let (shapes, arrowParams, retTy?, body) ← extractBoundaryParts fp sp initNode
+        let some retTy := retTy?
+          | fail fp "E_SYNTAX" "boundary(...) arrow function requires an explicit return type annotation." sp
+        pure (.fnDecl exported true name (← zipBoundaryParams fp sp shapes arrowParams) retTy body (toSpan sp) none none)
       else if isIdentRaw "contract" callee then
-        let ⟨args, _⟩ ← splitCommaList fp true argsNode "contract"
-        match args with
-        | [specArg, fnArg] => do
-            let spec ← extractContractSpec fp specArg
-            let fnNode := (unwrapParens fnArg).1
-            guardSyntax (!isReservedBuilderCall fnNode)
-              fp "Nested contract(...)/boundary(...) wrappers are not supported." fnNode.span
-            let (arrowParams, retTy?, body) ← extractArrow fp "contract" fnNode
-            let params ← arrowParams.mapM fun (pName, pTy?) => do
-              match pTy? with
-              | some ty => pure ({ name := pName, ty? := some ty, shape? := none : RawParam })
-              | none =>
-                  fail fp "E_SYNTAX" s!"contract: parameter '{pName}' requires an explicit type annotation." sp
-            let some retTy := retTy?
-              | fail fp "E_SYNTAX" "contract(...) arrow function requires an explicit return type annotation." sp
-            pure (.fnDecl exported false name params retTy body (toSpan sp) (some spec))
-        | _ => fail fp "E_SYNTAX" "contract(...) requires exactly 2 arguments: ({ requires?, ensures? }, fn)." sp
+        fail fp "E_SYNTAX" "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
       else if isIdentRaw "Sealed" callee then
         fail fp "E_SYNTAX" "Legacy 'Sealed(...)' is not supported; use 'Brand(tag, shape)' or 'Opaque(tag, shape)'." sp
       else
         fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
   | _ =>
       if isReservedBuilderCall initNode then
-        fail fp "E_SYNTAX" "Malformed Brand/Opaque/Secret/boundary/contract declaration (generics and '?.' are forbidden)." sp
+        fail fp "E_SYNTAX" "Malformed Brand/Opaque/Secret/boundary declaration (generics and '?.' are forbidden)." sp
       else
         fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
+
+private def extractTopFnFromLhs (fp name : String) (exported : Bool) (sp : TsSpan)
+    (lhsParams : List (String × RawType)) (lhsRet : RawType)
+    (fnRef? : Option (String × Option String)) (initNode : TsCstNode) : ExtractM RawDecl := do
+  let unwrapped := (unwrapParens initNode).1
+  if isBoundaryCall initNode then
+    let (shapes, arrowParams, arrowRetTy?, body) ← extractBoundaryParts fp sp initNode
+    let merged ← zipTypedBoundaryParams fp sp lhsParams shapes arrowParams
+    pure (.fnDecl exported true name merged lhsRet body (toSpan sp) fnRef? arrowRetTy?)
+  else if unwrapped.kind == "ArrowFunction" then
+    let (arrowParams, arrowRetTy?, body) ← extractArrow fp s!"const {name}" unwrapped
+    let merged ← zipTypedArrowParams fp sp lhsParams arrowParams
+    pure (.fnDecl exported false name merged lhsRet body (toSpan sp) fnRef? arrowRetTy?)
+  else
+    fail fp "E_SYNTAX"
+      s!"Function-typed top-level const '{name}' requires an arrow function or boundary(...) initializer." sp
 
 private def extractTopConst (fp : String) (exported : Bool) (sp : TsSpan) (cs : List TsCstNode) :
     ExtractM RawDecl :=
@@ -850,10 +919,17 @@ private def extractTopConst (fp : String) (exported : Bool) (sp : TsSpan) (cs : 
       | [nameNode, col, tyNode, eq, initNode] => do
           guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
             fp "Top-level 'const' requires a plain identifier and initializer." sp
-          guardSyntax (!isReservedBuilderCall initNode)
-            fp "Brand/Opaque/Secret/boundary/contract declarations cannot have a type annotation on the variable." sp
-          pure (.valDecl exported (← expectIdent fp nameNode "Top-level const")
-            (← extractType fp tyNode) (← extractExpr fp initNode) (toSpan sp))
+          let name ← expectIdent fp nameNode "Top-level const"
+          let lhsTy ← extractType fp tyNode
+          match lhsTy with
+          | .refined (.fnType lhsParams lhsRet) ensPred reqPred? =>
+              extractTopFnFromLhs fp name exported sp lhsParams lhsRet (some (ensPred, reqPred?)) initNode
+          | .fnType lhsParams lhsRet =>
+              extractTopFnFromLhs fp name exported sp lhsParams lhsRet none initNode
+          | _ => do
+              guardSyntax (!isReservedBuilderCall initNode)
+                fp "Brand/Opaque/Secret/boundary declarations cannot have a non-function type annotation on the variable." sp
+              pure (.valDecl exported name lhsTy (← extractExpr fp initNode) (toSpan sp))
       | _ => fail fp "E_SYNTAX" "Top-level 'const' requires a plain identifier and initializer." sp
   | _ => fail fp "E_SYNTAX" "Top-level variables must be single 'const' declarations." sp
 
@@ -883,7 +959,7 @@ private def extractTopStmt (fp : String) (st : TsCstNode) :
           let params := (← pNodes.mapM (extractParam fp true "Function")).map fun (n, ty?) =>
             { name := n, ty? := ty?, shape? := none : RawParam }
           pure ([], [.fnDecl exported false name params (← extractType fp retTyNode)
-            (← extractBlock fp bodyNode) (toSpan sp) none])
+            (← extractBlock fp bodyNode) (toSpan sp) none none])
       | _ =>
           fail fp "E_SYNTAX"
             "Function declarations must be named, non-async, non-generic, non-generator, with explicit return type and block body." sp

@@ -16,7 +16,7 @@ const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
 
 const DIFF_FILES: Readonly<Record<string, string>> = {
   "auth.sound.ts": `
-import { Brand, Opaque, Secret, Shape, contract, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, type Infer, type Refined } from "sound-ts";
 
 export type RawUser = {
   readonly role: string;
@@ -72,36 +72,54 @@ export function readMoneyCents(m: Money): bigint {
   return Money.unwrap(m).cents;
 }
 
-export const promoteAdmin = contract(
-  {
-    ensures: (_raw, res) => res === undefined || (res.role === "admin" && res.name !== ""),
-  },
-  (raw: RawUser): AdminUser | undefined => {
-    if (raw.role === "admin" && raw.name !== "") {
-      return AdminUser.wrap(raw);
-    }
-    return undefined;
-  },
-);
+const promoteAdminEns = (_raw: RawUser, res: AdminUser | undefined): boolean =>
+  res === undefined || (res.role === "admin" && res.name !== "");
+
+export const promoteAdmin: Refined<
+  (raw: RawUser) => AdminUser | undefined,
+  typeof promoteAdminEns
+> = (raw) => {
+  if (raw.role === "admin" && raw.name !== "") {
+    return AdminUser.wrap(raw);
+  }
+  return undefined;
+};
 `,
   "math.sound.ts": `
-import { contract } from "sound-ts";
+import type { Refined } from "sound-ts";
 
-export const clamp = contract(
-  {
-    requires: (_x, lo, hi) => lo <= hi,
-    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
-  },
-  (x: bigint, lo: bigint, hi: bigint): bigint => {
-    if (x < lo) {
-      return lo;
-    }
-    if (x > hi) {
-      return hi;
-    }
-    return x;
-  },
-);
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export type NonNeg = Refined<bigint, typeof isNonNeg>;
+
+const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
+const clampEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
+  lo <= res && res <= hi;
+
+export const clamp: Refined<
+  (x: bigint, lo: bigint, hi: bigint) => bigint,
+  typeof clampEns,
+  typeof clampReq
+> = (x, lo, hi) => {
+  if (x < lo) {
+    return lo;
+  }
+  if (x > hi) {
+    return hi;
+  }
+  return x;
+};
+
+export const isRange = (r: { readonly min: bigint; readonly max: bigint }): boolean =>
+  r.min <= r.max;
+export type Range = Refined<{ readonly min: bigint; readonly max: bigint }, typeof isRange>;
+
+const clampInRangeEns = (_x: bigint, r: Range, res: bigint): boolean =>
+  r.min <= res && res <= r.max;
+
+export const clampInRange: Refined<
+  (x: bigint, r: Range) => bigint,
+  typeof clampInRangeEns
+> = (x, r) => clamp(x, r.min, r.max);
 `,
   "routing.sound.ts": `
 import type { AdminUser, OrderId, UserId } from "./auth.sound.ts";
@@ -123,7 +141,7 @@ export function hasUserId(maybeUser: UserId | undefined): boolean {
 }
 `,
   "api.sound.ts": `
-import { Shape, boundary } from "sound-ts";
+import { Shape, boundary, type Refined } from "sound-ts";
 import {
   AdminUser,
   ApiKey,
@@ -137,6 +155,7 @@ import {
   type OrderId,
   type UserId,
 } from "./auth.sound.ts";
+import { clampInRange, isNonNeg, isRange, type NonNeg, type Range } from "./math.sound.ts";
 import { routeOrder, tagAdmin } from "./routing.sound.ts";
 
 export const DEFAULT_PREFIX: string = "DEFAULT";
@@ -313,6 +332,17 @@ export const sumTwoPositiveOk = boundary(
     return 0n;
   },
 );
+
+const boundedAddEns = (x: NonNeg, r: Range, res: bigint): boolean =>
+  r.min <= res && res <= r.max;
+
+export const boundedAdd: Refined<
+  (x: NonNeg, r: Range) => bigint,
+  typeof boundedAddEns
+> = boundary(
+  [Shape.refined(Shape.big, isNonNeg), Shape.refined(Shape.record({ min: Shape.big, max: Shape.big }), isRange)],
+  (x, r): bigint => clampInRange(x + 1n, r),
+);
 `,
 };
 
@@ -399,6 +429,9 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "ok", value: 10n }, { kind: "ok", value: 32n }] },
       { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "ok", value: 0n }, { kind: "ok", value: 32n }] },
       { mod: "api", v8Mod: () => apiMod, fn: "sumTwoPositiveOk", args: [{ kind: "err", message: "no" }, { kind: "ok", value: 32n }] },
+      { mod: "math", v8Mod: () => mathMod, fn: "clampInRange", args: [15n, { min: 0n, max: 10n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "boundedAdd", args: [4n, { min: 0n, max: 10n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "boundedAdd", args: [20n, { min: 0n, max: 10n }] },
     ];
 
     for (const c of cases) {

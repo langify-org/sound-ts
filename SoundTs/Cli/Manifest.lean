@@ -225,6 +225,7 @@ private def oblToJson (o : OblCheckResult) : OblReportJson := {
 private def oblDesc (o : OblReportJson) : String :=
   match o.kind, o.calleeMod, o.calleeName with
   | "callRequires", some cm, some cn => s!"callRequires {o.fnName} -> {cm}.{cn}"
+  | "refinement",   some cm, some cn => s!"refinement {o.fnName} -> {cm}.{cn}"
   | _, _, _ => s!"{o.kind} {o.fnName}"
 
 private def renderOblLine (o : OblReportJson) : String :=
@@ -283,16 +284,18 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
     let gates := (p.localWrapGates i).filterMap wrapGateToJson?
     let pbtRes := pbtResults.getD i.val
       { modIdx := i.val, grade := .proved, stratum := .platform, obligations := [] }
-    let contractJsons := cm.contracts.exportContracts.map fun (fnName, ⟨sig, ec⟩) =>
-      let pNames := placeholderParamNames sig.params.length
-      {
-        fnName  := fnName
-        sig     := sig.pretty
-        hasReq  := !ec.req.isLitTrue
-        hasEns  := !ec.ens.isLitTrue
-        reqExpr := prettyTerm pNames 0 ec.req
-        ensExpr := prettyTerm ("res" :: pNames) 0 ec.ens
-      }
+    let contractJsons := cm.contracts.exportContracts.filterMap fun (fnName, ⟨sig, ec⟩) =>
+      if ec.req.isLitTrue && ec.ens.isLitTrue then none
+      else
+        let pNames := placeholderParamNames sig.params.length
+        some {
+          fnName  := fnName
+          sig     := sig.pretty
+          hasReq  := !ec.req.isLitTrue
+          hasEns  := !ec.ens.isLitTrue
+          reqExpr := prettyTerm pNames 0 ec.req
+          ensExpr := prettyTerm ("res" :: pNames) 0 ec.ens
+        }
     let oblJsons := pbtRes.obligations.map oblToJson
     {
       modName     := sm.modName
