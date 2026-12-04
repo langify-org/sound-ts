@@ -19,12 +19,13 @@ import SoundTs.Model.Project
      full non-interference and bi-sealed ADT representation independence for every `Opaque` brand
      outside its declaring owner module.
   6. `VerifiedProject.evalDepEnv`, `VerifiedProject.eval_eq_denote_evalDepEnv`,
-     `VerifiedProject.resolveCalleeDepEnv?`, `VerifiedProject.crossCallHolds`,
+     `VerifiedProject.resolveCalleeDepEnv?`, `VerifiedProject.callOblEval`,
+     `VerifiedProject.callOblHolds`, `VerifiedProject.callOblHolds_of_resolve`,
      `verifiedProject_contracts_cert`, `verifiedProject_transitive_contracts_cert`,
      `verifiedProject_non_contracted_zero_obls`, `verifiedProject_contracts_gradedCert`,
      `verifiedProject_transitive_contracts_gradedCert`, `verifiedProject_graded_no_launder`,
      and `verifiedProject_graded_no_launder_external`:
-     non-vacuous linked contract certificates, cross-module `callRequires` semantics, and
+     non-vacuous linked contract certificates, unified `callRequires` semantics, and
      `[P]`/`[T]`/`[E]` trust-stratum non-laundering.
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
@@ -473,26 +474,54 @@ theorem verifiedProject_transitive_contracts_cert (p : VerifiedProject) (root : 
     (verifiedProject_contracts_cert p k).sound
       (fun f hf => hAll f (p.reachable_localFixedObls_in_transitive hReach hf))⟩
 
-/-- Resolve a `CrossCallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`
-    using `cobl.calleeModIdx`, verifying `calleeModIdx < p.numMods` and matching `impTys`. -/
-def VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) {callerImpTys : List (RTy tsPrimSig)}
-    (cobl : CrossCallObl p.pol callerImpTys) :
+/-- Resolve a `CallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`:
+    - `calleeDepIdx? = none`: same-module call inside module `i` (`p.evalDepEnv i`);
+    - `calleeDepIdx? = some k`: cross-module call to upstream module `k` (`p.evalDepEnv ⟨k, _⟩`). -/
+def VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
-  if hLt : cobl.calleeModIdx < p.numMods then
-    let calleeIdx : Fin p.numMods := ⟨cobl.calleeModIdx, hLt⟩
-    if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
-      some (hImp ▸ p.evalDepEnv calleeIdx)
-    else none
-  else none
+  let targetIdx? : Option (Fin p.numMods) :=
+    match cobl.calleeDepIdx? with
+    | none   => some i
+    | some k => if hLt : k < p.numMods then some ⟨k, hLt⟩ else none
+  match targetIdx? with
+  | none => none
+  | some calleeIdx =>
+      if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
+        some (hImp ▸ p.evalDepEnv calleeIdx)
+      else none
 
-/-- Project-linked validity of a cross-module `callRequires` obligation `cobl` in module `i`:
-    `cobl.calleeModIdx` resolves cleanly to `calleeDepEnv = p.evalDepEnv calleeIdx` and
-    `cobl.holdsAt` holds under `(p.evalDepEnv i, calleeDepEnv)`. -/
-def VerifiedProject.crossCallHolds (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys) : Prop :=
+/-- Project-linked single-input evaluator for a unified `CallObl` in module `i`:
+    delegates to `CallObl.evalAt` when `resolveCalleeDepEnv?` succeeds and returns `some false`
+    if callee dependency resolution fails. -/
+def VerifiedProject.callOblEval (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (paramEnv : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Option Bool :=
+  match p.resolveCalleeDepEnv? i cobl with
+  | some calleeDepEnv => cobl.evalAt (p.evalDepEnv i) calleeDepEnv paramEnv
+  | none              => some false
+
+/-- Project-linked validity of a unified `callRequires` obligation `cobl` in module `i`:
+    callee dependency resolves cleanly to `calleeDepEnv` and `cobl.holdsAt` holds under
+    `(p.evalDepEnv i, calleeDepEnv)`. -/
+def VerifiedProject.callOblHolds (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) : Prop :=
   ∃ calleeDepEnv,
-    p.resolveCalleeDepEnv? cobl = some calleeDepEnv ∧
+    p.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
     cobl.holdsAt (p.evalDepEnv i) calleeDepEnv
+
+theorem VerifiedProject.callOblHolds_of_resolve (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    {calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys}
+    (hRes : p.resolveCalleeDepEnv? i cobl = some calleeDepEnv) :
+    p.callOblHolds i cobl ↔ EvalHolds (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) := by
+  constructor
+  · rintro ⟨env', hRes', hHolds⟩
+    rw [hRes] at hRes'
+    cases Option.some.inj hRes'
+    exact (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mp hHolds
+  · intro hEval
+    exact ⟨calleeDepEnv, hRes, (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mpr hEval⟩
 
 /-- Any non-contracted module (`localObls = []`) emits zero local `FixedEnvObl`s. -/
 theorem verifiedProject_non_contracted_zero_obls (p : VerifiedProject) (i : Fin p.numMods)

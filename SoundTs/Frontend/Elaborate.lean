@@ -10,8 +10,8 @@ import SoundTs.Frontend.Ir
             (`brand owner mode` | `secret`), & type aliases in topological order with strict
             `seenTop` & single-companion hygiene.
   - Pass 2: Bidirectional elaboration (`checkExpr` / `synthExpr` / `checkStmts`) directly into
-            `Residual.Term tsPrimSig (projectPol brands)` with path-conditioned `ModObl`
-            extraction (`ensures` + `callRequires`) and machine-checked `ModContractInfo.SoundFor`
+            `Residual.Term tsPrimSig (projectPol brands)` with `ensures`-only `ModObl`s, unified
+            `CallObl` `callRequires` extraction, and machine-checked `ModContractInfo.SoundFor`
             proofs → `CheckedMod` → well-linked `ModuleDAG`.
 
   2-bit abstract type discipline:
@@ -298,13 +298,6 @@ private theorem lookup_memMoveToHead {a : RTy tsPrimSig} (va : SemTy (fun _ => U
       cases hm : memMoveToHead ps x with
       | here    => rw [hm] at ih; exact ih
       | there y => rw [hm] at ih; exact ih
-
-private def memInsertMid {τ : RTy tsPrimSig} :
-    ∀ (ps extra : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
-      Mem (sig := tsPrimSig) τ (ps ++ Γ) → Mem (sig := tsPrimSig) τ (ps ++ (extra ++ Γ))
-  | [],      extra, _, x        => memWeakenLeft extra x
-  | _ :: _,  _,     _, .here    => .here
-  | _ :: ps, extra, _, .there x => .there (memInsertMid ps extra x)
 
 private inductive LetChain (pol : BoundaryPolicy) (m : Mod) :
     List (RTy tsPrimSig) → List (RTy tsPrimSig) → Type where
@@ -607,27 +600,14 @@ private theorem LetChain.denote_closeSmart {pol : BoundaryPolicy} {m : Mod}
 
 /-! ## 4. Bidirectional Expression & Statement Elaborator with Path-Conditioned Obligations -/
 
-private structure CollectedObls (pol : BoundaryPolicy) (impTys : List (RTy tsPrimSig)) where
-  localObls     : List (ModObl pol impTys) := []
-  crossCallObls : List (CrossCallObl pol impTys) := []
-
-private def CollectedObls.append {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
-    (a b : CollectedObls pol impTys) : CollectedObls pol impTys :=
-  { localObls := a.localObls ++ b.localObls, crossCallObls := a.crossCallObls ++ b.crossCallObls }
-
-private inductive ContractOrigin (pol : BoundaryPolicy) (callerMod : Mod)
-    (callerImpTys : List (RTy tsPrimSig)) (sig : FnSig) where
-  | sameMod (req : Term tsPrimSig pol callerMod (sig.params.map DataTy.toRTy ++ callerImpTys) .bool)
-  | crossMod (calleeMod : Mod) (calleeModIdx : Nat) (calleeImpTys : List (RTy tsPrimSig))
-      (req : Term tsPrimSig pol calleeMod (sig.params.map DataTy.toRTy ++ calleeImpTys) .bool)
-
-private structure ContractInScope (pol : BoundaryPolicy) (m : Mod) (impTys : List (RTy tsPrimSig)) where
-  calleeMod  : Mod
-  calleeName : String
-  sig        : FnSig
-  hasReq     : Bool
-  hasEns     : Bool
-  origin     : ContractOrigin pol m impTys sig
+private structure ContractInScope (pol : BoundaryPolicy) where
+  calleeMod     : Mod
+  calleeDepIdx? : Option Nat
+  calleeName    : String
+  calleeImpTys  : List (RTy tsPrimSig)
+  sig           : FnSig
+  hasReq        : Bool
+  calleeReq     : Term tsPrimSig pol calleeMod (sig.params.map DataTy.toRTy ++ calleeImpTys) .bool
 
 private structure OblCtx (pol : BoundaryPolicy) (m : Mod)
     (impTys Γ_mod : List (RTy tsPrimSig)) where
@@ -635,7 +615,7 @@ private structure OblCtx (pol : BoundaryPolicy) (m : Mod)
   paramNames    : List String
   paramTys      : List DataTy
   lc            : LetChain pol m impTys Γ_mod
-  contractScope : List (String × ContractInScope pol m impTys)
+  contractScope : List (String × ContractInScope pol)
   emitCalls     : Bool := true
 
 private inductive ArgTerms (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig)) :
@@ -657,13 +637,6 @@ private def closeArgTerms {pol : BoundaryPolicy} {m : Mod}
     {ps : List DataTy} → ArgTerms pol m (extra ++ Γ_mod) ps → ArgTerms pol m (extra ++ impTys) ps
   | [],     .nil       => .nil
   | _ :: _, .cons a as => .cons (lc.closeSmart extra a) (closeArgTerms lc extra as)
-
-private def argTermsToPathFrame {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
-    {ps : List DataTy} → ArgTerms pol m Γ ps →
-    PathFrame tsPrimSig pol m Γ (ps.map DataTy.toRTy ++ Γ)
-  | [],      .nil       => .nil
-  | _ :: ps, .cons a as =>
-      (argTermsToPathFrame as).append (.bindLet (weakenLeftTerm (ps.map DataTy.toRTy) a) .nil)
 
 private def argTermsToTuple {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
     {ps : List DataTy} → ArgTerms pol m Γ ps → Term tsPrimSig pol m Γ (paramsTupleRTy ps)
@@ -771,16 +744,16 @@ private def elabNarrowBranch {pol : BoundaryPolicy} {m : Mod}
     (octx : OblCtx pol m impTys Γ_mod)
     (pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     (ctx : Ctx (extra ++ Γ_mod)) (cond : RawExpr)
-    (elabCond : ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) .bool × CollectedObls pol impTys))
+    (elabCond : ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) .bool × List (CallObl pol impTys)))
     (elabThn : ∀ {extra'},
       PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (extra' ++ Γ_mod) →
-      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × CollectedObls pol impTys))
+      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × List (CallObl pol impTys)))
     (elabEls : ∀ {extra'},
       PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (extra' ++ Γ_mod) →
-      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × CollectedObls pol impTys)) :
-    ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) τ × CollectedObls pol impTys) := do
+      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × List (CallObl pol impTys))) :
+    ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) τ × List (CallObl pol impTys)) := do
   match findUndefNarrow ctx cond with
   | some ⟨vName, base, isEqUndef, mem⟩ =>
       let scrutC := octx.lc.closeSmart extra (.var mem)
@@ -791,17 +764,17 @@ private def elabNarrowBranch {pol : BoundaryPolicy} {m : Mod}
       if isEqUndef then
         let (elsT, elsObs) ← elabEls pfVal ctxVal
         let (thnT, thnObs) ← elabThn pfUndef ctxUndef
-        pure (.caseSum (.var mem) elsT thnT, elsObs.append thnObs)
+        pure (.caseSum (.var mem) elsT thnT, elsObs ++ thnObs)
       else
         let (thnT, thnObs) ← elabThn pfVal ctxVal
         let (elsT, elsObs) ← elabEls pfUndef ctxUndef
-        pure (.caseSum (.var mem) thnT elsT, thnObs.append elsObs)
+        pure (.caseSum (.var mem) thnT elsT, thnObs ++ elsObs)
   | none =>
       let (condT, condObs) ← elabCond
       let condC := octx.lc.closeSmart extra condT
       let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
       let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
-      pure (.ite condT thnT elsT, (condObs.append thnObs).append elsObs)
+      pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
 
 private def bigArithOp? : String → Option (TsOp2 .big .big .big)
   | "-" => some .bigSub
@@ -836,15 +809,15 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod)) :
       (raw : RawExpr) →
       ElabM ((Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) d.toRTy) ×
-        CollectedObls (projectPol brands) impTys)
-    | .strLit s _   => pure (⟨.plain .str,  .lit (.str s)⟩, {})
-    | .bigLit n _   => pure (⟨.plain .big,  .lit (.big n)⟩, {})
-    | .boolLit b _  => pure (⟨.plain .bool, .litBool b⟩, {})
+        List (CallObl (projectPol brands) impTys))
+    | .strLit s _   => pure (⟨.plain .str,  .lit (.str s)⟩, [])
+    | .bigLit n _   => pure (⟨.plain .big,  .lit (.big n)⟩, [])
+    | .boolLit b _  => pure (⟨.plain .bool, .litBool b⟩, [])
     | .undefLit sp  =>
         fail env.fp "E_UNDEF_NEEDS_TYPE" "'undefined' requires an expected 'T | undefined' type." sp
     | .var name sp  =>
         match ctx.lookup name with
-        | some ⟨.val d, mem⟩ => pure (⟨d, .var mem⟩, {})
+        | some ⟨.val d, mem⟩ => pure (⟨d, .var mem⟩, [])
         | some ⟨.fn _, _⟩ =>
             fail env.fp "E_FIRST_ORDER" s!"Function '{name}' is first-order and cannot be used as a value." sp
         | _ => fail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
@@ -861,14 +834,14 @@ mutual
         let (t, obs) ← elabNarrowBranch octx pf ctx l
           (checkExpr env octx pf ctx (.plain .bool) l)
           (fun pf' ctx' => checkExpr env octx pf' ctx' (.plain .bool) r)
-          (fun _ _ => pure (.litBool false, {}))
+          (fun _ _ => pure (.litBool false, []))
         pure (⟨.plain .bool, t⟩, obs)
     | .bin "||" l r _ => do
         have := rawExpr_sizeOf_pos l
         have := rawExpr_sizeOf_pos r
         let (t, obs) ← elabNarrowBranch octx pf ctx l
           (checkExpr env octx pf ctx (.plain .bool) l)
-          (fun _ _ => pure (.litBool true, {}))
+          (fun _ _ => pure (.litBool true, []))
           (fun pf' ctx' => checkExpr env octx pf' ctx' (.plain .bool) r)
         pure (⟨.plain .bool, t⟩, obs)
     | .bin "+" l r sp => do
@@ -879,10 +852,10 @@ mutual
             match unwrapTransparent b lt with
             | ⟨.str, ls⟩ =>
                 let (rs, rObs) ← checkExpr env octx pf ctx (.plain .str) r
-                pure (⟨.plain .str, .prim2 .strConcat ls rs⟩, lObs.append rObs)
+                pure (⟨.plain .str, .prim2 .strConcat ls rs⟩, lObs ++ rObs)
             | ⟨.big, lb⟩ =>
                 let (rb, rObs) ← checkExpr env octx pf ctx (.plain .big) r
-                pure (⟨.plain .big, .prim2 .bigAdd lb rb⟩, lObs.append rObs)
+                pure (⟨.plain .big, .prim2 .bigAdd lb rb⟩, lObs ++ rObs)
             | ⟨other, _⟩ =>
                 fail env.fp "E_TYPE_MISMATCH" s!"Operator '+' requires string or bigint, got '{other.pretty}'." sp
     | .bin "===" (.undefLit _) e sp | .bin "===" e (.undefLit _) sp =>
@@ -895,11 +868,11 @@ mutual
         if let some aop := bigArithOp? op then do
           let (lt, lObs) ← checkExpr env octx pf ctx (.plain .big) l
           let (rt, rObs) ← checkExpr env octx pf ctx (.plain .big) r
-          pure (⟨.plain .big, .prim2 aop lt rt⟩, lObs.append rObs)
+          pure (⟨.plain .big, .prim2 aop lt rt⟩, lObs ++ rObs)
         else if let some (cop, flip) := bigCmpOp? op then do
           let (lt, lObs) ← checkExpr env octx pf ctx (.plain .big) l
           let (rt, rObs) ← checkExpr env octx pf ctx (.plain .big) r
-          pure (⟨.plain .bool, if flip then .pred2 cop rt lt else .pred2 cop lt rt⟩, lObs.append rObs)
+          pure (⟨.plain .bool, if flip then .pred2 cop rt lt else .pred2 cop lt rt⟩, lObs ++ rObs)
         else fail env.fp "E_UNSUPPORTED_OP" s!"Unsupported binary operator '{op}'." sp
     | .obj fs sp => do
         let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp fs sp
@@ -928,58 +901,36 @@ mutual
         | some ⟨.fn sig, mem⟩ => do
             let (argTerms, argObs) ← checkArgTerms env octx pf ctx sig.params args sp
             let res := applyArgTerms (.var mem) argTerms
-            let callObs : CollectedObls (projectPol brands) impTys ←
+            let callObs : List (CallObl (projectPol brands) impTys) ←
               if octx.emitCalls then
                 match lookupAssoc octx.contractScope fnName with
                 | some cis =>
                     if cis.hasReq then
                       if hSig : cis.sig = sig then
                         let closedArgs := closeArgTerms octx.lc extra (hSig ▸ argTerms)
-                        match cis.origin with
-                        | .sameMod reqTerm =>
-                            let argFrame := argTermsToPathFrame closedArgs
-                            let checkTerm := reqTerm.rename
-                              (fun x => memInsertMid (cis.sig.params.map DataTy.toRTy) extra x)
-                            let mobl : ModObl (projectPol brands) impTys := {
-                              kind          := .callRequires octx.fnName cis.calleeMod cis.calleeName
-                              fnName        := octx.fnName
-                              paramNames    := octx.paramNames
-                              paramTys      := octx.paramTys
-                              obl           := {
-                                m      := env.modName
-                                paramΓ := octx.paramTys.map DataTy.toRTy
-                                gateΓ  := cis.sig.params.map DataTy.toRTy ++ (extra ++ impTys)
-                                path   := pf.append argFrame
-                                check  := checkTerm
-                              }
-                              hParamΓ       := rfl
-                              calleeDepIdx? := none
-                            }
-                            pure { localObls := [mobl] }
-                        | .crossMod calleeMod calleeModIdx calleeImpTys calleeReq =>
-                            let cobl : CrossCallObl (projectPol brands) impTys := {
-                              callerMod    := env.modName
-                              fnName       := octx.fnName
-                              paramNames   := octx.paramNames
-                              paramTys     := octx.paramTys
-                              gateΓ        := extra ++ impTys
-                              path         := pf
-                              calleeMod    := calleeMod
-                              calleeModIdx := calleeModIdx
-                              calleeName   := cis.calleeName
-                              calleeParams := cis.sig.params
-                              calleeImpTys := calleeImpTys
-                              argsTerm     := argTermsToTuple closedArgs
-                              calleeReq    := calleeReq
-                            }
-                            pure { crossCallObls := [cobl] }
+                        let cobl : CallObl (projectPol brands) impTys := {
+                          callerMod     := env.modName
+                          fnName        := octx.fnName
+                          paramNames    := octx.paramNames
+                          paramTys      := octx.paramTys
+                          gateΓ         := extra ++ impTys
+                          path          := pf
+                          calleeMod     := cis.calleeMod
+                          calleeDepIdx? := cis.calleeDepIdx?
+                          calleeName    := cis.calleeName
+                          calleeParams  := cis.sig.params
+                          calleeImpTys  := cis.calleeImpTys
+                          argsTerm      := argTermsToTuple closedArgs
+                          calleeReq     := cis.calleeReq
+                        }
+                        pure [cobl]
                       else
                         fail env.fp "E_CONTRACT_SIG_MISMATCH"
                           s!"Internal contract signature mismatch for '{fnName}'." sp
-                    else pure {}
-                | none => pure {}
-              else pure {}
-            pure (⟨sig.ret, res⟩, argObs.append callObs)
+                    else pure []
+                | none => pure []
+              else pure []
+            pure (⟨sig.ret, res⟩, argObs ++ callObs)
         | some ⟨.val d, _⟩ =>
             fail env.fp "E_NOT_CALLABLE" s!"Value '{fnName}' of type '{d.pretty}' is not callable." sp
         | _ => fail env.fp "E_UNKNOWN_FN" s!"Unknown function '{fnName}'." sp
@@ -1027,7 +978,7 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod))
       (e : RawExpr) (isEq : Bool) (sp : Span) :
       ElabM ((Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) d.toRTy) ×
-        CollectedObls (projectPol brands) impTys) := do
+        List (CallObl (projectPol brands) impTys)) := do
     let (⟨d, t⟩, obs) ← synthExpr env octx pf ctx e
     match d, t with
     | ⟨true, _⟩, t =>
@@ -1045,7 +996,7 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod))
       (l r : RawExpr) (negate : Bool) (sp : Span) :
       ElabM ((Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) d.toRTy) ×
-        CollectedObls (projectPol brands) impTys) := do
+        List (CallObl (projectPol brands) impTys)) := do
     have := rawExpr_sizeOf_pos l
     have := rawExpr_sizeOf_pos r
     let (⟨dl, lt⟩, lObs) ← synthExpr env octx pf ctx l
@@ -1066,7 +1017,7 @@ mutual
           | ⟨other, _⟩ =>
               fail env.fp "E_TYPE_MISMATCH" s!"Equality only supported on string, bigint, boolean; got '{other.pretty}'." sp
         let res := if negate then .ite eqTerm (.litBool false) (.litBool true) else eqTerm
-        pure (⟨.plain .bool, res⟩, lObs.append rObs)
+        pure (⟨.plain .bool, res⟩, lObs ++ rObs)
   termination_by (sizeOf l + sizeOf r, 1)
 
   private def checkIte {brands : List BrandMeta}
@@ -1078,7 +1029,7 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod))
       (expected : DataTy) (c t e : RawExpr) :
       ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) expected.toRTy ×
-        CollectedObls (projectPol brands) impTys) :=
+        List (CallObl (projectPol brands) impTys)) :=
     have := rawExpr_sizeOf_pos c
     have := rawExpr_sizeOf_pos t
     have := rawExpr_sizeOf_pos e
@@ -1098,12 +1049,12 @@ mutual
       (rawFs : List (String × RawExpr)) →
       ElabM ((Σ fs : List (String × Bool × BaseTy),
         Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (fieldsToRTy fs)) ×
-        CollectedObls (projectPol brands) impTys)
-    | [] => pure (⟨[], .lit .unit⟩, {})
+        List (CallObl (projectPol brands) impTys))
+    | [] => pure (⟨[], .lit .unit⟩, [])
     | (k, rawE) :: rest => do
         let (⟨d, t⟩, obs1) ← synthExpr env octx pf ctx rawE
         let (⟨fs', t'⟩, obs2) ← synthRecordFields env octx pf ctx rest
-        pure (⟨(k, d.opt, d.base) :: fs', .pair t t'⟩, obs1.append obs2)
+        pure (⟨(k, d.opt, d.base) :: fs', .pair t t'⟩, obs1 ++ obs2)
   termination_by rawFs => (sizeOf rawFs, 0)
 
   private def checkExpr {brands : List BrandMeta}
@@ -1115,10 +1066,10 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod))
       (expected : DataTy) (raw : RawExpr) :
       ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) expected.toRTy ×
-        CollectedObls (projectPol brands) impTys) :=
+        List (CallObl (projectPol brands) impTys)) :=
     match expected, raw with
     | ⟨true, _⟩, .undefLit _ =>
-        pure (.inr (.litBool false), {})
+        pure (.inr (.litBool false), [])
     | ⟨opt, .record expFs⟩, .obj rawFs sp => do
         let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp rawFs sp
         if sorted.map (·.1) != expFs.map (·.1) then
@@ -1156,12 +1107,12 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod)) :
       (expFs : List (String × Bool × BaseTy)) → (rawFs : List (String × RawExpr)) → Span →
       ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (fieldsToRTy expFs) ×
-        CollectedObls (projectPol brands) impTys)
-    | [], [], _ => pure (.lit .unit, {})
+        List (CallObl (projectPol brands) impTys))
+    | [], [], _ => pure (.lit .unit, [])
     | (_, opt, b) :: restE, (_, rawE) :: restR, sp => do
         let (v, obs1) ← checkExpr env octx pf ctx ⟨opt, b⟩ rawE
         let (r, obs2) ← checkRecordFields env octx pf ctx restE restR sp
-        pure (.pair v r, obs1.append obs2)
+        pure (.pair v r, obs1 ++ obs2)
     | _, _, sp => fail env.fp "E_FIELD_MISMATCH" "Record field count mismatch." sp
   termination_by _ rawFs _ => (sizeOf rawFs, 0)
 
@@ -1174,12 +1125,12 @@ mutual
       (ctx : Ctx (extra ++ Γ_mod)) :
       (ps : List DataTy) → (args : List RawExpr) → Span →
       ElabM (ArgTerms (projectPol brands) env.modName (extra ++ Γ_mod) ps ×
-        CollectedObls (projectPol brands) impTys)
-    | [], [], _ => pure (.nil, {})
+        List (CallObl (projectPol brands) impTys))
+    | [], [], _ => pure (.nil, [])
     | p :: ps, a :: rest, sp => do
         let (aT, aObs) ← checkExpr env octx pf ctx p a
         let (restT, restObs) ← checkArgTerms env octx pf ctx ps rest sp
-        pure (.cons aT restT, aObs.append restObs)
+        pure (.cons aT restT, aObs ++ restObs)
     | ps, args, sp =>
         fail env.fp "E_ARITY_MISMATCH" s!"Expected {ps.length} argument(s), got {args.length}." sp
   termination_by _ args _ => (sizeOf args, 0)
@@ -1194,7 +1145,7 @@ private def checkStmts {brands : List BrandMeta}
     (ctx : Ctx (extra ++ Γ_mod))
     (ret : DataTy) (stmts : List RawStmt) (spFallback : Span) :
     ElabM (Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) ret.toRTy ×
-      CollectedObls (projectPol brands) impTys) :=
+      List (CallObl (projectPol brands) impTys)) :=
   match stmts with
   | [] => fail env.fp "E_MISSING_RETURN" "Control path reaches end of block without returning." spFallback
   | [.ret expr _] => checkExpr env octx pf ctx ret expr
@@ -1211,7 +1162,7 @@ private def checkStmts {brands : List BrandMeta}
       let pfNext := pf.append (.bindLet rhsC .nil)
       let ctxNext : Ctx ((d.toRTy :: extra) ++ Γ_mod) := .cons name (.val d) ctx
       let (body, restObs) ← checkStmts env octx pfNext ctxNext ret rest sp
-      pure (termLetIn rhs body, initObs.append restObs)
+      pure (termLetIn rhs body, initObs ++ restObs)
   | .ifStmt cond thn els sp :: rest => do
       if !els.isEmpty && !rest.isEmpty then
         fail env.fp "E_TRAILING_STMT"
@@ -1258,12 +1209,12 @@ private def checkContractClauseParams (fp fnName clauseLabel : String)
 private def elabRequiresClause {brands : List BrandMeta} {impTys Γ_mod : List (RTy tsPrimSig)}
     (env : ElabEnv brands) (ctx : Ctx Γ_mod)
     (lc : LetChain (projectPol brands) env.modName impTys Γ_mod)
-    (contractScope : List (String × ContractInScope (projectPol brands) env.modName impTys))
+    (contractScope : List (String × ContractInScope (projectPol brands)))
     (fnName : String) (sig : FnSig) (spec : RawContractSpec) :
     ElabM (Term tsPrimSig (projectPol brands) env.modName (sig.params.map DataTy.toRTy ++ impTys) .bool ×
-      CollectedObls (projectPol brands) impTys) := do
+      List (CallObl (projectPol brands) impTys)) := do
   match spec.requires? with
-  | none => pure (.litBool true, {})
+  | none => pure (.litBool true, [])
   | some reqClause => do
       if let some rawRet := reqClause.retTy? then
         let rTy ← resolveRawType env.fp env.typeEnv reqClause.span rawRet
@@ -1284,15 +1235,15 @@ private def elabRequiresClause {brands : List BrandMeta} {impTys Γ_mod : List (
 private def elabEnsuresClause {brands : List BrandMeta} {impTys Γ_mod : List (RTy tsPrimSig)}
     (env : ElabEnv brands) (ctx : Ctx Γ_mod)
     (lc : LetChain (projectPol brands) env.modName impTys Γ_mod)
-    (contractScope : List (String × ContractInScope (projectPol brands) env.modName impTys))
+    (contractScope : List (String × ContractInScope (projectPol brands)))
     (fnName : String) (sig : FnSig) (spec : RawContractSpec)
     (reqClosed : Term tsPrimSig (projectPol brands) env.modName (sig.params.map DataTy.toRTy ++ impTys) .bool)
     (fnBodyClosed : Term tsPrimSig (projectPol brands) env.modName (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy) :
     ElabM (Term tsPrimSig (projectPol brands) env.modName
         (sig.ret.toRTy :: (sig.params.map DataTy.toRTy ++ impTys)) .bool ×
-      CollectedObls (projectPol brands) impTys) := do
+      List (CallObl (projectPol brands) impTys)) := do
   match spec.ensures? with
-  | none => pure (.litBool true, {})
+  | none => pure (.litBool true, [])
   | some ensClause => do
       if let some rawRet := ensClause.retTy? then
         let rTy ← resolveRawType env.fp env.typeEnv ensClause.span rawRet
@@ -1509,7 +1460,7 @@ private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
   body            : Term tsPrimSig pol m Γ (exportsToRTy exports)
   exportContracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig)
   localObls       : List (ModObl pol impTys)
-  crossCallObls   : List (CrossCallObl pol impTys)
+  callObls        : List (CallObl pol impTys)
   hSound          : ∀ (depEnv : SemEnv (fun _ => Unit) impTys),
     AllHold (fun mobl => mobl.obl.holdsAt (fun _ => Unit) depEnv) localObls →
     ∀ (name : String) (sig : FnSig) (ec : ExportContract pol m impTys sig),
@@ -1533,17 +1484,18 @@ private structure FnContractPack (pol : BoundaryPolicy) (m : Mod)
     (impTys Γ : List (RTy tsPrimSig)) (lc : LetChain pol m impTys Γ)
     (sig : FnSig) (fnT : Term tsPrimSig pol m Γ sig.toRTy) where
   ec?       : Option (ExportContract pol m impTys sig)
-  obs       : CollectedObls pol impTys
-  nextScope : List (String × ContractInScope pol m impTys)
+  localObls : List (ModObl pol impTys)
+  callObls  : List (CallObl pol impTys)
+  nextScope : List (String × ContractInScope pol)
   hEcSat    : ∀ (depEnv : SemEnv (fun _ => Unit) impTys),
-    AllHold (fun mobl => mobl.obl.holdsAt (fun _ => Unit) depEnv) obs.localObls →
+    AllHold (fun mobl => mobl.obl.holdsAt (fun _ => Unit) depEnv) localObls →
     ∀ ec, ec? = some ec →
       ec.satisfiedAt depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
 
 private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig)}
     (env : ElabEnv brands) (ctx : Ctx Γ)
     (lc : LetChain (projectPol brands) env.modName impTys Γ)
-    (contractScope : List (String × ContractInScope (projectPol brands) env.modName impTys)) :
+    (contractScope : List (String × ContractInScope (projectPol brands))) :
     List RawDecl →
     ElabM (DeclsElabRes (projectPol brands) env.modName impTys Γ lc)
   | [] => pure {
@@ -1551,7 +1503,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       body := .lit .unit
       exportContracts := []
       localObls := []
-      crossCallObls := []
+      callObls := []
       hSound := fun _ _ _ _ _ hMem => by cases hMem
     }
   | decl :: rest =>
@@ -1575,27 +1527,22 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               exports := (name, .val d) :: tailRes.exports
               body := termLetIn rhs (.pair (.var .here) tailRes.body)
               exportContracts := tailRes.exportContracts
-              localObls := initObs.localObls ++ tailRes.localObls
-              crossCallObls := initObs.crossCallObls ++ tailRes.crossCallObls
+              localObls := tailRes.localObls
+              callObls := initObs ++ tailRes.callObls
               hSound := fun depEnv hAll target sig ec hMem f hProj => by
                 dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                 split at hProj
                 · cases hProj
-                · exact tailRes.hSound depEnv
-                    (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
-                    target sig ec hMem f hProj
+                · exact tailRes.hSound depEnv hAll target sig ec hMem f hProj
             }
           else
             pure {
               exports := tailRes.exports
               body := termLetIn rhs tailRes.body
               exportContracts := tailRes.exportContracts
-              localObls := initObs.localObls ++ tailRes.localObls
-              crossCallObls := initObs.crossCallObls ++ tailRes.crossCallObls
-              hSound := fun depEnv hAll target sig ec hMem f hProj =>
-                tailRes.hSound depEnv
-                  (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
-                  target sig ec hMem f hProj
+              localObls := tailRes.localObls
+              callObls := initObs ++ tailRes.callObls
+              hSound := tailRes.hSound
             }
       | .fnDecl exported isBoundary name rawParams rawRet body sp contract? => do
           checkFreshBind env ctx name sp
@@ -1609,7 +1556,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             lc := lc, contractScope := contractScope, emitCalls := true
           }
           let (reqClosed, reqObs) ← match contract? with
-            | none => pure (.litBool true, {})
+            | none => pure (.litBool true, [])
             | some spec => elabRequiresClause env ctx lc contractScope name sig spec
           let initPf : PathFrame tsPrimSig (projectPol brands) env.modName
               (sig.params.map DataTy.toRTy ++ impTys) (sig.params.map DataTy.toRTy ++ impTys) :=
@@ -1622,7 +1569,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             | none =>
                 pure {
                   ec?       := none
-                  obs       := bodyObs
+                  localObls := []
+                  callObls  := bodyObs
                   nextScope := contractScope
                   hEcSat    := fun _ _ _ h => by cases h
                 }
@@ -1632,24 +1580,21 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   req := reqClosed
                   ens := ensClosed
                 }
-                let callObs := reqObs.append (bodyObs.append ensObs)
-                let firstUpstream? : Option (Nat × String) :=
-                  match callObs.crossCallObls with
-                  | c :: _ => some (c.calleeModIdx, c.calleeName)
-                  | []     => callObs.localObls.findSome? (·.calleeDepIdx?)
-                let ensObl := ModContractInfo.ensuresOblFor name paramNames ec fnBodyClosed firstUpstream?
-                let allLocal := if ec.ens.isLitTrue then callObs.localObls else ensObl :: callObs.localObls
-                let cis : ContractInScope (projectPol brands) env.modName impTys := {
-                  calleeMod  := env.modName
-                  calleeName := name
-                  sig        := sig
-                  hasReq     := !ec.req.isLitTrue
-                  hasEns     := !ec.ens.isLitTrue
-                  origin     := .sameMod ec.req
+                let ensObl := ModContractInfo.ensuresOblFor name paramNames ec fnBodyClosed
+                let allLocal := if ec.ens.isLitTrue then [] else [ensObl]
+                let cis : ContractInScope (projectPol brands) := {
+                  calleeMod     := env.modName
+                  calleeDepIdx? := none
+                  calleeName    := name
+                  calleeImpTys  := impTys
+                  sig           := sig
+                  hasReq        := !ec.req.isLitTrue
+                  calleeReq     := ec.req
                 }
                 pure {
                   ec?       := some ec
-                  obs       := { localObls := allLocal, crossCallObls := callObs.crossCallObls }
+                  localObls := allLocal
+                  callObls  := reqObs ++ bodyObs ++ ensObs
                   nextScope := (name, cis) :: contractScope
                   hEcSat    := fun depEnv hAll ec' hEq => by
                     cases Option.some.inj hEq
@@ -1659,7 +1604,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                     · have hOblMem : ensObl ∈ allLocal := by simp [allLocal, hTriv]
                       have hHolds := hAll ensObl hOblMem
                       exact (ModContractInfo.ensuresOblFor_holdsAt_iff name paramNames ec fnBodyClosed
-                        firstUpstream? depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
+                        depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
                         (fun γ => by
                           rw [evalAppEnv_denote_mkLams sig.params fnBodyRaw γ (lc.evalEnv depEnv)]
                           exact (lc.denote_closeSmart (sig.params.map DataTy.toRTy) fnBodyRaw γ depEnv).symm)).mp hHolds
@@ -1679,8 +1624,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                 exports := (name, .fn sig) :: tailRes.exports
                 body := termLetIn fnT (.pair (.var .here) tailRes.body)
                 exportContracts := newContracts
-                localObls := pack.obs.localObls ++ tailRes.localObls
-                crossCallObls := pack.obs.crossCallObls ++ tailRes.crossCallObls
+                localObls := pack.localObls ++ tailRes.localObls
+                callObls := pack.callObls ++ tailRes.callObls
                 hSound := fun depEnv hAll target sig' ec' hMem f hProj => by
                   dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                   split at hProj
@@ -1726,8 +1671,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               exports := tailRes.exports
               body := termLetIn fnT tailRes.body
               exportContracts := tailRes.exportContracts
-              localObls := pack.obs.localObls ++ tailRes.localObls
-              crossCallObls := pack.obs.crossCallObls ++ tailRes.crossCallObls
+              localObls := pack.localObls ++ tailRes.localObls
+              callObls := pack.callObls ++ tailRes.callObls
               hSound := fun depEnv hAll target sig' ec' hMem f hProj =>
                 tailRes.hSound depEnv
                   (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
@@ -1738,10 +1683,9 @@ private structure DepModInfo (pol : BoundaryPolicy) where
   modIdx : Nat
   cm     : CheckedMod pol
 
-private def lookupImportedContract {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
-    (fp : String) (sp : Span)
-    (callerMod : Mod) (dep : DepModInfo pol) (importedName : String) (sig : FnSig) :
-    ElabM (Option (ContractInScope pol callerMod impTys)) :=
+private def lookupImportedContract {pol : BoundaryPolicy}
+    (fp : String) (sp : Span) (dep : DepModInfo pol) (importedName : String) (sig : FnSig) :
+    ElabM (Option (ContractInScope pol)) :=
   match dep.cm.contracts.exportContracts.find? (fun p => p.1 == importedName) with
   | none => pure none
   | some (_, ⟨depSig, depEc⟩) =>
@@ -1750,12 +1694,13 @@ private def lookupImportedContract {pol : BoundaryPolicy} {impTys : List (RTy ts
         let reqTerm : Term tsPrimSig pol dep.cm.surface.modName (sig.params.map DataTy.toRTy ++ depImpTys) .bool :=
           hSig ▸ depEc.req
         pure (some {
-          calleeMod  := dep.cm.surface.modName
-          calleeName := importedName
-          sig        := sig
-          hasReq     := !depEc.req.isLitTrue
-          hasEns     := !depEc.ens.isLitTrue
-          origin     := .crossMod dep.cm.surface.modName dep.modIdx depImpTys reqTerm
+          calleeMod     := dep.cm.surface.modName
+          calleeDepIdx? := some dep.modIdx
+          calleeName    := importedName
+          calleeImpTys  := depImpTys
+          sig           := sig
+          hasReq        := !depEc.req.isLitTrue
+          calleeReq     := reqTerm
         })
       else
         fail fp "E_CONTRACT_SIG_MISMATCH"
@@ -1766,7 +1711,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
     (depInfos : List (DepModInfo (projectPol brands)))
     (ctx : Ctx Γ)
     (lc : LetChain (projectPol brands) env.modName impTys Γ)
-    (contractScope : List (String × ContractInScope (projectPol brands) env.modName impTys))
+    (contractScope : List (String × ContractInScope (projectPol brands)))
     (remDecls : List RawDecl) :
     List (Mod × String × String × Span) →
     ElabM (DeclsElabRes (projectPol brands) env.modName impTys Γ lc)
@@ -1786,14 +1731,14 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                     body := termLetIn rhs tailRes.body
                     exportContracts := tailRes.exportContracts
                     localObls := tailRes.localObls
-                    crossCallObls := tailRes.crossCallObls
+                    callObls := tailRes.callObls
                     hSound := tailRes.hSound
                   }
               | .fn f, rhs =>
                   let depInfo ← match depInfos.find? (fun d => d.cm.surface.modName == depMod) with
                     | some d => pure d
                     | none => fail env.fp "E_UNKNOWN_MOD" s!"Missing dependency metadata for '{depMod}'." sp
-                  let nextScope ← match (← lookupImportedContract (impTys := impTys) env.fp sp env.modName depInfo imported f) with
+                  let nextScope ← match (← lookupImportedContract env.fp sp depInfo imported f) with
                     | some cis => pure ((localName, cis) :: contractScope)
                     | none     => pure contractScope
                   let lc' : LetChain (projectPol brands) env.modName impTys (f.toRTy :: Γ) := .bind lc rhs
@@ -1803,7 +1748,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                     body := termLetIn rhs tailRes.body
                     exportContracts := tailRes.exportContracts
                     localObls := tailRes.localObls
-                    crossCallObls := tailRes.crossCallObls
+                    callObls := tailRes.callObls
                     hSound := tailRes.hSound
                   }
           | none =>
@@ -1848,7 +1793,7 @@ private def elabModule {brands : List BrandMeta}
   let contracts : ModContractInfo (projectPol brands) surface impTys := {
     exportContracts := res.exportContracts
     localObls       := res.localObls
-    crossCallObls   := res.crossCallObls
+    callObls        := res.callObls
   }
   pure {
     surface    := surface

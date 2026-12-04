@@ -8,18 +8,17 @@ import SoundTs.Model.Types
   and `SoundTs.Model.Types`; `Types.lean` MUST NOT import `Contract.lean` so contracts remain
   completely erasure-invisible to `Types.toRTy` and intensional 2-bit abstract types):
 
-  - `ContractOblKind`: classifies `ensures` (postcondition) vs `callRequires` (call-site
-    contract-discipline blame check over total semantics) obligations.
   - `ExportContract`: syntactic `req` / `ens` pair in `Residual.Term` over `params ++ impTys`
     and semantic satisfaction `ExportContract.satisfiedAt`, linked to `Residual.FnContract`
     and `Residual.ScopedObl.ofFnBody`.
-  - `ModObl`: same-module obligation wrapping `Residual.ScopedObl` with parameter metadata and
-    optional upstream callee reference (`calleeDepIdx?`) for Abstract-mode witness mutation.
-  - `CrossCallObl`: cross-module `callRequires` obligation evaluating caller path/arguments in
+  - `ModObl`: `ensures`-only postcondition obligation wrapping `Residual.ScopedObl` with
+    parameter metadata (1-to-1 with `ModContractInfo.SoundFor`).
+  - `CallObl`: unified `callRequires` obligation covering BOTH same-module (`calleeDepIdx? = none`)
+    and cross-module (`calleeDepIdx? = some k`) call sites, evaluating caller path/arguments in
     `callerMod` and callee `requires` natively in `calleeMod` (with `calleeMod`'s own `impTys`
-    and `BoundaryPolicy` permissions).
+    and `BoundaryPolicy` permissions) via `CallObl.evalAt`.
   - `ModContractInfo`: parallel per-module contract table (`exportContracts`, `localObls`,
-    `crossCallObls`), semantic postcondition predicate `allExportContractsHold`, soundness
+    `callObls`), semantic postcondition predicate `allExportContractsHold`, soundness
     predicate `SoundFor`, and proof-carrying hooks (`ensuresOblFor`, `ensuresLinked`).
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
@@ -47,17 +46,7 @@ private theorem eq_rec_symm_cancel {α : Sort u} {P : α → Sort v} {a b : α} 
     h ▸ (h.symm ▸ x) = x := by
   cases h; rfl
 
-/-! ## 2. Contract Obligation Kinds & Export Contracts -/
-
-/-- Classifies contract obligations:
-    - `ensures`: function postcondition (`req → ens`), proven by `ModContractInfo.SoundFor`.
-    - `callRequires`: call-site contract-discipline obligation (blame check) over total semantics,
-      checked independently of `allExportContractsHold` so caller precondition violations are
-      blamed at the call site even though `Residual.denote` is total. -/
-inductive ContractOblKind where
-  | ensures (fnName : String)
-  | callRequires (callerName calleeMod calleeName : String)
-  deriving DecidableEq, Repr
+/-! ## 2. Export Contracts -/
 
 /-- Syntactic precondition/postcondition contract attached to an exported function of signature `sig`
     inside module `m` with linked import context `impTys`. -/
@@ -183,7 +172,7 @@ theorem ExportContract.ofFnContract_ensuresObl_holdsAt_iff {pol : BoundaryPolicy
   rw [ExportContract.ofFnContract_satisfiedAt_iff, eq_rec_symm_cancel]
   exact ScopedObl.ofFnBody_holdsAt_iff c body depEnv
 
-/-! ## 3. Module-Scoped & Cross-Module Obligations (`ModObl`, `CrossCallObl`) & `ModContractInfo` -/
+/-! ## 3. Module `ensures` (`ModObl`), Unified `callRequires` (`CallObl`) & `ModContractInfo` -/
 
 /-- Convert a right-nested argument tuple of type `SemTy _ (paramsTupleRTy ps)` into an
     argument telescope `SemEnv _ (ps.map DataTy.toRTy)`. -/
@@ -193,16 +182,14 @@ def tupleToEnv :
   | [],      ()      => ()
   | _ :: ps, (a, rs) => (a, tupleToEnv ps rs)
 
-/-- Module-scoped contract obligation packaging `Residual.ScopedObl` with human-readable metadata
-    and an optional upstream callee dependency reference (`calleeDepIdx?`) for Abstract-mode PBT. -/
+/-- Module-scoped `ensures` postcondition obligation packaging `Residual.ScopedObl` with
+    human-readable parameter metadata (1-to-1 with `ModContractInfo.SoundFor`). -/
 structure ModObl (pol : BoundaryPolicy) (impTys : List (RTy tsPrimSig)) where
-  kind          : ContractOblKind
-  fnName        : String
-  paramNames    : List String
-  paramTys      : List DataTy
-  obl           : ScopedObl tsPrimSig pol impTys
-  hParamΓ       : obl.paramΓ = paramTys.map DataTy.toRTy
-  calleeDepIdx? : Option (Nat × String) := none
+  fnName     : String
+  paramNames : List String
+  paramTys   : List DataTy
+  obl        : ScopedObl tsPrimSig pol impTys
+  hParamΓ    : obl.paramΓ = paramTys.map DataTy.toRTy
 
 /-- Bind a linked dependency environment onto a `ModObl` to obtain a concrete `Residual.FixedEnvObl`. -/
 def ModObl.toFixedEnvObl {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
@@ -212,31 +199,47 @@ def ModObl.toFixedEnvObl {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
   depEnv := depEnv
   obl    := mobl.obl
 
-/-- Cross-module `callRequires` obligation (call-site contract-discipline blame check over total
-    semantics): evaluates the caller's path telescope and call arguments in `callerMod` (under
-    `callerImpTys`), and evaluates the callee's `requires` predicate natively in `calleeMod`
-    (under `calleeImpTys` and `calleeMod`'s own `BoundaryPolicy` permissions). Because `calleeReq`
-    is never re-typechecked in `callerMod`, `Opaque` `.unwrap` and callee-imported constants in
-    `requires` work natively across module boundaries. -/
-structure CrossCallObl (pol : BoundaryPolicy) (callerImpTys : List (RTy tsPrimSig)) where
-  callerMod    : Mod
-  fnName       : String
-  paramNames   : List String
-  paramTys     : List DataTy
-  gateΓ        : List (RTy tsPrimSig)
-  path         : PathFrame tsPrimSig pol callerMod (paramTys.map DataTy.toRTy ++ callerImpTys) gateΓ
-  calleeMod    : Mod
-  calleeModIdx : Nat
-  calleeName   : String
-  calleeParams : List DataTy
-  calleeImpTys : List (RTy tsPrimSig)
-  argsTerm     : Term tsPrimSig pol callerMod gateΓ (paramsTupleRTy calleeParams)
-  calleeReq    : Term tsPrimSig pol calleeMod (calleeParams.map DataTy.toRTy ++ calleeImpTys) .bool
+/-- Unified `callRequires` obligation (call-site contract-discipline blame check over total
+    semantics, covering BOTH same-module and cross-module calls):
+    - `calleeDepIdx? = none`: same-module call (`calleeMod = callerMod`, `calleeImpTys = callerImpTys`);
+    - `calleeDepIdx? = some k`: cross-module call to upstream module `k`.
+    Evaluates the caller's path telescope and call arguments in `callerMod` (under `callerImpTys`),
+    and evaluates the callee's `requires` predicate natively in `calleeMod` (under `calleeImpTys`
+    and `calleeMod`'s own `BoundaryPolicy` permissions) with zero variable shifting. -/
+structure CallObl (pol : BoundaryPolicy) (callerImpTys : List (RTy tsPrimSig)) where
+  callerMod     : Mod
+  fnName        : String
+  paramNames    : List String
+  paramTys      : List DataTy
+  gateΓ         : List (RTy tsPrimSig)
+  path          : PathFrame tsPrimSig pol callerMod (paramTys.map DataTy.toRTy ++ callerImpTys) gateΓ
+  calleeMod     : Mod
+  calleeDepIdx? : Option Nat
+  calleeName    : String
+  calleeParams  : List DataTy
+  calleeImpTys  : List (RTy tsPrimSig)
+  argsTerm      : Term tsPrimSig pol callerMod gateΓ (paramsTupleRTy calleeParams)
+  calleeReq     : Term tsPrimSig pol calleeMod (calleeParams.map DataTy.toRTy ++ calleeImpTys) .bool
 
-/-- Semantic validity of a `CrossCallObl` at caller dependency environment `callerDepEnv` and
+/-- Computable single-input evaluator for `CallObl`, plugging directly into
+    `Residual.checkFiniteDomain` and `Residual.EvalHolds`:
+    - `none`: caller path unreachable / precondition false at `paramEnv`;
+    - `some true`: call site reached and callee `requires` holds;
+    - `some false`: call site reached and callee `requires` is violated. -/
+def CallObl.evalAt {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CallObl pol callerImpTys)
+    (callerDepEnv : SemEnv (fun _ => Unit) callerImpTys)
+    (calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys)
+    (paramEnv : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Option Bool :=
+  (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv paramEnv callerDepEnv)).map fun δ =>
+    denote (ρ := fun _ => Unit) cobl.calleeReq
+      (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := fun _ => Unit) cobl.argsTerm δ))
+        calleeDepEnv)
+
+/-- Semantic validity of a `CallObl` at caller dependency environment `callerDepEnv` and
     callee dependency environment `calleeDepEnv`. -/
-def CrossCallObl.holdsAt {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
-    (cobl : CrossCallObl pol callerImpTys)
+def CallObl.holdsAt {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CallObl pol callerImpTys)
     (callerDepEnv : SemEnv (fun _ => Unit) callerImpTys)
     (calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys) : Prop :=
   ∀ (paramEnv : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy))
@@ -246,19 +249,40 @@ def CrossCallObl.holdsAt {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrim
       (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := fun _ => Unit) cobl.argsTerm δ))
         calleeDepEnv) = true
 
-/-- Parallel contract metadata aligned with `surface.exports`, completely invisible to `Types.toRTy`. -/
+theorem CallObl.holdsAt_iff_eval {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CallObl pol callerImpTys)
+    (callerDepEnv : SemEnv (fun _ => Unit) callerImpTys)
+    (calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys) :
+    cobl.holdsAt callerDepEnv calleeDepEnv ↔
+      EvalHolds (cobl.evalAt callerDepEnv calleeDepEnv) := by
+  constructor
+  · intro h γ
+    dsimp [CallObl.evalAt]
+    cases hp : evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ callerDepEnv) with
+    | none => trivial
+    | some δ => exact h γ δ hp
+  · intro h γ δ hp
+    have hγ := h γ
+    dsimp [CallObl.evalAt] at hγ
+    rw [hp] at hγ
+    exact hγ
+
+/-- Parallel contract metadata aligned with `surface.exports`, completely invisible to `Types.toRTy`:
+    - `exportContracts`: per-export syntactic `req`/`ens` contracts;
+    - `localObls`: 100% `ensures`-only postcondition obligations (matching `SoundFor` 1-to-1);
+    - `callObls`: unified `callRequires` call-site blame obligations (same-module & cross-module). -/
 structure ModContractInfo (pol : BoundaryPolicy) (surface : ModSurfaceMeta)
     (impTys : List (RTy tsPrimSig)) where
   exportContracts : List (String × Σ sig : FnSig, ExportContract pol surface.modName impTys sig)
   localObls       : List (ModObl pol impTys)
-  crossCallObls   : List (CrossCallObl pol impTys) := []
+  callObls        : List (CallObl pol impTys) := []
 
-/-- Empty contract table (zero export contracts, zero local/cross-call obligations). -/
+/-- Empty contract table (zero export contracts, zero `ensures`/`callRequires` obligations). -/
 def ModContractInfo.empty {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     {impTys : List (RTy tsPrimSig)} : ModContractInfo pol surface impTys where
   exportContracts := []
   localObls       := []
-  crossCallObls   := []
+  callObls        := []
 
 /-- Semantic postcondition property: every contracted export present in `expVal` satisfies its
     `ExportContract` (`req → ens`) at dependency environment `depEnv`. -/
@@ -272,11 +296,11 @@ def ModContractInfo.allExportContractsHold {pol : BoundaryPolicy} {surface : Mod
       projectExportSem name surface.exports expVal = some ⟨.fn sig, f⟩ →
       ec.satisfiedAt depEnv f
 
-/-- Local obligation soundness predicate for a module body: proves that whenever every `ModObl`
-    in `info.localObls` holds at `depEnv`, `denote body depEnv` satisfies `info.allExportContractsHold`
-    (`req → ens` for every contracted export). Note: `callRequires` obligations (both same-module
-    in `localObls` and cross-module in `crossCallObls`) are call-site contract-discipline blame
-    checks over total semantics rather than prerequisites for `allExportContractsHold`. -/
+/-- Local obligation soundness predicate for a module body: proves that whenever every `ensures`
+    `ModObl` in `info.localObls` holds at `depEnv`, `denote body depEnv` satisfies
+    `info.allExportContractsHold` (`req → ens` for every contracted export). `callRequires`
+    obligations in `info.callObls` are call-site contract-discipline blame checks over total
+    semantics checked independently of `allExportContractsHold`. -/
 def ModContractInfo.SoundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     {impTys : List (RTy tsPrimSig)} (info : ModContractInfo pol surface impTys)
     (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) : Prop :=
@@ -296,28 +320,24 @@ def ModContractInfo.ensuresOblFor {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
     (fnName : String) (paramNames : List String)
     (ec : ExportContract pol m impTys sig)
-    (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy)
-    (calleeDepIdx? : Option (Nat × String) := none) :
+    (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy) :
     ModObl pol impTys where
-  kind          := .ensures fnName
-  fnName        := fnName
-  paramNames    := paramNames
-  paramTys      := sig.params
-  obl           := ec.ensuresObl fnBody
-  hParamΓ       := rfl
-  calleeDepIdx? := calleeDepIdx?
+  fnName     := fnName
+  paramNames := paramNames
+  paramTys   := sig.params
+  obl        := ec.ensuresObl fnBody
+  hParamΓ    := rfl
 
 theorem ModContractInfo.ensuresOblFor_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
     (fnName : String) (paramNames : List String)
     (ec : ExportContract pol m impTys sig)
     (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy)
-    (calleeDepIdx? : Option (Nat × String))
     (depEnv : SemEnv (fun _ => Unit) impTys)
     (f : SemTy (fun _ => Unit) sig.toRTy)
     (hf : ∀ γ, evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ =
           denote (ρ := fun _ => Unit) fnBody (appendEnv γ depEnv)) :
-    (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody calleeDepIdx?).obl.holdsAt
+    (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody).obl.holdsAt
       (fun _ => Unit) depEnv ↔ ec.satisfiedAt depEnv f :=
   ec.ensuresObl_holdsAt_iff fnBody depEnv f hf
 

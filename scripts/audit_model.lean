@@ -18,11 +18,12 @@ import Lean
   2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` and `SoundTs.Verify` theorem & key
      executable definition, asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}`
      (zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
-  3. Asserts `VerifiedProject.eval`, `VerifiedProject.evalDepEnv`,
-     `VerifiedProject.resolveCalleeDepEnv?`, `dischargeTool`, `dischargeCrossCall`,
-     `checkFixedWitness`, `checkProjectWitness`, `checkScopedWitness`,
-     `checkScopedCrossCallWitness`, `checkCrossCallWitness`, and `projectWitnessTool`
-     are computable (`!Lean.isNoncomputable`).
+  3. Asserts all executable `Model` and `Verify` entrypoints (`VerifiedProject.eval`,
+     `VerifiedProject.evalDepEnv`, `VerifiedProject.resolveCalleeDepEnv?`,
+     `VerifiedProject.callOblEval`, `CallObl.evalAt`, `tsBaseEnum?`, `dischargeTool`,
+     `dischargeEnsures`, `dischargeCall`, `checkFixedWitness`, `checkProjectWitness`,
+     `checkScopedWitness`, `checkScopedCallWitness`, `checkCallWitness`, and
+     `projectWitnessTool`) are computable (`!Lean.isNoncomputable`).
 -/
 
 open Lean
@@ -77,6 +78,8 @@ private def auditedModelDecls : List Name := [
   `SoundTs.ModContractInfo.empty_soundFor,
   `SoundTs.ModContractInfo.ensuresOblFor_holdsAt_iff,
   `SoundTs.ModContractInfo.ensuresLinked,
+  `SoundTs.CallObl.evalAt,
+  `SoundTs.CallObl.holdsAt_iff_eval,
   `SoundTs.VerifiedProject.eval,
   `SoundTs.VerifiedProject.evalDAG_eq_eval,
   `SoundTs.VerifiedProject.findBrandMeta_of_mem,
@@ -92,6 +95,8 @@ private def auditedModelDecls : List Name := [
   `SoundTs.VerifiedProject.buildSemEnv_eq_evalDepEnv,
   `SoundTs.VerifiedProject.eval_eq_denote_evalDepEnv,
   `SoundTs.VerifiedProject.resolveCalleeDepEnv?,
+  `SoundTs.VerifiedProject.callOblEval,
+  `SoundTs.VerifiedProject.callOblHolds_of_resolve,
   `SoundTs.verifiedProject_contracts_cert,
   `SoundTs.verifiedProject_transitive_contracts_cert,
   `SoundTs.verifiedProject_non_contracted_zero_obls,
@@ -103,15 +108,22 @@ private def auditedModelDecls : List Name := [
 ]
 
 private def auditedDischargeDecls : List Name := [
+  `SoundTs.tsBaseEnum?,
+  `SoundTs.tsBaseEnum?_complete,
   `SoundTs.dischargeTool,
   `SoundTs.dischargeTool_isExact,
   `SoundTs.dischargeTool_sound_discharged,
   `SoundTs.dischargeTool_sound_refuted,
   `SoundTs.dischargeTool_apply_contracts_cert,
   `SoundTs.dischargeTool_all_discharged_contracts_hold,
-  `SoundTs.dischargeCrossCall,
-  `SoundTs.dischargeCrossCall_sound_true,
-  `SoundTs.dischargeCrossCall_sound_false
+  `SoundTs.dischargeEnsures,
+  `SoundTs.dischargeEnsures_proved,
+  `SoundTs.dischargeEnsures_refuted,
+  `SoundTs.dischargeEnsures_vacuous,
+  `SoundTs.dischargeCall,
+  `SoundTs.dischargeCall_proved,
+  `SoundTs.dischargeCall_refuted,
+  `SoundTs.dischargeCall_vacuous
 ]
 
 private def auditedWitnessDecls : List Name := [
@@ -125,10 +137,10 @@ private def auditedWitnessDecls : List Name := [
   `SoundTs.checkProjectWitness_refutes_fixed,
   `SoundTs.checkProjectWitness_refutes_localObls,
   `SoundTs.checkProjectWitness_refutes_transitiveObls,
-  `SoundTs.checkScopedCrossCallWitness,
-  `SoundTs.checkScopedCrossCallWitness_sound,
-  `SoundTs.checkCrossCallWitness,
-  `SoundTs.checkCrossCallWitness_sound,
+  `SoundTs.checkScopedCallWitness,
+  `SoundTs.checkScopedCallWitness_sound,
+  `SoundTs.checkCallWitness,
+  `SoundTs.checkCallWitness_sound,
   `SoundTs.projectWitnessTool,
   `SoundTs.projectWitnessTool_isExact,
   `SoundTs.projectWitnessTool_refuted_iff,
@@ -181,17 +193,26 @@ def main : IO Unit := do
     !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
 
   -- Computability checks on Model + Verify executable entrypoints
-  checkComputable modelEnv `SoundTs.VerifiedProject.eval
-  checkComputable modelEnv `SoundTs.VerifiedProject.evalDepEnv
-  checkComputable modelEnv `SoundTs.VerifiedProject.resolveCalleeDepEnv?
-  checkComputable dischargeEnv `SoundTs.dischargeTool
-  checkComputable dischargeEnv `SoundTs.dischargeCrossCall
-  checkComputable witnessEnv `SoundTs.checkFixedWitness
-  checkComputable witnessEnv `SoundTs.checkProjectWitness
-  checkComputable witnessEnv `SoundTs.checkScopedWitness
-  checkComputable witnessEnv `SoundTs.checkScopedCrossCallWitness
-  checkComputable witnessEnv `SoundTs.checkCrossCallWitness
-  checkComputable witnessEnv `SoundTs.projectWitnessTool
+  let compTargets : List (Environment × Name) := [
+    (modelEnv,     `SoundTs.CallObl.evalAt),
+    (modelEnv,     `SoundTs.VerifiedProject.eval),
+    (modelEnv,     `SoundTs.VerifiedProject.evalDepEnv),
+    (modelEnv,     `SoundTs.VerifiedProject.resolveCalleeDepEnv?),
+    (modelEnv,     `SoundTs.VerifiedProject.callOblEval),
+    (dischargeEnv, `SoundTs.tsBaseEnum?),
+    (dischargeEnv, `SoundTs.dischargeTool),
+    (dischargeEnv, `SoundTs.dischargeEnsures),
+    (dischargeEnv, `SoundTs.dischargeCall),
+    (witnessEnv,   `SoundTs.checkFixedWitness),
+    (witnessEnv,   `SoundTs.checkProjectWitness),
+    (witnessEnv,   `SoundTs.checkScopedWitness),
+    (witnessEnv,   `SoundTs.checkScopedCallWitness),
+    (witnessEnv,   `SoundTs.checkCallWitness),
+    (witnessEnv,   `SoundTs.projectWitnessTool)
+  ]
+  for (env, decl) in compTargets do
+    checkComputable env decl
+  let nComp := compTargets.length
 
   -- Axiom audit across all core Model + Verify declarations
   let nModel     ← checkAxioms modelEnv     "SoundTs.Model.Cert"       auditedModelDecls
@@ -199,4 +220,4 @@ def main : IO Unit := do
   let nWitness   ← checkAxioms witnessEnv   "SoundTs.Verify.Witness"   auditedWitnessDecls
   let nTotal := nModel + nDischarge + nWitness
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (11 closures), 11/11 computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (11 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

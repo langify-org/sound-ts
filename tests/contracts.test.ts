@@ -563,7 +563,7 @@ export const f = contract({ ensures: (_x, r: string) => r !== "" }, (x: bigint):
     );
   });
 
-  it("9. CrossCallObl: cross-module Opaque.unwrap requires and imported-constant requires work natively", () => {
+  it("9. CallObl: cross-module Opaque.unwrap requires and imported-constant requires work natively", () => {
     const MONEY_OWNER = `
 import { Opaque, Shape, contract, type Infer } from "sound-ts";
 
@@ -619,7 +619,7 @@ export function safeWithdraw(balCents: bigint, amtCents: bigint): Money | undefi
       JSON.stringify(walletMod.obligations),
     );
 
-    // Unguarded non-owner caller is refuted via Verify.Witness.checkCrossCallWitness at [P]
+    // Unguarded non-owner caller is refuted via Verify.Witness.checkCallWitness at [P]
     const unguarded = checkSources({
       "money.sound.ts": MONEY_OWNER,
       "bad_wallet.sound.ts": `
@@ -899,5 +899,205 @@ export const assumeFirst = contract(
     assert.equal(badRes.ok, false);
     assert.ok(badRes.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
     assert.ok((badRes.abstractFailures?.length ?? 0) >= 1);
+  });
+
+  it("14. Finite-domain [P] discharge: boolean & boolean | undefined PROVED [P], contradictory VACUOUS [E], buggy REFUTED [P]", () => {
+    // 14a. Valid boolean & boolean | undefined (RTy.sum) contracts -> PROVED [P] (fixes finite-domain VACUOUS bug)
+    const okFin = checkSources({
+      "fin.sound.ts": `
+import { contract } from "sound-ts";
+
+export const requireTrue = contract(
+  {
+    requires: (b) => b === true,
+    ensures: (_b, res) => res === false,
+  },
+  (b: boolean): boolean => !b,
+);
+
+export const optBool = contract(
+  {
+    ensures: (b, res) => (b === undefined ? res === false : res === !b),
+  },
+  (b: boolean | undefined): boolean => {
+    if (b === undefined) {
+      return false;
+    }
+    return !b;
+  },
+);
+`,
+    });
+    assert.equal(okFin.ok, true, JSON.stringify(okFin));
+    assert.deepEqual(okFin.refuted, []);
+    const finMod = okFin.modules.find((m) => m.modName === "fin")!;
+    assert.equal(finMod.grade, "PROVED");
+    assert.equal(finMod.stratum, "[P]");
+    assert.equal(finMod.obligations.length, 2);
+    for (const obl of finMod.obligations) {
+      assert.equal(obl.kind, "ensures");
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
+    }
+
+    // 14b. Contradictory requires (b && !b) on finite domain -> instant VACUOUS [E], NEVER PROVED [P]
+    const vacFin = checkSources({
+      "vac_bool.sound.ts": `
+import { contract } from "sound-ts";
+
+export const contraBool = contract(
+  {
+    requires: (b) => b && !b,
+    ensures: (_b, res) => res === true,
+  },
+  (b: boolean): boolean => b,
+);
+`,
+    });
+    assert.equal(vacFin.ok, true, JSON.stringify(vacFin));
+    assert.deepEqual(vacFin.refuted, []);
+    const vacMod = vacFin.modules.find((m) => m.modName === "vac_bool")!;
+    assert.equal(vacMod.grade, "VACUOUS");
+    assert.equal(vacMod.stratum, "[E]");
+    assert.equal(vacMod.obligations.length, 1);
+    assert.equal(vacMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(vacMod.obligations[0]?.stratum, "[E]");
+    assert.equal(vacMod.obligations[0]?.trials, 0);
+    assert.equal(vacMod.obligations[0]?.valid, 0);
+
+    // 14c. Buggy ensures on boolean -> CONTRACT_REFUTED [P] with concrete counterexample
+    const badFin = checkSources({
+      "bad_bool.sound.ts": `
+import { contract } from "sound-ts";
+
+export const buggyBool = contract(
+  {
+    ensures: (b, res) => res === !b,
+  },
+  (b: boolean): boolean => b,
+);
+`,
+    });
+    assert.equal(badFin.ok, false);
+    assert.ok(badFin.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    assert.equal(badFin.refuted?.length, 1);
+    assert.equal(badFin.refuted?.[0]?.kind, "ensures");
+    assert.equal(badFin.refuted?.[0]?.fnName, "buggyBool");
+    assert.equal(badFin.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(badFin.refuted?.[0]?.stratum, "[P]");
+    assert.equal(badFin.refuted?.[0]?.counterexample, "b = false");
+  });
+
+  it("15. Unified CallObl finite-domain [P]: same-module & cross-module callRequires PROVED [P] and REFUTED [P]", () => {
+    const FLAGS_MOD = `
+import { contract } from "sound-ts";
+
+export const onlyTrue = contract(
+  {
+    requires: (b) => b === true,
+    ensures: (_b, res) => res === true,
+  },
+  (b: boolean): boolean => b,
+);
+`;
+
+    // Guarded same-module + cross-module finite-domain calls -> PROVED [P]
+    const okCalls = checkSources({
+      "flags.sound.ts": FLAGS_MOD,
+      "use_flags.sound.ts": `
+import { contract } from "sound-ts";
+import { onlyTrue } from "./flags.sound.ts";
+
+const localOnlyFalse = contract(
+  {
+    requires: (b) => b === false,
+    ensures: (_b, res) => res === true,
+  },
+  (b: boolean): boolean => !b,
+);
+
+export function dispatchFlag(b: boolean): boolean {
+  if (b) {
+    return onlyTrue(b);
+  }
+  return localOnlyFalse(b);
+}
+`,
+    });
+    assert.equal(okCalls.ok, true, JSON.stringify(okCalls));
+    assert.deepEqual(okCalls.refuted, []);
+    const flagsMod = okCalls.modules.find((m) => m.modName === "flags")!;
+    const useMod = okCalls.modules.find((m) => m.modName === "use_flags")!;
+    assert.equal(flagsMod.grade, "PROVED");
+    assert.equal(flagsMod.stratum, "[P]");
+    assert.equal(useMod.grade, "PROVED");
+    assert.equal(useMod.stratum, "[P]");
+    assert.equal(useMod.obligations.length, 3);
+    assert.ok(
+      useMod.obligations.some(
+        (o) =>
+          o.kind === "callRequires" &&
+          o.fnName === "dispatchFlag" &&
+          o.calleeMod === "flags" &&
+          o.calleeName === "onlyTrue" &&
+          o.verdict === "PROVED" &&
+          o.stratum === "[P]",
+      ),
+      JSON.stringify(useMod.obligations),
+    );
+    assert.ok(
+      useMod.obligations.some(
+        (o) =>
+          o.kind === "callRequires" &&
+          o.fnName === "dispatchFlag" &&
+          o.calleeMod === "use_flags" &&
+          o.calleeName === "localOnlyFalse" &&
+          o.verdict === "PROVED" &&
+          o.stratum === "[P]",
+      ),
+      JSON.stringify(useMod.obligations),
+    );
+
+    // Unguarded same-module + cross-module finite-domain calls -> CONTRACT_REFUTED [P] with exact witnesses
+    const badCalls = checkSources({
+      "flags.sound.ts": FLAGS_MOD,
+      "bad_flags.sound.ts": `
+import { contract } from "sound-ts";
+import { onlyTrue } from "./flags.sound.ts";
+
+const localOnlyFalse = contract(
+  {
+    requires: (b) => b === false,
+    ensures: (_b, res) => res === true,
+  },
+  (b: boolean): boolean => !b,
+);
+
+export function badCross(b: boolean): boolean {
+  return onlyTrue(b);
+}
+
+export function badLocal(b: boolean): boolean {
+  return localOnlyFalse(b);
+}
+`,
+    });
+    assert.equal(badCalls.ok, false);
+    assert.ok(badCalls.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    const crossRef = badCalls.refuted?.find(
+      (o) => o.kind === "callRequires" && o.fnName === "badCross" && o.calleeMod === "flags" && o.calleeName === "onlyTrue",
+    );
+    assert.ok(crossRef, JSON.stringify(badCalls.refuted));
+    assert.equal(crossRef.verdict, "REFUTED");
+    assert.equal(crossRef.stratum, "[P]");
+    assert.equal(crossRef.counterexample, "b = false");
+
+    const localRef = badCalls.refuted?.find(
+      (o) => o.kind === "callRequires" && o.fnName === "badLocal" && o.calleeMod === "bad_flags" && o.calleeName === "localOnlyFalse",
+    );
+    assert.ok(localRef, JSON.stringify(badCalls.refuted));
+    assert.equal(localRef.verdict, "REFUTED");
+    assert.equal(localRef.stratum, "[P]");
+    assert.equal(localRef.counterexample, "b = true");
   });
 });

@@ -209,30 +209,18 @@ private def collectUnownedTags (p : VerifiedProject) : RTy tsPrimSig → List St
       let rest := collectUnownedTags p a
       if p.isOwnedTag tag then rest else tag :: rest
 
-private def oblToJson (o : OblCheckResult) : OblReportJson :=
-  match o.kind with
-  | .ensures _ => {
-      kind           := "ensures"
-      fnName         := o.fnName
-      verdict        := o.verdict.pretty
-      stratum        := stratumLabel o.stratum
-      trials         := o.trials
-      valid          := o.valid
-      counterexample := o.counterexample
-      abstractDetail := o.abstractDetail
-    }
-  | .callRequires _ calleeMod calleeName => {
-      kind           := "callRequires"
-      fnName         := o.fnName
-      calleeMod      := some calleeMod
-      calleeName     := some calleeName
-      verdict        := o.verdict.pretty
-      stratum        := stratumLabel o.stratum
-      trials         := o.trials
-      valid          := o.valid
-      counterexample := o.counterexample
-      abstractDetail := o.abstractDetail
-    }
+private def oblToJson (o : OblCheckResult) : OblReportJson := {
+  kind           := o.kind
+  fnName         := o.fnName
+  calleeMod      := o.calleeMod
+  calleeName     := o.calleeName
+  verdict        := o.verdict.pretty
+  stratum        := stratumLabel o.stratum
+  trials         := o.trials
+  valid          := o.valid
+  counterexample := o.counterexample
+  abstractDetail := o.abstractDetail
+}
 
 private def oblDesc (o : OblReportJson) : String :=
   match o.kind, o.calleeMod, o.calleeName with

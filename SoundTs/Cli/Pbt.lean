@@ -17,16 +17,16 @@ import SoundTs.Verify.Witness
      exact scraped literals ahead of generic defaults.
   3. Typed `DataTy` strided/round-robin boundary + seeded random generators, canonical injective
      input keys (distinct-input vacuity counting), and `SemEnv` counterexample pretty-printer.
-  4. Per-obligation pipeline (for both `ModObl` and cross-module `CrossCallObl`):
-     - Trusted `Verify.Discharge.{dischargeTool, dischargeCrossCall}` first (`[P]` exact discharge
-       or refutation).
+  4. Per-obligation pipeline (for `ensures` `ModObl` and unified `callRequires` `CallObl`):
+     - Trusted `Verify.Discharge.{dischargeEnsures, dischargeCall}` first (`[P]` exact
+       syntactic & exhaustive finite-domain `PROVED` / `REFUTED`, or instant `[E]` `VACUOUS`).
      - Concrete PBT (16 distinct boundary + ≥16 distinct random valid samples) + trusted
-       `Verify.Witness.{checkProjectWitness, checkCrossCallWitness}` (`REFUTED` at `[P]` because
+       `Verify.Witness.{checkProjectWitness, checkCallWitness}` (`REFUTED` at `[P]` because
        it is a machine-checked mathematical disproof; or `VACUOUS` at `[E]` if fewer than
        `minValid` distinct reaching inputs exist).
      - Abstract Mode (Assume–Guarantee callee mutation within `callee.ens`, strictly respecting
        `[P]` parametricity by never forging unintroducible `Brand`/`Opaque`/`Secret` values) +
-       trusted `Verify.Witness.{checkScopedWitness, checkScopedCrossCallWitness}` (`ABSTRACT_FAIL`
+       trusted `Verify.Witness.{checkScopedWitness, checkScopedCallWitness}` (`ABSTRACT_FAIL`
        at `[T]`).
      - Otherwise `TESTED` (`Stratum.testing` `[T]`).
   5. Graded evidence propagation over `ModuleDAG` wired directly through `Residual.checklistStratum`
@@ -71,8 +71,10 @@ def stratumLabel : Stratum → String
   | .external => "[E]"
 
 structure OblCheckResult where
-  kind           : ContractOblKind
+  kind           : String
   fnName         : String
+  calleeMod      : Option String := none
+  calleeName     : Option String := none
   verdict        : OblVerdict
   stratum        : Stratum
   trials         : Nat
@@ -775,7 +777,7 @@ private def runConcretePhase {tys : List DataTy}
           runConcretePhase evalReach checkWitness paramNames sampleCap trials' valid' seen' samplesRev' rest
 
 private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
-    (kind : ContractOblKind) (fnName : String)
+    (kind fnName : String) (calleeMod? calleeName? : Option String)
     (paramNames : List String) (paramTys : List DataTy)
     (calleeDepIdx? : Option (Nat × String))
     (oblPools : ScrapedPools)
@@ -799,94 +801,105 @@ private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (ob
     pure (t2, v2, bSamplesRev.reverse ++ rSamplesRev.reverse)
   match concreteRes with
   | .error (trials, valid, cex) =>
-      -- Certified by `Verify.Witness.{checkProjectWitness, checkCrossCallWitness}` (`¬ holds`): `[P]`
-      { kind := kind, fnName := fnName, verdict := .refuted, stratum := .platform,
+      -- Certified by `Verify.Witness.{checkProjectWitness, checkCallWitness}` (`¬ holds`): `[P]`
+      { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+        verdict := .refuted, stratum := .platform,
         trials := trials, valid := valid, counterexample := some cex }
   | .ok (trials, valid, validSamples) =>
       if valid < minValid then
         -- Vacuous/sparse precondition (< minValid distinct reaching inputs): `[E]` (never `[T]`)
-        { kind := kind, fnName := fnName, verdict := .vacuous, stratum := .external,
+        { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+          verdict := .vacuous, stratum := .external,
           trials := trials, valid := valid }
       else
         -- Step 3: Abstract Mode (undocumented implementation dependency detector)
         match runAbstractMode p i paramNames paramTys calleeDepIdx? checkScoped oblPools validSamples with
         | some (cex, detail) =>
-            { kind := kind, fnName := fnName, verdict := .abstractFail, stratum := .testing,
+            { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+              verdict := .abstractFail, stratum := .testing,
               trials := trials, valid := valid,
               counterexample := some cex, abstractDetail := some detail }
         | none =>
             -- Step 4: Passed Concrete + Abstract PBT → `[T]` TESTED
-            { kind := kind, fnName := fnName, verdict := .tested, stratum := .testing,
+            { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+              verdict := .tested, stratum := .testing,
               trials := trials, valid := valid }
+
+private def checkOblPipeline (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
+    (kind fnName : String) (calleeMod? calleeName? : Option String)
+    (paramNames : List String) (paramTys : List DataTy)
+    (calleeHint? : Option (Nat × String))
+    (outcome : DischargeOutcome (paramTys.map DataTy.toRTy))
+    (oblPools : Unit → ScrapedPools)
+    (evalReach : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (checkConcrete : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (checkScoped : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
+      SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+  match outcome with
+  | .proved =>
+      { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+        verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+  | .refuted witness =>
+      { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+        verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
+        counterexample := some (prettyParamEnv paramNames paramTys witness) }
+  | .vacuous =>
+      { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
+        verdict := .vacuous, stratum := .external, trials := 0, valid := 0 }
+  | .unknown =>
+      runConcreteAndAbstract p i oblIdx kind fnName calleeMod? calleeName?
+        paramNames paramTys calleeHint? (oblPools ()) evalReach checkConcrete checkScoped
+        maxRandTrials minValid
 
 def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
   let depEnv := p.evalDepEnv i
-  let fobl := mobl.toFixedEnvObl depEnv
-  -- Step 1: Trusted exact `[P]` discharger first (`Verify.Discharge.dischargeTool`)
-  match (dischargeTool p).run fobl with
-  | .exact [] =>
-      { kind := mobl.kind, fnName := mobl.fnName, verdict := .proved, stratum := .platform,
-        trials := 0, valid := 0 }
-  | .refuted =>
-      let cex :=
-        match mobl.paramTys with
-        | [] => "()"
-        | _  =>
-            let oblPools := (scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)
-            let genPools := buildGenPools oblPools
-            match (boundaryParamEnvs genPools 32 mobl.paramTys).find? (checkProjectWitness p i mobl) with
-            | some γ => prettyParamEnv mobl.paramNames mobl.paramTys γ
-            | none   => "<default witness>"
-      { kind := mobl.kind, fnName := mobl.fnName, verdict := .refuted, stratum := .platform,
-        trials := 1, valid := 1, counterexample := some cex }
-  | _ =>
-      let oblPools := (scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)
-      let evalReach γ :=
-        (evalPath (ρ := fun _ => Unit) mobl.obl.path (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
-      runConcreteAndAbstract p i oblIdx mobl.kind mobl.fnName mobl.paramNames mobl.paramTys
-        mobl.calleeDepIdx? oblPools evalReach (checkProjectWitness p i mobl)
-        (fun mutDepEnv γ => checkScopedWitness p i mobl mutDepEnv γ)
+  checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+    mobl.paramNames mobl.paramTys none
+    (dischargeEnsures p i mobl)
+    (fun () => (scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check))
+    (fun γ => (evalPath (ρ := fun _ => Unit) mobl.obl.path
+      (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome)
+    (checkProjectWitness p i mobl)
+    (fun mutDepEnv γ => checkScopedWitness p i mobl mutDepEnv γ)
+    maxRandTrials minValid
+
+def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+  match p.resolveCalleeDepEnv? i cobl with
+  | none =>
+      { kind := "callRequires", fnName := cobl.fnName,
+        calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
+        verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
+        counterexample := some "<unresolved callee dependency>" }
+  | some calleeDepEnv =>
+      let depEnv := p.evalDepEnv i
+      let calleeHint? := cobl.calleeDepIdx?.map (fun idx => (idx, cobl.calleeName))
+      let checkScoped mutDepEnv γ :=
+        match cobl.calleeDepIdx? with
+        | none =>
+            if hImp : (p.dag.impl i).impTys = cobl.calleeImpTys then
+              checkScopedCallWitness cobl mutDepEnv (hImp ▸ mutDepEnv) γ
+            else
+              checkScopedCallWitness cobl mutDepEnv calleeDepEnv γ
+        | some _ =>
+            checkScopedCallWitness cobl mutDepEnv calleeDepEnv γ
+      checkOblPipeline p i oblIdx "callRequires" cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+        cobl.paramNames cobl.paramTys calleeHint?
+        (dischargeCall p i cobl)
+        (fun () => ((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append (scrapeTerm cobl.calleeReq))
+        (fun γ => (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome)
+        (checkCallWitness p i cobl)
+        checkScoped
         maxRandTrials minValid
 
-def checkCrossCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
-    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys)
-    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
-  let kind : ContractOblKind := .callRequires cobl.fnName cobl.calleeMod cobl.calleeName
-  -- Step 1: Trusted exact `[P]` discharger (`Verify.Discharge.dischargeCrossCall`)
-  match dischargeCrossCall p i cobl with
-  | some true =>
-      { kind := kind, fnName := cobl.fnName, verdict := .proved, stratum := .platform,
-        trials := 0, valid := 0 }
-  | some false =>
-      let cex :=
-        match cobl.paramTys with
-        | [] => "()"
-        | _  => "<unresolved callee dependency>"
-      { kind := kind, fnName := cobl.fnName, verdict := .refuted, stratum := .platform,
-        trials := 1, valid := 1, counterexample := some cex }
-  | none =>
-      match p.resolveCalleeDepEnv? cobl with
-      | none =>
-          { kind := kind, fnName := cobl.fnName, verdict := .refuted, stratum := .platform,
-            trials := 1, valid := 1, counterexample := some "<unresolved callee dependency>" }
-      | some calleeDepEnv =>
-          let depEnv := p.evalDepEnv i
-          let oblPools :=
-            ((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append (scrapeTerm cobl.calleeReq)
-          let evalReach γ :=
-            (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome
-          runConcreteAndAbstract p i oblIdx kind cobl.fnName cobl.paramNames cobl.paramTys
-            (some (cobl.calleeModIdx, cobl.calleeName)) oblPools evalReach
-            (checkCrossCallWitness p i cobl)
-            (fun mutDepEnv γ => checkScopedCrossCallWitness cobl mutDepEnv calleeDepEnv γ)
-            maxRandTrials minValid
-
-/-- Verify all contract obligations (local `ModObl` + cross-module `CrossCallObl`) across `p.dag`
-    in topological order and propagate weakest-link graded trust strata directly via
-    `Residual.checklistStratum` and `Residual.Stratum.join` (never laundering `[E]` or `[T]` into
-    stronger strata). -/
+/-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires` `CallObl`)
+    across `p.dag` in topological order and propagate weakest-link graded trust strata directly
+    via `Residual.checklistStratum` and `Residual.Stratum.join` (never laundering `[E]` or `[T]`
+    into stronger strata). -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
   for hIdx : idx in [0:p.numMods] do
@@ -894,10 +907,10 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
     let cm := p.dag.impl i
     let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
       checkModObl p i oIdx mobl
-    let crossOffset := cm.contracts.localObls.length
-    let crossOblResults := (cm.contracts.crossCallObls.zipIdx).map fun (cobl, cIdx) =>
-      checkCrossCallObl p i (crossOffset + cIdx) cobl
-    let oblResults := localOblResults ++ crossOblResults
+    let callOffset := cm.contracts.localObls.length
+    let callOblResults := (cm.contracts.callObls.zipIdx).map fun (cobl, cIdx) =>
+      checkCallObl p i (callOffset + cIdx) cobl
+    let oblResults := localOblResults ++ callOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
     let localStratum := Residual.checklistStratum (·.stratum) oblResults
     let depResults := (p.dag.deps i).filterMap fun dep => results[dep.val]?
