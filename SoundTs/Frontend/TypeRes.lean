@@ -105,28 +105,43 @@ inductive RefVariantFieldTy (pol : BoundaryPolicy) where
   | data   (ty : RefDataTy pol)
   | strLit (val : String)
 
+structure ShapeInfo (pol : BoundaryPolicy) where
+  ty         : RefDataTy pol
+  hasRefined : Bool := false
+  topRefined : Bool := false
+  isRuntime  : Bool := true
+
+inductive ShapePredMode (pol : BoundaryPolicy) where
+  | eraseRefined
+  | forbidRefined (reason : String)
+  | attachRefined (pr : PredResolver pol)
+
 /-- Parameterized type resolution environment:
     - Pass 1 uses `pol := pass1Pol`, `predRes? := none`, `pass1Names := []` (erased resolution).
     - Pass 2 uses `pol := projectPol brands`, `predRes? := some ⟨predScope, invalidPredInfo⟩`,
       `pass1Names := env.pass1TypeNames` (full refined resolution + cycle diagnostics). -/
 structure TypeResCtx (pol : BoundaryPolicy) where
-  typeEnv    : List (String × RefDataTy pol)
-  varEnv     : List (String × List (String × RefVariantFieldTy pol))
-  predRes?   : Option (PredResolver pol) := none
-  pass1Names : List String := []
+  typeEnv         : List (String × RefDataTy pol)
+  varEnv          : List (String × List (String × RefVariantFieldTy pol))
+  shapeScope      : List (String × ShapeInfo pol) := []
+  predRes?        : Option (PredResolver pol) := none
+  pass1Names      : List String := []
+  pass1ShapeNames : List String := []
 
 structure ElabEnv (brands : List BrandMeta) where
   fp              : String
   modName         : Mod
   refTypeEnv      : List (String × RefDataTy (projectPol brands))
   refVarEnv       : List (String × List (String × RefVariantFieldTy (projectPol brands)))
+  shapeScope      : List (String × ShapeInfo (projectPol brands))
   predScope       : List (String × PredScopeEntry (projectPol brands))
   invalidPredInfo : List (String × String)
   pass1TypeNames  : List String
+  pass1ShapeNames : List String
   tagScope        : List (String × TagInfo)
 
 def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
-  (lookupAssoc env.tagScope name).isSome
+  (lookupAssoc env.tagScope name).isSome || (lookupAssoc env.shapeScope name).isSome
 
 def ElabEnv.predResolver {brands : List BrandMeta} (env : ElabEnv brands) :
     PredResolver (projectPol brands) :=
@@ -135,10 +150,12 @@ def ElabEnv.predResolver {brands : List BrandMeta} (env : ElabEnv brands) :
 def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     TypeResCtx (projectPol brands) :=
   {
-    typeEnv    := env.refTypeEnv
-    varEnv     := env.refVarEnv
-    predRes?   := some env.predResolver
-    pass1Names := env.pass1TypeNames
+    typeEnv         := env.refTypeEnv
+    varEnv          := env.refVarEnv
+    shapeScope      := env.shapeScope
+    predRes?        := some env.predResolver
+    pass1Names      := env.pass1TypeNames
+    pass1ShapeNames := env.pass1ShapeNames
   }
 
 /-! ## 3. Unified Parameterized Type & Shape Resolution (`RefDataTy` / `Shape.refined`) -/
@@ -223,11 +240,15 @@ private def isRawStrLit : RawType → Bool
   | _         => false
 
 private def isRawStrEnumMember {pol : BoundaryPolicy}
-    (typeEnv : List (String × RefDataTy pol)) : RawType → Bool
+    (tctx : TypeResCtx pol) : RawType → Bool
   | .strLit _ => true
   | .ref name =>
-      match lookupAssoc typeEnv name with
+      match lookupAssoc tctx.typeEnv name with
       | some ⟨⟨false, .strEnum _⟩, _⟩ => true
+      | _ => false
+  | .inferShape name =>
+      match lookupAssoc tctx.shapeScope name with
+      | some ⟨⟨⟨false, .strEnum _⟩, _⟩, _, _, _⟩ => true
       | _ => false
   | _ => false
 
@@ -253,6 +274,19 @@ private def collectStrEnumLits {pol : BoundaryPolicy} (fp : String)
                     s!"Type '{name}' is referenced before its declaration in source order." sp
                 else
                   elabFail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+        | .inferShape name =>
+            match lookupAssoc tctx.shapeScope name with
+            | some ⟨⟨⟨false, .strEnum ls⟩, _⟩, _, _, _⟩ => pure ls
+            | some si =>
+                elabFail fp "E_UNSUPPORTED_UNION"
+                  s!"Cannot mix string literals with '{si.ty.erased.pretty}' in a union type." sp
+            | none =>
+                if tctx.pass1ShapeNames.contains name then
+                  elabFail fp "E_SHAPE_CYCLE"
+                    s!"Shape '{name}' is referenced before its declaration in source order." sp
+                else
+                  elabFail fp "E_UNKNOWN_SHAPE"
+                    s!"Unknown Shape '{name}' in InferShape<typeof {name}>." sp
         | _ =>
             elabFail fp "E_UNSUPPORTED_UNION"
               "Cannot mix string literals with non-string-literal types in a union." sp
@@ -301,16 +335,29 @@ mutual
                 s!"Type '{name}' is referenced before its declaration in source order (circular or forward-referenced refinement types are forbidden)." sp
             else
               elabFail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+    | .inferShape shapeName =>
+        match lookupAssoc tctx.shapeScope shapeName with
+        | some si => pure si.ty
+        | none =>
+            if tctx.pass1ShapeNames.contains shapeName then
+              elabFail fp "E_SHAPE_CYCLE"
+                s!"Shape '{shapeName}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
+            else
+              elabFail fp "E_UNKNOWN_SHAPE"
+                s!"Unknown Shape '{shapeName}' in InferShape<typeof {shapeName}>." sp
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
         let resolved ← resolveRawTypeFields fp tctx sp fs
         let ⟨rfs, rrfs⟩ := listToRefFields (sortFields resolved)
         pure ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩
-    | .refined base ensPred reqPred? => do
+    | .refined base ensPred? reqPred? => do
         if reqPred?.isSome then
           elabFail fp "E_CONTRACT_TYPE_MISMATCH"
             "Value refinement 'Refined<T, typeof pred>' takes only 2 arguments (precondition '_Req' is only valid on function types)." sp
+        let some ensPred := ensPred?
+          | elabFail fp "E_CONTRACT_TYPE_MISMATCH"
+              "Value refinement 'Refined<T, typeof pred>' requires a predicate ('undefined' is only valid on precondition-only function types)." sp
         let baseRef ← resolveRawType fp tctx sp base
         match tctx.predRes? with
         | none => pure baseRef
@@ -337,7 +384,7 @@ mutual
           | _, [], _ =>
               elabFail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
           | 0, _, _ => do
-              if members.any isRawStrLit || members.all (isRawStrEnumMember tctx.typeEnv) then
+              if members.any isRawStrLit || members.all (isRawStrEnumMember tctx) then
                 let b ← buildStrEnumUnion fp tctx sp members
                 pure (RefDataTy.plain (.plain b))
               else
@@ -356,7 +403,7 @@ mutual
                   pure ⟨.optional b, ⟨rb, []⟩⟩
           | 1, m₁ :: m₂ :: rest, hF => do
               let ms := m₁ :: m₂ :: rest
-              if ms.any isRawStrLit || ms.all (isRawStrEnumMember tctx.typeEnv) then
+              if ms.any isRawStrLit || ms.all (isRawStrEnumMember tctx) then
                 let b ← buildStrEnumUnion fp tctx sp ms
                 pure (RefDataTy.plain (.optional b))
               else
@@ -426,41 +473,63 @@ end
 
 mutual
   /-- Unified `RawShape` resolver:
-      - When `predRes? = none` (Pass 1 and `Brand`/`Opaque`/`Secret` carriers): `Shape.refined` is rejected.
-      - When `predRes? = some pr` (`boundary(...)` parameters): `Shape.refined` attaches runtime predicates. -/
+      - `.eraseRefined` (Pass 1 `shapeDecl` / `Brand` / `Opaque`): erases `Shape.refined` while tracking `hasRefined` / `topRefined`.
+      - `.forbidRefined reason` (`Secret`): rejects `Shape.refined` (both inline and via named `Shape` constants).
+      - `.attachRefined pr` (Pass 2 `shapeDecl` / `Brand` / `Opaque` / `boundary`): attaches runtime predicates. -/
   def resolveRawShape {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
-      (predRes? : Option (PredResolver pol)) (sp : Span) :
-      RawShape → ElabM (RefDataTy pol)
-    | .prim "string"  => pure (RefDataTy.plain (.plain .str))
-    | .prim "bigint"  => pure (RefDataTy.plain (.plain .big))
-    | .prim "boolean" => pure (RefDataTy.plain (.plain .bool))
+      (shapeScope : List (String × ShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol) (sp : Span) :
+      RawShape → ElabM (ShapeInfo pol)
+    | .prim "string"  => pure { ty := RefDataTy.plain (.plain .str) }
+    | .prim "bigint"  => pure { ty := RefDataTy.plain (.plain .big) }
+    | .prim "boolean" => pure { ty := RefDataTy.plain (.plain .bool) }
     | .prim other     => elabFail fp "E_UNSUPPORTED_SHAPE" s!"Unsupported Shape '{other}' in v0.1." sp
+    | .ref name =>
+        match lookupAssoc shapeScope name with
+        | some si =>
+            if !si.isRuntime then
+              elabFail fp "E_UNKNOWN_SHAPE"
+                s!"Shape '{name}' was imported with 'import type' and cannot be used at runtime (use a value import)." sp
+            else
+              match mode with
+              | .forbidRefined reason =>
+                  if si.hasRefined then elabFail fp "E_INVALID_SECRET_CARRIER" reason sp
+                  else pure { si with isRuntime := true }
+              | _ => pure { si with isRuntime := true }
+        | none =>
+            if allShapeNames.contains name then
+              elabFail fp "E_SHAPE_CYCLE"
+                s!"Shape '{name}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
+            else
+              elabFail fp "E_UNKNOWN_SHAPE"
+                s!"Unknown runtime Shape '{name}' (must be declared earlier or value-imported; type-only imports are not values)." sp
     | .strEnum lits   => do
         if lits.length < 2 then
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.enum requires at least 2 distinct string literals." sp
         if hasDuplicateNames lits then
           elabFail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate string literal in Shape.enum." sp
-        pure (RefDataTy.plain (.plain (.strEnum (sortStrings lits))))
+        pure { ty := RefDataTy.plain (.plain (.strEnum (sortStrings lits))) }
     | .opt inner => do
-        let τ ← resolveRawShape fp tagScope predRes? sp inner
-        match τ with
+        let res ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp inner
+        match res.ty with
         | ⟨⟨true, _⟩, _⟩ =>
             elabFail fp "E_NESTED_OPTIONAL" "Nested 'Shape.opt(Shape.opt(...))' is not allowed." sp
         | ⟨⟨false, b⟩, ⟨rb, _⟩⟩ =>
-            pure ⟨.optional b, ⟨rb, []⟩⟩
+            pure { ty := ⟨.optional b, ⟨rb, []⟩⟩, hasRefined := res.hasRefined, topRefined := false }
     | .secret sName =>
         match lookupAssoc tagScope sName with
-        | some ⟨tag, car, .secret⟩ => pure (RefDataTy.plain (.plain (.brand tag car)))
+        | some ⟨tag, car, .secret⟩ => pure { ty := RefDataTy.plain (.plain (.brand tag car)) }
         | _ =>
             elabFail fp "E_UNKNOWN_SECRET"
               s!"Unknown runtime secret '{sName}' in Shape.secret (type-only imports are not values)." sp
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in Shape.record." sp
-        let resolved ← resolveRawShapeFields fp tagScope predRes? sp fs
+        let (resolved, anyRef) ← resolveRawShapeFields fp tagScope shapeScope allShapeNames mode sp fs
         let ⟨rfs, rrfs⟩ := listToRefFields (sortFields resolved)
-        pure ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩
+        pure { ty := ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩, hasRefined := anyRef, topRefined := false }
     | .union disc rawVs => do
         if disc.isEmpty || disc == "__proto__" then
           elabFail fp "E_INVALID_DISCRIMINANT"
@@ -469,57 +538,65 @@ mutual
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.union requires at least 2 variants." sp
         if hasDuplicateNames (rawVs.map (·.1)) then
           elabFail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate variant tag in Shape.union." sp
-        let resolved ← resolveRawShapeVariants fp tagScope predRes? disc sp rawVs
+        let (resolved, anyRef) ← resolveRawShapeVariants fp tagScope shapeScope allShapeNames mode disc sp rawVs
         let ⟨vs, rvs⟩ := listToRefVariants (sortFields resolved)
-        pure ⟨.plain (.union disc vs), ⟨.union disc rvs [], []⟩⟩
+        pure { ty := ⟨.plain (.union disc vs), ⟨.union disc rvs [], []⟩⟩, hasRefined := anyRef, topRefined := false }
     | .refined inner predName =>
-        match predRes? with
-        | none =>
-            elabFail fp "E_UNSUPPORTED_SHAPE"
-              "Shape.refined(...) is only allowed inside boundary(...); for Brand/Opaque invariants use 'export type X = Refined<Infer<typeof X>, typeof pred>;'." sp
-        | some pr => do
-            let innerRef ← resolveRawShape fp tagScope (some pr) sp inner
+        match mode with
+        | .forbidRefined reason =>
+            elabFail fp "E_INVALID_SECRET_CARRIER" reason sp
+        | .eraseRefined => do
+            let innerRes ← resolveRawShape fp tagScope shapeScope allShapeNames .eraseRefined sp inner
+            pure { ty := innerRes.ty, hasRefined := true, topRefined := true }
+        | .attachRefined pr => do
+            let innerRes ← resolveRawShape fp tagScope shapeScope allShapeNames (.attachRefined pr) sp inner
             match lookupAssoc pr.predScope predName with
             | none => refPredCheckError fp predName pr.invalidPredInfo sp
             | some entry =>
                 if !entry.isRuntime then
                   elabFail fp "E_UNKNOWN_VAR"
                     s!"Shape.refined predicate '{predName}' must be a runtime function in scope." sp
-                else if hEq : entry.carrierTy = innerRef.erased then
-                  pure (innerRef.addRef (hEq ▸ entry.predRef))
+                else if hEq : entry.carrierTy = innerRes.ty.erased then
+                  pure { ty := innerRes.ty.addRef (hEq ▸ entry.predRef), hasRefined := true, topRefined := true }
                 else
                   elabFail fp "E_CONTRACT_TYPE_MISMATCH"
-                    s!"Shape.refined predicate '{predName}' expects '{entry.carrierTy.pretty}', got '{innerRef.erased.pretty}'." sp
+                    s!"Shape.refined predicate '{predName}' expects '{entry.carrierTy.pretty}', got '{innerRes.ty.erased.pretty}'." sp
 
   def resolveRawShapeFields {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
-      (predRes? : Option (PredResolver pol)) (sp : Span) :
-      List (String × RawShape) → ElabM (List (String × RefDataTy pol))
-    | [] => pure []
+      (shapeScope : List (String × ShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol) (sp : Span) :
+      List (String × RawShape) → ElabM (List (String × RefDataTy pol) × Bool)
+    | [] => pure ([], false)
     | (k, s) :: rest => do
         checkValidFieldName fp k sp
-        let τ ← resolveRawShape fp tagScope predRes? sp s
-        let rs ← resolveRawShapeFields fp tagScope predRes? sp rest
-        pure ((k, τ) :: rs)
+        let si ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp s
+        let (rs, restRef) ← resolveRawShapeFields fp tagScope shapeScope allShapeNames mode sp rest
+        pure ((k, si.ty) :: rs, si.hasRefined || restRef)
 
   def resolveRawShapeVariants {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
-      (predRes? : Option (PredResolver pol))
+      (shapeScope : List (String × ShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol)
       (disc : String) (sp : Span) :
-      List (String × RawShape) → ElabM (List (String × Σ fs : List (String × Bool × BaseTy), RefFields pol fs))
-    | [] => pure []
+      List (String × RawShape) →
+      ElabM (List (String × Σ fs : List (String × Bool × BaseTy), RefFields pol fs) × Bool)
+    | [] => pure ([], false)
     | (tag, vShape) :: rest => do
         checkValidFieldName fp tag sp
-        match vShape with
-        | .record fs =>
-            if hasDuplicateNames (fs.map (·.1)) then
-              elabFail fp "E_DUPLICATE_FIELD" s!"Duplicate field name in Shape.union variant '{tag}'." sp
+        let si ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp vShape
+        if si.topRefined then
+          elabFail fp "E_UNSUPPORTED_SHAPE"
+            s!"Shape.union variant '{tag}' must be a plain Shape.record(...) (not top-level Shape.refined)." sp
+        match si.ty with
+        | ⟨⟨false, .record fs⟩, ⟨.record rfs _, _⟩⟩ =>
             if (fs.map (·.1)).contains disc then
               elabFail fp "E_DUPLICATE_FIELD"
                 s!"Shape.union variant '{tag}' payload cannot shadow discriminant field '{disc}'." sp
-            let resolvedFs ← resolveRawShapeFields fp tagScope predRes? sp fs
-            let rs ← resolveRawShapeVariants fp tagScope predRes? disc sp rest
-            pure ((tag, listToRefFields (sortFields resolvedFs)) :: rs)
+            let (rs, restRef) ← resolveRawShapeVariants fp tagScope shapeScope allShapeNames mode disc sp rest
+            pure ((tag, ⟨fs, rfs⟩) :: rs, si.hasRefined || restRef)
         | _ =>
             elabFail fp "E_UNSUPPORTED_SHAPE"
               s!"Shape.union variant '{tag}' must be a Shape.record(...)." sp
@@ -597,7 +674,9 @@ def resolveRefParams {brands : List BrandMeta} (env : ElabEnv brands)
       let tctx := env.typeResCtx
       let τ ← match isBoundary, p.shape?, p.ty? with
         | true, some rawShape, optTy => do
-            let shapeRef ← resolveRawShape env.fp env.tagScope (some env.predResolver) sp rawShape
+            let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
+              (.attachRefined env.predResolver) sp rawShape
+            let shapeRef := shapeInfo.ty
             if let some rawAnn := optTy then
               let annRef ← resolveRawType env.fp tctx sp rawAnn
               checkBoundaryRefMatch env.fp p.name sp shapeRef annRef

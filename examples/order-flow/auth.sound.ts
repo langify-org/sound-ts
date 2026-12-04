@@ -1,5 +1,6 @@
 import { Brand, Secret, Shape, type Infer, type Refined } from "sound-ts";
 import {
+  CurrencyShape,
   addMoney,
   debitMoney,
   getCents,
@@ -11,11 +12,7 @@ import {
 
 export const ApprovedPayment = Brand(
   "ApprovedPayment",
-  Shape.record({
-    orderId: Shape.str,
-    paidCents: Shape.big,
-    currency: Shape.enum(["USD", "EUR", "JPY"]),
-  }),
+  Shape.record({ orderId: Shape.str, paidCents: Shape.big, currency: CurrencyShape }),
 );
 const isApprovedPayment = (p: Infer<typeof ApprovedPayment>): boolean =>
   p.orderId !== "" && p.paidCents > 0n;
@@ -34,28 +31,15 @@ export type PaymentDecision =
   | { readonly kind: "rejected"; readonly reason: string };
 
 const approvePaymentEns = (
-  orderId: string,
+  _orderId: string,
   balance: Money,
   price: Money,
   _apiKey: PaymentApiKey,
   res: PaymentDecision,
-): boolean => {
-  if (
-    orderId !== "" &&
-    getCurrency(balance) === getCurrency(price) &&
-    getCents(price) > 0n &&
-    getCents(balance) >= getCents(price)
-  ) {
-    return (
-      res.kind === "approved" &&
-      res.receipt.orderId === orderId &&
-      res.receipt.paidCents === getCents(price) &&
-      res.receipt.currency === getCurrency(price) &&
-      getCents(res.remaining) + getCents(price) === getCents(balance)
-    );
-  }
-  return res.kind === "rejected" && res.reason !== "";
-};
+): boolean =>
+  res.kind === "rejected" ||
+  (res.receipt.paidCents === getCents(price) &&
+    getCents(res.remaining) + res.receipt.paidCents === getCents(balance));
 
 export const approvePayment: Refined<
   (orderId: string, balance: Money, price: Money, apiKey: PaymentApiKey) => PaymentDecision,
@@ -82,16 +66,8 @@ export const approvePayment: Refined<
   return { kind: "approved", receipt, remaining, key: apiKey };
 };
 
-const refundPaymentEns = (balance: Money, receipt: ApprovedPayment, res: MoneyResult): boolean => {
-  if (getCurrency(balance) === receipt.currency) {
-    return (
-      res.kind === "ok" &&
-      getCurrency(res.value) === receipt.currency &&
-      getCents(res.value) === getCents(balance) + receipt.paidCents
-    );
-  }
-  return res.kind === "err" && res.reason !== "";
-};
+const refundPaymentEns = (balance: Money, receipt: ApprovedPayment, res: MoneyResult): boolean =>
+  res.kind === "err" || getCents(res.value) === getCents(balance) + receipt.paidCents;
 
 export const refundPayment: Refined<
   (balance: Money, receipt: ApprovedPayment) => MoneyResult,

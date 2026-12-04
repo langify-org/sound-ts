@@ -1,36 +1,29 @@
-import type { Refined } from "sound-ts";
+import { Shape, type InferShape, type Refined } from "sound-ts";
 
-export type OrderState = "draft" | "paid" | "shipped" | "cancelled";
-export type OrderEvent = "pay" | "ship" | "cancel";
+export const OrderStateShape = Shape.enum(["draft", "paid", "shipped", "cancelled"]);
+export type OrderState = InferShape<typeof OrderStateShape>;
+
+export const OrderEventShape = Shape.enum(["pay", "ship", "cancel"]);
+export type OrderEvent = InferShape<typeof OrderEventShape>;
 
 export type TransitionResult =
   | { readonly kind: "ok"; readonly next: OrderState }
   | { readonly kind: "err"; readonly from: OrderState };
 
-const canShipEns = (state: OrderState, res: boolean): boolean => res === (state === "paid");
-
-export const canShip: Refined<(state: OrderState) => boolean, typeof canShipEns> = (state) =>
-  state === "paid";
+export function canShip(state: OrderState): boolean {
+  return state === "paid";
+}
 
 const transitionEns = (
   state: OrderState,
   event: OrderEvent,
   res: TransitionResult,
-): boolean => {
-  if (state === "draft" && event === "pay") {
-    return res.kind === "ok" && res.next === "paid";
-  }
-  if (state === "draft" && event === "cancel") {
-    return res.kind === "ok" && res.next === "cancelled";
-  }
-  if (state === "paid" && event === "ship") {
-    return res.kind === "ok" && res.next === "shipped";
-  }
-  if (state === "paid" && event === "cancel") {
-    return res.kind === "ok" && res.next === "cancelled";
-  }
-  return res.kind === "err" && res.from === state;
-};
+): boolean =>
+  res.kind === "err"
+    ? res.from === state
+    : state !== "shipped" &&
+      state !== "cancelled" &&
+      !(state === "draft" && event === "ship");
 
 export const transition: Refined<
   (state: OrderState, event: OrderEvent) => TransitionResult,

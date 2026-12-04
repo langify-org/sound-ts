@@ -1545,4 +1545,340 @@ export const useHalf: Refined<(x: NonNeg) => bigint, typeof useHalfEns> = (x) =>
     assert.deepEqual(absRetRef.abstractFailures, []);
     assert.deepEqual(absRetRef.refuted, []);
   });
+
+  it("23. Reusable named Shape constants, cross-module Shape imports, InferShape<typeof ...>, and Shape hygiene rejections", () => {
+    // 23a. Shared named Shapes (enum, refined, record, opt, union, secret) + InferShape preserving refinements
+    const okRes = checkSources({
+      "defs.sound.ts": `
+import { Secret, Shape, type Infer, type InferShape } from "sound-ts";
+
+export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+export type Currency = InferShape<typeof CurrencyShape>;
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+
+const StrShape = Shape.str;
+export const ApiKey = Secret("ApiKey", StrShape);
+export type ApiKey = Infer<typeof ApiKey>;
+
+const OkPayloadShape = Shape.record({ cents: NonNegShape, currency: CurrencyShape });
+const ErrPayloadShape = Shape.record({ reason: Shape.str });
+export const ChargeShape = Shape.union("kind", { ok: OkPayloadShape, err: ErrPayloadShape });
+export type Charge = InferShape<typeof ChargeShape>;
+`,
+      "app.sound.ts": `
+import { Brand, Shape, boundary, type Infer, type InferShape } from "sound-ts";
+import {
+  ApiKey,
+  ChargeShape,
+  CurrencyShape,
+  NonNegShape,
+  type Charge,
+  type NonNeg,
+} from "./defs.sound.ts";
+
+export const SnapshotShape = Shape.record({
+  cents: NonNegShape,
+  currency: CurrencyShape,
+  fallback: Shape.opt(CurrencyShape),
+  apiKey: Shape.secret(ApiKey),
+});
+export type Snapshot = InferShape<typeof SnapshotShape>;
+
+export const TaggedCurrency = Brand("TaggedCurrency", CurrencyShape);
+export type TaggedCurrency = Infer<typeof TaggedCurrency>;
+
+export const readCents = boundary([SnapshotShape], (snap: Snapshot): NonNeg => snap.cents);
+export const inspectCharge = boundary([ChargeShape], (c: Charge): NonNeg =>
+  c.kind === "ok" ? c.cents : 0n,
+);
+export const tagUsd = (): TaggedCurrency => TaggedCurrency.wrap("USD");
+`,
+      // Type-only import of NonNegShape works in InferShape<typeof ...> and propagates [T] via specDepNames
+      "type_only_reader.sound.ts": `
+import type { InferShape } from "sound-ts";
+import type { NonNegShape } from "./defs.sound.ts";
+
+export type LocalNonNeg = InferShape<typeof NonNegShape>;
+
+export function addLocal(a: LocalNonNeg, b: LocalNonNeg): LocalNonNeg {
+  return a + b;
+}
+`,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    assert.deepEqual(okRes.refuted, []);
+    assert.deepEqual(okRes.abstractFailures, []);
+
+    const appMod = okRes.modules.find((m) => m.modName === "app")!;
+    // SnapshotShape & ChargeShape validate NonNegShape once at boundary -> zero refinement obligations in readCents
+    assert.ok(appMod.obligations.every((o) => o.fnName !== "readCents"));
+    assert.deepEqual(appMod.secrets, ["ApiKey"]);
+
+    const readerMod = okRes.modules.find((m) => m.modName === "type_only_reader")!;
+    assert.deepEqual(readerMod.deps, []);
+    assert.equal(readerMod.grade, "TESTED");
+    assert.equal(readerMod.stratum, "[T]");
+    assert.ok(
+      readerMod.obligations.some(
+        (o) => o.kind === "refinement" && o.fnName === "addLocal" && o.calleeName === "isNonNeg",
+      ),
+    );
+
+    // 23b. InferShape<typeof NonNegShape> enforces refinement (bad subtraction is REFUTED [P])
+    const badInferRef = checkSources({
+      "bad_ref.sound.ts": `
+import { Shape, type InferShape } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+
+export function badSub(a: NonNeg, b: NonNeg): NonNeg {
+  return a - b;
+}
+`,
+    });
+    assert.equal(badInferRef.ok, false);
+    assert.ok(
+      badInferRef.refuted?.some(
+        (o) => o.kind === "refinement" && o.fnName === "badSub" && o.calleeName === "isNonNeg",
+      ),
+    );
+
+    // 23c. Rejections: value-imported InferShape, cyclic/forward Shapes, type-only runtime Shape ref,
+    // Shape used as runtime data value / callee, refined Secret Shape, top-level refined union variant, annotated Shape const
+    assertRejectedCode(
+      {
+        "bad.sound.ts": `
+import { InferShape, Shape } from "sound-ts";
+export const S = Shape.str;
+export type T = InferShape<typeof S>;
+`,
+      },
+      "E_UNKNOWN_RUNTIME_IMPORT",
+    );
+
+    assertRejectedCode(
+      {
+        "cyc.sound.ts": `
+import { Shape } from "sound-ts";
+export const AShape = Shape.record({ b: BShape });
+export const BShape = Shape.record({ a: AShape });
+`,
+      },
+      "E_SHAPE_CYCLE",
+    );
+
+    assertRejectedCode(
+      {
+        "self_cyc.sound.ts": `
+import { Shape } from "sound-ts";
+export const LoopShape = Shape.opt(LoopShape);
+`,
+      },
+      "E_SHAPE_CYCLE",
+    );
+
+    assertRejectedCode(
+      {
+        "defs.sound.ts": `
+import { Shape } from "sound-ts";
+export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+`,
+        "bad_type_only.sound.ts": `
+import { boundary } from "sound-ts";
+import type { CurrencyShape } from "./defs.sound.ts";
+export const f = boundary([CurrencyShape], (c): string => c);
+`,
+      },
+      "E_UNKNOWN_SHAPE",
+    );
+
+    assertRejectedCode(
+      {
+        "as_val.sound.ts": `
+import { Shape } from "sound-ts";
+export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+export function leak(): string {
+  return CurrencyShape;
+}
+`,
+      },
+      "E_SHAPE_AS_VALUE",
+    );
+
+    assertRejectedCode(
+      {
+        "as_call.sound.ts": `
+import { Shape } from "sound-ts";
+export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+export function bad(): string {
+  return CurrencyShape();
+}
+`,
+      },
+      "E_NOT_CALLABLE",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_sec.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+const isNonEmpty = (s: string): boolean => s !== "";
+const NonEmptyShape = Shape.refined(Shape.str, isNonEmpty);
+export const K = Secret("K", NonEmptyShape);
+`,
+      },
+      "E_INVALID_SECRET_CARRIER",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_union_var.sound.ts": `
+import { Shape } from "sound-ts";
+const isPosRec = (r: { readonly x: bigint }): boolean => r.x > 0n;
+const RefRec = Shape.refined(Shape.record({ x: Shape.big }), isPosRec);
+export const U = Shape.union("kind", { a: RefRec, b: Shape.record({ y: Shape.str }) });
+`,
+      },
+      "E_UNSUPPORTED_SHAPE",
+    );
+
+    assertRejectedCode(
+      {
+        "ann_shape.sound.ts": `
+import { Shape } from "sound-ts";
+export const BadShape: string = Shape.str;
+`,
+      },
+      "E_SYNTAX",
+    );
+  });
+
+  it("24. Precondition-only Refined<Fn, undefined, typeof pre>: enforces callRequires, emits 0 ensures, skips Abstract fuzzing, rejects invalid forms", () => {
+    const LIB = `
+import { Shape, type InferShape, type Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+
+const geReq = (a: bigint, b: bigint): boolean => a >= b;
+
+export const safeSub: Refined<(a: bigint, b: bigint) => NonNeg, undefined, typeof geReq> = (
+  a,
+  b,
+) => a - b;
+`;
+
+    // 24a. Precondition-only callee assumes geReq in body (a - b : NonNeg), emits NO ensures,
+    // enforces callRequires at caller, and Abstract Mode does NOT falsely fuzz it!
+    const okRes = checkSources({
+      "lib.sound.ts": LIB,
+      "caller.sound.ts": `
+import type { Refined } from "sound-ts";
+import { safeSub, type NonNeg } from "./lib.sound.ts";
+
+const diffEns = (x: bigint, y: bigint, res: NonNeg): boolean =>
+  x >= y ? res === x - y : res === y - x;
+
+export const absDiff: Refined<(x: bigint, y: bigint) => NonNeg, typeof diffEns> = (x, y) => {
+  if (x >= y) {
+    return safeSub(x, y);
+  }
+  return safeSub(y, x);
+};
+`,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    assert.deepEqual(okRes.refuted, []);
+    assert.deepEqual(okRes.abstractFailures, []);
+
+    const libMod = okRes.modules.find((m) => m.modName === "lib")!;
+    assert.equal(libMod.contracts.length, 1);
+    assert.equal(libMod.contracts[0]?.fnName, "safeSub");
+    assert.equal(libMod.contracts[0]?.hasReq, true);
+    assert.equal(libMod.contracts[0]?.hasEns, false);
+    assert.ok(libMod.obligations.every((o) => o.kind !== "ensures"));
+    assert.ok(
+      libMod.obligations.some(
+        (o) => o.kind === "refinement" && o.fnName === "safeSub" && o.calleeName === "isNonNeg",
+      ),
+    );
+
+    const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
+    assert.equal(callerMod.grade, "TESTED");
+    assert.ok(
+      callerMod.obligations.some(
+        (o) => o.kind === "callRequires" && o.fnName === "absDiff" && o.calleeName === "safeSub",
+      ),
+    );
+
+    // 24b. Unguarded call to precondition-only safeSub is CONTRACT_REFUTED [P]
+    const badCall = checkSources({
+      "lib.sound.ts": LIB,
+      "bad_caller.sound.ts": `
+import { safeSub, type NonNeg } from "./lib.sound.ts";
+
+export function badDiff(x: bigint, y: bigint): NonNeg {
+  return safeSub(x, y);
+}
+`,
+    });
+    assert.equal(badCall.ok, false);
+    assert.ok(
+      badCall.refuted?.some(
+        (o) => o.kind === "callRequires" && o.fnName === "badDiff" && o.calleeName === "safeSub",
+      ),
+    );
+
+    // 24c. Invalid undefined forms are rejected
+    assertRejectedCode(
+      {
+        "bad_val.sound.ts": `
+import type { Refined } from "sound-ts";
+export type Bad = Refined<bigint, undefined>;
+`,
+      },
+      "E_CONTRACT_TYPE_MISMATCH",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_fn.sound.ts": `
+import type { Refined } from "sound-ts";
+export const f: Refined<(x: bigint) => bigint, undefined> = (x) => x;
+`,
+      },
+      "E_CONTRACT_TYPE_MISMATCH",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_val_req.sound.ts": `
+import type { Refined } from "sound-ts";
+const isPos = (x: bigint): boolean => x > 0n;
+export type Bad = Refined<bigint, undefined, typeof isPos>;
+`,
+      },
+      "E_CONTRACT_TYPE_MISMATCH",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_boundary_req.sound.ts": `
+import { Shape, boundary, type Refined } from "sound-ts";
+const isPos = (x: bigint): boolean => x > 0n;
+export const f: Refined<(x: bigint) => bigint, undefined, typeof isPos> = boundary(
+  [Shape.big],
+  (x): bigint => x,
+);
+`,
+      },
+      "E_BOUNDARY_REQUIRES",
+    );
+  });
 });

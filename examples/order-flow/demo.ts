@@ -83,20 +83,8 @@ console.log("[3] FSM transitions:", {
 });
 
 // 5. Secret Non-Interference ([P]): public audit output is independent of PaymentApiKey
-const auditA = summarizeAudit({
-  orderId: shipped.order.orderId,
-  state: shipped.order.state,
-  paidCents: shipped.order.paidCents,
-  currency: shipped.order.currency,
-  apiKey: keyA,
-});
-const auditB = summarizeAudit({
-  orderId: shipped.order.orderId,
-  state: shipped.order.state,
-  paidCents: shipped.order.paidCents,
-  currency: shipped.order.currency,
-  apiKey: keyB,
-});
+const auditA = summarizeAudit(shipped.order, keyA);
+const auditB = summarizeAudit(shipped.order, keyB);
 assert.equal(auditA, auditB);
 assert.equal(auditA, "order=ord-1001 state=shipped currency=USD");
 console.log("[4] Non-interfering audit summary:", auditA);
@@ -148,14 +136,16 @@ assert.throws(
 
 assert.throws(
   () =>
-    (summarizeAudit as (x: unknown) => unknown)({
-      orderId: "ord-bad",
-      state: "paid",
-      paidCents: 100n,
-      currency: "USD",
-      apiKey: keyA,
-      extraField: "forged",
-    }),
+    (summarizeAudit as (a: unknown, b: unknown) => unknown)(
+      {
+        orderId: "ord-bad",
+        state: "paid",
+        paidCents: 100n,
+        currency: "USD",
+        extraField: "forged",
+      },
+      keyA,
+    ),
   TypeError,
 );
 

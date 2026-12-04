@@ -88,14 +88,18 @@ export type Infer<B> =
 
 type PostPred<T> =
   [T] extends [(...args: infer A) => infer R]
-    ? (...args: [...A, R]) => boolean
+    ? ((...args: [...A, R]) => boolean) | undefined
     : (value: T) => boolean;
 type PrePred<T> =
   [T] extends [(...args: infer A) => unknown]
     ? (...args: A) => boolean
     : never;
 
-export type Refined<T, _Ens extends PostPred<T>, _Req extends PrePred<T> = PrePred<T>> = T;
+export type Refined<
+  T,
+  _Ens extends PostPred<T>,
+  _Req extends PrePred<T> = PrePred<T>,
+> = T;
 
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 
@@ -287,7 +291,7 @@ export const Shape = Object.freeze({
 
   opt<T>(inner: Shape<T>): Shape<T | undefined> {
     const innerNode = getShapeNode(inner, "Shape.opt");
-    if (innerNode.kind === "opt") {
+    if (unwrapRefinedNode(innerNode).kind === "opt") {
       throw new TypeError("Shape.opt: nested Shape.opt(Shape.opt(...)) is not allowed.");
     }
     return registerShape<T | undefined>({ kind: "opt", inner: innerNode });

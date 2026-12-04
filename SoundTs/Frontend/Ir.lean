@@ -23,17 +23,19 @@ structure Diagnostic where
   deriving Repr, DecidableEq
 
 inductive RawType where
-  | prim    (name : String)
-  | strLit  (val : String)
-  | ref     (name : String)
-  | record  (fields : List (String × RawType))
-  | union   (members : List RawType)
-  | refined (base : RawType) (ensPred : String) (reqPred? : Option String)
-  | fnType  (params : List (String × RawType)) (ret : RawType)
+  | prim       (name : String)
+  | strLit     (val : String)
+  | ref        (name : String)
+  | inferShape (shapeName : String)
+  | record     (fields : List (String × RawType))
+  | union      (members : List RawType)
+  | refined    (base : RawType) (ensPred? : Option String) (reqPred? : Option String)
+  | fnType     (params : List (String × RawType)) (ret : RawType)
   deriving Repr
 
 inductive RawShape where
   | prim    (name : String)
+  | ref     (name : String)
   | strEnum (lits : List String)
   | opt     (inner : RawShape)
   | secret  (secretName : String)
@@ -73,12 +75,13 @@ structure RawParam where
 
 inductive RawDecl where
   | typeAlias  (exported : Bool) (name : String) (ty : RawType) (span : Span)
+  | shapeDecl  (exported : Bool) (name : String) (shape : RawShape) (span : Span)
   | brandDecl  (isOpaque : Bool) (exported : Bool) (name : String) (tag : String)
                (shape : RawShape) (span : Span)
   | secretDecl (exported : Bool) (name : String) (tag : String) (shape : RawShape) (span : Span)
   | fnDecl     (exported : Bool) (isBoundary : Bool) (name : String) (params : List RawParam)
                (retTy : RawType) (body : List RawStmt) (span : Span)
-               (fnRef? : Option (String × Option String) := none)
+               (fnRef? : Option (Option String × Option String) := none)
                (rhsRetTy? : Option RawType := none)
   | valDecl    (exported : Bool) (name : String) (ty : RawType) (init : RawExpr) (span : Span)
   deriving Repr

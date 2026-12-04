@@ -227,6 +227,11 @@ private def expectTypeQueryIdent (fp : String) (n : TsCstNode) (ctx : String) : 
   | other =>
       fail fp "E_SYNTAX" s!"{ctx}: expected 'typeof <ident>', got '{other.kind}'." other.span
 
+private def expectOptTypeQueryIdent (fp : String) (n : TsCstNode) (ctx : String) :
+    ExtractM (Option String) := do
+  if isTok "UndefinedKeyword" "undefined" n then pure none
+  else pure (some (← expectTypeQueryIdent fp n ctx))
+
 mutual
   private def extractType (fp : String) (n : TsCstNode) : ExtractM RawType :=
     match n with
@@ -253,6 +258,11 @@ mutual
               | .branch "SyntaxList" _ [tqNode] =>
                   pure (.ref (← expectTypeQueryIdent fp tqNode "Infer<typeof ...>"))
               | _ => fail fp "E_SYNTAX" "Infer<...> requires 'Infer<typeof BrandName>'." sp
+            else if isIdentRaw "InferShape" fnIdent then
+              match argsNode with
+              | .branch "SyntaxList" _ [tqNode] =>
+                  pure (.inferShape (← expectTypeQueryIdent fp tqNode "InferShape<typeof ...>"))
+              | _ => fail fp "E_SYNTAX" "InferShape<...> requires 'InferShape<typeof ShapeName>'." sp
             else if isIdentRaw "Refined" fnIdent then
               let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Refined"
               match hTA : typeArgs with
@@ -261,22 +271,22 @@ mutual
                     have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
                     omega
                   let baseTy ← extractType fp baseNode
-                  let ensPred ← expectTypeQueryIdent fp ensNode "Refined<T, typeof ens>"
-                  pure (.refined baseTy ensPred none)
+                  let ensPred? ← expectOptTypeQueryIdent fp ensNode "Refined<T, typeof ens>"
+                  pure (.refined baseTy ensPred? none)
               | [baseNode, ensNode, reqNode] =>
                   have : sizeOf baseNode < sizeOf argsNode := by
                     have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
                     omega
                   let baseTy ← extractType fp baseNode
-                  let ensPred ← expectTypeQueryIdent fp ensNode "Refined<T, typeof ens, typeof req>"
-                  let reqPred ← expectTypeQueryIdent fp reqNode "Refined<T, typeof ens, typeof req>"
-                  pure (.refined baseTy ensPred (some reqPred))
+                  let ensPred? ← expectOptTypeQueryIdent fp ensNode "Refined<T, typeof ens | undefined, typeof req>"
+                  let reqPred ← expectTypeQueryIdent fp reqNode "Refined<T, typeof ens | undefined, typeof req>"
+                  pure (.refined baseTy ensPred? (some reqPred))
               | _ =>
                   fail fp "E_SYNTAX"
-                    "Refined<...> requires 2 or 3 arguments: 'Refined<T, typeof ens>' or 'Refined<T, typeof ens, typeof req>'." sp
+                    "Refined<...> requires 2 or 3 arguments: 'Refined<T, typeof ens>' or 'Refined<T, typeof ens | undefined, typeof req>'." sp
             else
               fail fp "E_SYNTAX"
-                "Generic type references are only supported for 'Infer<typeof ...>' and 'Refined<T, typeof ens, typeof req?>'." sp
+                "Generic type references are only supported for 'Infer<typeof ...>', 'InferShape<typeof ...>', and 'Refined<T, typeof ens | undefined, typeof req?>'." sp
         | "FunctionType", [lp, paramsNode, rp, arrow, retNode] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
               isTok "EqualsGreaterThanToken" "=>" arrow)
@@ -362,6 +372,8 @@ private def matchShapeMember? : TsCstNode → Option String
 mutual
   private def extractShape (fp : String) (n : TsCstNode) : ExtractM RawShape :=
     match n with
+    | .leaf "Identifier" sp raw none false => do
+        pure (.ref (← expectIdent fp (.leaf "Identifier" sp raw none false) "Shape reference"))
     | .branch k sp cs =>
         match k, cs with
         | "ParenthesizedExpression", [l, inner, r] => do
@@ -796,6 +808,12 @@ private def zipTypedBoundaryParams (fp : String) (sp : TsSpan) :
       fail fp "E_SYNTAX"
         s!"boundary(...) arity mismatch: type has {ls.length}, shapes has {shs.length}, arrow has {rs.length} parameter(s)." sp
 
+private def isShapeExpr (n : TsCstNode) : Bool :=
+  match (unwrapParens n).1 with
+  | .branch "PropertyAccessExpression" _ _ => (matchShapeMember? (unwrapParens n).1).isSome
+  | .branch "CallExpression" _ (callee :: _) => (matchShapeMember? (unwrapParens callee).1).isSome
+  | _ => false
+
 private def isReservedBuilderCall (n : TsCstNode) : Bool :=
   match (unwrapParens n).1 with
   | .branch "CallExpression" _ (callee :: _) =>
@@ -836,7 +854,10 @@ private def extractBoundaryParts (fp : String) (sp : TsSpan) (initNode : TsCstNo
 
 private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan)
     (initNode : TsCstNode) : ExtractM RawDecl :=
-  match (unwrapParens initNode).1 with
+  let unwrapped := (unwrapParens initNode).1
+  if isShapeExpr unwrapped then do
+    pure (.shapeDecl exported name (← extractShape fp unwrapped) (toSpan sp))
+  else match unwrapped with
   | .branch "ArrowFunction" _ _ => do
       let (arrowParams, retTy?, body) ← extractArrow fp s!"const {name}" (unwrapParens initNode).1
       let params ← arrowParams.mapM fun (pName, pTy?) => do
@@ -890,7 +911,7 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
 
 private def extractTopFnFromLhs (fp name : String) (exported : Bool) (sp : TsSpan)
     (lhsParams : List (String × RawType)) (lhsRet : RawType)
-    (fnRef? : Option (String × Option String)) (initNode : TsCstNode) : ExtractM RawDecl := do
+    (fnRef? : Option (Option String × Option String)) (initNode : TsCstNode) : ExtractM RawDecl := do
   let unwrapped := (unwrapParens initNode).1
   if isBoundaryCall initNode then
     let (shapes, arrowParams, arrowRetTy?, body) ← extractBoundaryParts fp sp initNode
@@ -922,13 +943,13 @@ private def extractTopConst (fp : String) (exported : Bool) (sp : TsSpan) (cs : 
           let name ← expectIdent fp nameNode "Top-level const"
           let lhsTy ← extractType fp tyNode
           match lhsTy with
-          | .refined (.fnType lhsParams lhsRet) ensPred reqPred? =>
-              extractTopFnFromLhs fp name exported sp lhsParams lhsRet (some (ensPred, reqPred?)) initNode
+          | .refined (.fnType lhsParams lhsRet) ensPred? reqPred? =>
+              extractTopFnFromLhs fp name exported sp lhsParams lhsRet (some (ensPred?, reqPred?)) initNode
           | .fnType lhsParams lhsRet =>
               extractTopFnFromLhs fp name exported sp lhsParams lhsRet none initNode
           | _ => do
-              guardSyntax (!isReservedBuilderCall initNode)
-                fp "Brand/Opaque/Secret/boundary declarations cannot have a non-function type annotation on the variable." sp
+              guardSyntax (!isReservedBuilderCall initNode && !isShapeExpr initNode)
+                fp "Brand/Opaque/Secret/Shape/boundary declarations cannot have a non-function type annotation on the variable." sp
               pure (.valDecl exported name lhsTy (← extractExpr fp initNode) (toSpan sp))
       | _ => fail fp "E_SYNTAX" "Top-level 'const' requires a plain identifier and initializer." sp
   | _ => fail fp "E_SYNTAX" "Top-level variables must be single 'const' declarations." sp

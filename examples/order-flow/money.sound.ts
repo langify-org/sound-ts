@@ -1,13 +1,15 @@
-import { Opaque, Shape, type Infer, type Refined } from "sound-ts";
+import { Opaque, Shape, type Infer, type InferShape, type Refined } from "sound-ts";
 
-export type Currency = "USD" | "EUR" | "JPY";
+export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
+export type Currency = InferShape<typeof CurrencyShape>;
 
 export const isNonNeg = (n: bigint): boolean => n >= 0n;
-export type NonNeg = Refined<bigint, typeof isNonNeg>;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
 
 export const Money = Opaque(
   "Money",
-  Shape.record({ cents: Shape.big, currency: Shape.enum(["USD", "EUR", "JPY"]) }),
+  Shape.record({ cents: Shape.big, currency: CurrencyShape }),
 );
 const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
 export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
@@ -16,26 +18,17 @@ export type MoneyResult =
   | { readonly kind: "ok"; readonly value: Money }
   | { readonly kind: "err"; readonly reason: string };
 
-const mkMoneyEns = (cents: NonNeg, currency: Currency, res: Money): boolean =>
-  Money.unwrap(res).cents === cents && Money.unwrap(res).currency === currency;
-
-export const mkMoney: Refined<(cents: NonNeg, currency: Currency) => Money, typeof mkMoneyEns> = (
-  cents,
-  currency,
-) => Money.wrap({ cents, currency });
+export function mkMoney(cents: NonNeg, currency: Currency): Money {
+  return Money.wrap({ cents, currency });
+}
 
 const sameCurrency = (a: Money, b: Money): boolean =>
   Money.unwrap(a).currency === Money.unwrap(b).currency;
 
-const addMoneyEns = (a: Money, b: Money, res: Money): boolean =>
-  Money.unwrap(res).currency === Money.unwrap(a).currency &&
-  Money.unwrap(res).cents === Money.unwrap(a).cents + Money.unwrap(b).cents;
-
-export const addMoney: Refined<
-  (a: Money, b: Money) => Money,
-  typeof addMoneyEns,
-  typeof sameCurrency
-> = (a, b) =>
+export const addMoney: Refined<(a: Money, b: Money) => Money, undefined, typeof sameCurrency> = (
+  a,
+  b,
+) =>
   Money.wrap({
     cents: Money.unwrap(a).cents + Money.unwrap(b).cents,
     currency: Money.unwrap(a).currency,

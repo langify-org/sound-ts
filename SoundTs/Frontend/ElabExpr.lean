@@ -70,7 +70,12 @@ mutual
             | none => elabFail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
         | some ⟨.fn _ _ _, _⟩ =>
             elabFail env.fp "E_FIRST_ORDER" s!"Function '{name}' is first-order and cannot be used as a value." sp
-        | _ => elabFail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
+        | _ =>
+            if (lookupAssoc env.shapeScope name).isSome then
+              elabFail env.fp "E_SHAPE_AS_VALUE"
+                s!"Shape descriptor '{name}' cannot be used as a runtime data value in expressions." sp
+            else
+              elabFail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
     | .un "!" a _ => do
         let rt ← checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) a
         let res := match rt.term with
@@ -222,7 +227,11 @@ mutual
             pure ⟨⟨sig.ret, retRef⟩, ⟨res, argObs ++ callObs⟩⟩
         | some ⟨.val τ, _⟩ =>
             elabFail env.fp "E_NOT_CALLABLE" s!"Value '{fnName}' of type '{τ.erased.pretty}' is not callable." sp
-        | _ => elabFail env.fp "E_UNKNOWN_FN" s!"Unknown function '{fnName}'." sp
+        | _ =>
+            if (lookupAssoc env.shapeScope fnName).isSome then
+              elabFail env.fp "E_NOT_CALLABLE" s!"Shape descriptor '{fnName}' is not callable." sp
+            else
+              elabFail env.fp "E_UNKNOWN_FN" s!"Unknown function '{fnName}'." sp
     | .wrap bName arg sp =>
         match lookupAssoc env.tagScope bName with
         | some ⟨tag, car, .brand owner _⟩ =>

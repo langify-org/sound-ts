@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Brand, Opaque, Secret, Shape, boundary, type Infer, type Refined } from "sound-ts";
+import {
+  Brand,
+  Opaque,
+  Secret,
+  Shape,
+  boundary,
+  type Infer,
+  type InferShape,
+  type Refined,
+} from "sound-ts";
 
 const AdminUser = Brand("AdminUser", Shape.record({ role: Shape.str, name: Shape.str }));
 type AdminUser = Infer<typeof AdminUser>;
@@ -217,7 +226,7 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
     type PosMoney = Refined<Infer<typeof Money>, typeof isMoney>;
 
-    // Function Π-type refinement with post & pre predicates
+    // Function Π-type refinement with post & pre predicates, plus precondition-only (undefined _Ens)
     const clampReq = (_x: bigint, lo: bigint, hi: bigint): boolean => lo <= hi;
     const clampEns = (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean =>
       lo <= res && res <= hi;
@@ -226,6 +235,11 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
       typeof clampEns,
       typeof clampReq
     > = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
+
+    const geReq = (a: bigint, b: bigint): boolean => a >= b;
+    const safeSub: Refined<(a: bigint, b: bigint) => bigint, undefined, typeof geReq> = (a, b) =>
+      a - b;
+    assert.equal(safeSub(10n, 3n), 7n);
 
     const n: NonNeg = 5n;
     const r: Range = { min: 0n, max: 10n };
@@ -247,6 +261,8 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     type _BadRetRef = Refined<bigint, typeof badReturnPred>;
     // @ts-expect-error _Req on non-function value refinement must be rejected
     type _BadValReq = Refined<bigint, typeof isNonNeg, typeof isNonNeg>;
+    // @ts-expect-error Value refinement cannot omit predicate with undefined
+    type _BadValUndef = Refined<bigint, undefined>;
     const badFnEns = (_x: bigint, res: string): boolean => res !== "";
     // @ts-expect-error Function postcondition return-value parameter must match return type bigint
     type _BadFnEns = Refined<(x: bigint) => bigint, typeof badFnEns>;
@@ -287,8 +303,45 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     assert.throws(() => rawRefined(Shape.big, "not-a-fn"), TypeError);
     assert.throws(() => Brand("BadRefOpt", Shape.refined(Shape.opt(Shape.big), () => true)), TypeError);
     assert.throws(() => Opaque("BadRefOpt", Shape.refined(Shape.opt(Shape.big), () => true)), TypeError);
+    assert.throws(() => Shape.opt(Shape.refined(Shape.opt(Shape.big), () => true)), TypeError);
     assert.throws(
       () => Secret("BadRefSecret", Shape.refined(Shape.str, () => true) as unknown as Shape<string>),
+      TypeError,
+    );
+
+    // 3. InferShape<typeof FooShape> single source of truth across enum/record/union/opt/refined
+    const CurShape = Shape.enum(["USD", "EUR", "JPY"]);
+    type Cur = InferShape<typeof CurShape>;
+    const OkPayload = Shape.record({ cents: NonNegShape, currency: CurShape });
+    const ErrPayload = Shape.record({ reason: Shape.str });
+    const ResShape = Shape.union("kind", { ok: OkPayload, err: ErrPayload });
+    type Res = InferShape<typeof ResShape>;
+    const SnapShape = Shape.record({
+      cur: CurShape,
+      cents: NonNegShape,
+      optCur: Shape.opt(CurShape),
+      last: ResShape,
+    });
+    type Snap = InferShape<typeof SnapShape>;
+
+    const checkSnap = boundary([SnapShape], (snap: Snap): Cur => snap.cur);
+    const sampleSnap: Snap = {
+      cur: "USD",
+      cents: 100n,
+      optCur: undefined,
+      last: { kind: "ok", cents: 50n, currency: "EUR" },
+    };
+    const sampleRes: Res = sampleSnap.last;
+    assert.equal(sampleRes.kind, "ok");
+    assert.equal(checkSnap(sampleSnap), "USD");
+    assert.throws(
+      () =>
+        checkSnap({
+          cur: "USD",
+          cents: 100n,
+          optCur: undefined,
+          last: { kind: "ok", cents: -5n, currency: "EUR" },
+        }),
       TypeError,
     );
   });
