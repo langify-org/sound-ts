@@ -1,0 +1,16 @@
+{
+  "name": "sound-ts-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test *.test.ts"
+  },
+  "devDependencies": {
+    "@sound-ts/cli": "workspace:*",
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0",
+    "sound-ts": "workspace:*",
+    "typescript": "^5.8.0"
+  }
+}

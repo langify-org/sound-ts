@@ -1,9 +1,11 @@
 import Lean.Data.Json
-import SoundTs
+import SoundTs.Frontend.Elaborate
+import SoundTs.Cli.Manifest
+import SoundTs.Cli.Oracle
 
 /-!
-  SoundTsKernel (`sound-ts-kernel` CLI Binary)
-  =============================================
+  SoundTs/Cli/Main.lean (`sound-ts-kernel` CLI Binary)
+  =====================================================
   JSON-over-stdin/stdout kernel executing:
   - `check`: `SoundTs.checkProject` + manifest report (`verifiedProject_sound`).
   - `eval`: `SoundTs.evalProjectExport` (Term-seam oracle running `Residual.evalDAG`).

@@ -166,8 +166,11 @@ importers:
 
   .: {}
 
-  packages/sound-ts:
+  packages/cli:
     dependencies:
+      sound-ts:
+        specifier: workspace:*
+        version: link:../sound-ts
       typescript:
         specifier: ^5.8.0
         version: 5.9.3
@@ -175,6 +178,27 @@ importers:
       '@types/node':
         specifier: ^22.0.0 || ^24.0.0 || ^26.0.0
         version: 26.6.11
+
+  packages/sound-ts:
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  tests:
+    devDependencies:
+      '@sound-ts/cli':
+        specifier: workspace:*
+        version: link:../packages/cli
+      '@types/node':
+        specifier: ^22.0.0 || ^24.0.0 || ^26.0.0
+        version: 26.6.11
+      sound-ts:
+        specifier: workspace:*
+        version: link:../packages/sound-ts
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
 
 packages:
 

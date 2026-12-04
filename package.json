@@ -6,9 +6,10 @@
     "node": ">=26.0.0"
   },
   "scripts": {
+    "build:model": "lake build SoundTs.Model.Cert",
     "build:kernel": "lake build sound-ts-kernel",
-    "test:formal": "lake build",
-    "test:ts": "pnpm --filter sound-ts run typecheck && pnpm --filter sound-ts test",
+    "test:formal": "lake build SoundTs.Model.Cert && lake build",
+    "test:ts": "pnpm -r run typecheck && pnpm --filter sound-ts-tests test",
     "test": "pnpm run test:formal && pnpm run test:ts"
   }
 }

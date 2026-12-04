@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Sealed, Shape, boundary, type Infer } from "../src/runtime.ts";
+import { Sealed, Shape, boundary, type Infer } from "sound-ts";
 
 const AdminUser = Sealed(
   "AdminUser",

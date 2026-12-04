@@ -1,10 +1,11 @@
-import SoundTs.Project
+import SoundTs.Model.Project
+import SoundTs.Frontend.RawAst
 
 /-!
-  SoundTs/Elaborate.lean
-  =======================
+  SoundTs/Frontend/Elaborate.lean
+  ================================
   Minimal bidirectional elaborator from untrusted `RawProject` (`*.sound.ts` files only) into a
-  proof-carrying `VerifiedProject`:
+  proof-carrying `VerifiedProject` (defined in `SoundTs.Model.Project`):
   - Pass 1: Collect unique `BrandMeta`s (carriers derived directly from `RawShape`) & type aliases
             in topological order.
   - Pass 2: Compile every brand predicate as a closed term and prove `NoIntroGates` via upstream
@@ -19,7 +20,55 @@ namespace SoundTs
 
 open Residual
 
-/-! ## 1. Error Monad & Identifier Hygiene -/
+/-! ## 1. Error Monad, Context, Topological Sort & Identifier Hygiene -/
+
+inductive CtxEntry where
+  | val    (ty : DataTy)
+  | fn     (sig : FnSig)
+  | modRec (exports : List (String × ExportSig))
+
+@[reducible] def CtxEntry.toRTy : CtxEntry → RTy tsPrimSig
+  | .val d     => d.toRTy
+  | .fn f      => f.toRTy
+  | .modRec es => exportsToRTy es
+
+inductive Ctx : List (RTy tsPrimSig) → Type where
+  | nil  : Ctx []
+  | cons (name : String) (entry : CtxEntry) {Γ : List (RTy tsPrimSig)} (rest : Ctx Γ) :
+      Ctx (entry.toRTy :: Γ)
+
+structure CtxHit (Γ : List (RTy tsPrimSig)) where
+  entry : CtxEntry
+  mem   : Mem entry.toRTy Γ
+
+def Ctx.lookup : ∀ {Γ}, Ctx Γ → String → Option (CtxHit Γ)
+  | _, .nil, _ => none
+  | _, .cons n e rest, target =>
+      if n == target then some ⟨e, .here⟩
+      else (rest.lookup target).map (fun ⟨e', m⟩ => ⟨e', .there m⟩)
+
+def Ctx.contains {Γ} (ctx : Ctx Γ) (name : String) : Bool :=
+  (ctx.lookup name).isSome
+
+private def soundDepsOf (f : RawFile) : List String :=
+  (f.imports.filter (fun imp => imp.kind == "sound-file")).map (·.resolvedMod)
+
+private def topoSortAux : Nat → List RawFile → List RawFile → Except String (List RawFile)
+  | _, [], acc => .ok acc.reverse
+  | 0, rem, _ =>
+      .error s!"Circular import dependency among sound modules: {String.intercalate ", " (rem.map (·.modName))}"
+  | fuel + 1, rem, acc =>
+      let placed := acc.map (·.modName)
+      let ready := rem.filter (fun f => (soundDepsOf f).all (fun d => placed.contains d))
+      if ready.isEmpty then
+        .error s!"Circular or unresolved import dependency among sound modules: {String.intercalate ", " (rem.map (·.modName))}"
+      else
+        let readyNames := ready.map (·.modName)
+        let nextRem := rem.filter (fun f => !readyNames.contains f.modName)
+        topoSortAux fuel nextRem (ready.reverse ++ acc)
+
+def topoSortSoundFiles (files : List RawFile) : Except String (List RawFile) :=
+  topoSortAux (files.length + 1) files []
 
 abbrev ElabM (α : Type) := Except (List Diagnostic) α
 
@@ -128,22 +177,6 @@ private structure ElabEnv (brands : List BrandMeta) (decls : BrandTable (project
   modName    : Mod
   typeEnv    : List (String × DataTy)
   brandScope : List (String × BrandMeta)
-
-private def mkTrySeal {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
-    {m : Mod} {Γ : List (RTy tsPrimSig)} {carRTy : RTy tsPrimSig}
-    (tag : Tag) (hIntro : (projectPol brands).canIntro tag m = true)
-    (cb : CompiledBrand (projectPol brands))
-    (hFind : decls.find? (fun b => b.info.tag == tag) = some cb)
-    (hMod : cb.info.owner = m)
-    (hCar : cb.info.carrier.toRTy = carRTy)
-    (arg : CTerm (ownerOfFromMeta brands) decls m Γ carRTy) :
-    CTerm (ownerOfFromMeta brands) decls m Γ (.sum (.box tag carRTy) .bool) := by
-  subst hMod
-  subst hCar
-  exact CTerm.trySeal tag hIntro cb.pred cb.hNoInt.toUsesDeclPreds arg (fun _ v _ hTrue => by
-    dsimp [declBrandPs]
-    rw [hFind]
-    exact ⟨rfl, hTrue⟩)
 
 /-- Strip outer Positive-Seal brands to expose underlying carrier (`canElim` is always `true`). -/
 private def unwrapBrands {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
@@ -565,6 +598,7 @@ private def checkFnBody {brands : List BrandMeta} {decls : BrandTable (projectPo
 
 private structure Pass1Brand where
   info       : BrandMeta
+  span       : Span
   fp         : String
   typeEnv    : List (String × DataTy)
   brandScope : List (String × BrandMeta)
@@ -651,13 +685,13 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
             s!"Brand '{tag}' carrier cannot be optional ('T | undefined')." sp
         let bm : BrandMeta := {
           localName := name, tag := tag, owner := f.modName,
-          carrier := carrierData.base, span := sp
+          carrier := carrierData.base
         }
         let brandTy : DataTy := .plain (.brand tag carrierData.base)
         typeEnv := (name, brandTy) :: typeEnv
         brandScope := (name, bm) :: brandScope
         p1Brands := p1Brands ++ [{
-          info := bm, fp := f.filePath, typeEnv := typeEnv, brandScope := brandScope,
+          info := bm, span := sp, fp := f.filePath, typeEnv := typeEnv, brandScope := brandScope,
           paramName := paramName, paramTy? := paramTy?, predBody := predBody
         }]
         if exported then
@@ -673,21 +707,21 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
 private def pass2CompileBrand (allBrands : List BrandMeta) (b : Pass1Brand) :
     ElabM { cb : CompiledBrand (projectPol allBrands) // cb.info = b.info } := do
   if let some rawAnn := b.paramTy? then
-    let annTy ← resolveRawType b.fp b.typeEnv b.info.span rawAnn
+    let annTy ← resolveRawType b.fp b.typeEnv b.span rawAnn
     if annTy != DataTy.plain b.info.carrier then
       fail b.fp "E_CARRIER_MISMATCH"
         s!"Predicate parameter annotation '{annTy.pretty}' does not match Shape carrier '{b.info.carrier.pretty}'."
-        b.info.span
+        b.span
   let env : ElabEnv allBrands ([] : BrandTable (projectPol allBrands)) := {
     fp := b.fp, modName := b.info.owner, typeEnv := b.typeEnv, brandScope := b.brandScope
   }
   let ctx : Ctx [b.info.carrier.toRTy] := .cons b.paramName (.val (.plain b.info.carrier)) .nil
-  let predT ← checkStmts env ctx (.plain .bool) b.predBody b.info.span
+  let predT ← checkStmts env ctx (.plain .bool) b.predBody b.span
   if hNo : NoIntroGates predT.1 then
     pure ⟨{ info := b.info, pred := predT.1, hNoInt := hNo }, rfl⟩
   else
     fail b.fp "E_GATE_IN_PRED"
-      s!"Brand '{b.info.tag}' predicate cannot contain '.seal' or '.trySeal' gates." b.info.span
+      s!"Brand '{b.info.tag}' predicate cannot contain '.seal' or '.trySeal' gates." b.span
 
 private def pass2CompileAll (allBrands : List BrandMeta) :
     (bs : List Pass1Brand) →
@@ -835,48 +869,10 @@ private def elabModule {brands : List BrandMeta} {decls : BrandTable (projectPol
       exports  := modExports
       depNames := pm.depNames
     }
+    hExpTy := rfl
   }
 
-/-! ## 5. `VerifiedProject` & Entrypoint `checkProject` -/
-
-structure VerifiedProject where
-  brands      : List BrandMeta
-  decls       : BrandTable (projectPol brands)
-  hBrandSync  : decls.map (·.info) = brands
-  hUniqueTags : hasDuplicateNames (brands.map (·.tag)) = false
-  numMods     : Nat
-  dag         : ModuleDAG numMods (CheckedMod (ownerOfFromMeta brands) decls)
-  hWellLinked : ∀ i : Fin numMods,
-    dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy
-
-@[reducible] def VerifiedProject.pol (p : VerifiedProject) : BoundaryPolicy :=
-  projectPol p.brands
-
-@[reducible] def VerifiedProject.ownerOf (p : VerifiedProject) : Tag → Option Mod :=
-  ownerOfFromMeta p.brands
-
-private def checkAllWellLinked {pol : BoundaryPolicy} {ownerOf : Tag → Option Mod}
-    {decls : BrandTable pol} {n : Nat}
-    (dag : ModuleDAG n (CheckedMod ownerOf decls)) :
-    Except String (PLift (∀ i : Fin n, dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy)) :=
-  let rec go : (k : Nat) → (hk : k ≤ n) →
-      Except String (PLift (∀ i : Fin n, i.val < k →
-        dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy))
-    | 0, _ => .ok ⟨fun i hi => absurd hi (Nat.not_lt_zero i.val)⟩
-    | k + 1, hk => do
-        let ⟨prev⟩ ← go k (Nat.le_of_succ_le hk)
-        let cur : Fin n := ⟨k, hk⟩
-        if heq : dagSig (dag.mapImpl (·.base)) cur = some (dag.impl cur).base.expTy then
-          .ok ⟨fun i hi =>
-            if hlt : i.val < k then prev i hlt
-            else
-              have hEqFin : i = cur := Fin.ext (Nat.le_antisymm (Nat.lt_succ_iff.mp hi) (Nat.not_lt.mp hlt))
-              hEqFin ▸ heq⟩
-        else
-          .error s!"DAG link signature mismatch at module '{(dag.impl cur).base.modName}'."
-  do
-    let ⟨all⟩ ← go n (Nat.le_refl n)
-    .ok ⟨fun i => all i i.isLt⟩
+/-! ## 5. Entrypoint `checkProject` -/
 
 def checkProject (req : RawProject) : ElabM VerifiedProject := do
   if req.files.isEmpty then
@@ -902,38 +898,8 @@ def checkProject (req : RawProject) : ElabM VerifiedProject := do
     for pm in p1Mods do
       let cm ← elabModule checkedList pm
       checkedList := checkedList ++ [cm]
-    let arr := checkedList.toArray
-    let names := checkedList.map (·.base.modName)
-    let n := arr.size
-    let mut depList : List (Σ i : Fin n, { ds : List (Fin n) // ∀ j ∈ ds, j.val < i.val }) := []
-    for hIdx : idx in [0:n] do
-      let i : Fin n := ⟨idx, hIdx.upper⟩
-      let cm := arr[i]
-      match buildVerifiedDeps names i cm.surface.depNames with
-      | .ok ds   => depList := depList ++ [⟨i, ds⟩]
-      | .error e => fail cm.surface.filePath "E_DEP_ORDER" e
-    -- Build ModuleDAG directly from indexed lookup
-    let depsOf (i : Fin n) : { ds : List (Fin n) // ∀ j ∈ ds, j.val < i.val } :=
-      match depList.find? (fun p => p.1 == i) with
-      | some ⟨j, ds⟩ =>
-          if hEq : j = i then hEq ▸ ds else ⟨[], fun _ h => by cases h⟩
-      | none => ⟨[], fun _ h => by cases h⟩
-    let dag : ModuleDAG n (CheckedMod (ownerOfFromMeta allBrands) decls) := {
-      deps    := fun i => (depsOf i).1
-      acyclic := fun i j hj => (depsOf i).2 j hj
-      impl    := fun i => arr[i]
-    }
-    match checkAllWellLinked dag with
-    | .ok ⟨hLinked⟩ =>
-        pure {
-          brands      := allBrands
-          decls       := decls
-          hBrandSync  := hSync
-          hUniqueTags := hUniq
-          numMods     := n
-          dag         := dag
-          hWellLinked := hLinked
-        }
+    match VerifiedProject.assemble allBrands decls hSync hUniq checkedList with
+    | .ok vp   => pure vp
     | .error e => fail "<project>" "E_LINK_MISMATCH" e
   else
     fail "<project>" "E_DUPLICATE_BRAND_TAG" "Duplicate brand tag declared in project."

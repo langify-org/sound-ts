@@ -1,0 +1,24 @@
+{
+  "name": "@sound-ts/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/cli.ts",
+    "./parser": "./src/parser.ts"
+  },
+  "bin": {
+    "sound-ts": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "typescript": "^5.8.0"
+  },
+  "peerDependencies": {
+    "sound-ts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0"
+  }
+}

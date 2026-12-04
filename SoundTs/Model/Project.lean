@@ -1,14 +1,14 @@
 import Residual.Bridge.ModularBoundary
-import SoundTs.Types
-import SoundTs.RawAst
+import SoundTs.Model.Types
 
 /-!
-  SoundTs/Project.lean
-  =====================
-  Core project structures, universal ownership policy (`projectPol`, `projectPol_intro_owner`),
-  brand predicate tables (`CompiledBrand`, `declBrandPs`, `UsesDeclPreds`, `NoIntroGates`),
-  proof-carrying term smart constructors (`CTerm`), first-order context (`Ctx`), and total
-  acyclic topological sorting for `ModuleDAG`.
+  SoundTs/Model/Project.lean
+  ===========================
+  Pure verification model (ZERO dependency on `Frontend`, `Lean.Data.Json`, `IO`, or `Span`):
+  - Brand metadata (`BrandMeta`), ownership policy (`projectPol`, `projectPol_intro_owner`).
+  - Compiled brand predicate tables (`CompiledBrand`, `declBrandPs`, `UsesDeclPreds`, `NoIntroGates`).
+  - Proof-carrying term constructors (`CTerm`, `mkTrySeal`).
+  - Proof-carrying checked modules (`CheckedMod` with `hExpTy`) and `VerifiedProject.assemble`.
 
   ZERO `partial def`, ZERO `sorry`, ZERO custom axioms.
 -/
@@ -24,7 +24,6 @@ structure BrandMeta where
   tag       : Tag
   owner     : Mod
   carrier   : BaseTy
-  span      : Span
   deriving DecidableEq
 
 def ownerOfFromMeta (brands : List BrandMeta) (tag : Tag) : Option Mod :=
@@ -32,7 +31,7 @@ def ownerOfFromMeta (brands : List BrandMeta) (tag : Tag) : Option Mod :=
 
 /-- Global project `BoundaryPolicy`:
     - `canIntro tag m = true` iff `ownerOf tag = some m` (owner-only introduction).
-    - `canElim  tag m = true` always (Positive Seal: structural read allowed everywhere). -/
+    - `canElim  tag m = true` always in Step 1 (generalized to ownership lookup in Step 2). -/
 def projectPol (brands : List BrandMeta) : BoundaryPolicy where
   canIntro tag m := ownerOfFromMeta brands tag == some m
   canElim  _   _ := true
@@ -94,7 +93,7 @@ theorem NoIntroGates.toUsesDeclPreds {pol : BoundaryPolicy} {ownerOf : Tag → O
   AllGates.mono (fun _ _ _ hf => False.elim hf) (fun _ _ _ hf => False.elim hf)
     (fun _ _ _ _ => True.intro) e h
 
-/-! ## 3. Proof-Carrying Term Smart Constructors (`CTerm`) -/
+/-! ## 3. Proof-Carrying Term Smart Constructors (`CTerm`, `mkTrySeal`) -/
 
 abbrev CTerm {pol : BoundaryPolicy} (ownerOf : Tag → Option Mod) (decls : BrandTable pol)
     (m : Mod) (Γ : List (RTy tsPrimSig)) (τ : RTy tsPrimSig) :=
@@ -186,7 +185,24 @@ def trySeal {a} (tag : Tag) (h : pol.canIntro tag m = true)
 
 end CTerm
 
-/-! ## 4. Checked Modules & First-Order Context -/
+/-- Smart constructor for a declared-predicate `trySeal` gate discharging `UsesDeclPreds` by identity. -/
+def mkTrySeal {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
+    {m : Mod} {Γ : List (RTy tsPrimSig)} {carRTy : RTy tsPrimSig}
+    (tag : Tag) (hIntro : (projectPol brands).canIntro tag m = true)
+    (cb : CompiledBrand (projectPol brands))
+    (hFind : decls.find? (fun b => b.info.tag == tag) = some cb)
+    (hMod : cb.info.owner = m)
+    (hCar : cb.info.carrier.toRTy = carRTy)
+    (arg : CTerm (ownerOfFromMeta brands) decls m Γ carRTy) :
+    CTerm (ownerOfFromMeta brands) decls m Γ (.sum (.box tag carRTy) .bool) := by
+  subst hMod
+  subst hCar
+  exact CTerm.trySeal tag hIntro cb.pred cb.hNoInt.toUsesDeclPreds arg (fun _ v _ hTrue => by
+    dsimp [declBrandPs]
+    rw [hFind]
+    exact ⟨rfl, hTrue⟩)
+
+/-! ## 4. Checked Modules, `VerifiedProject`, and DAG Assembly -/
 
 structure ModSurfaceMeta where
   modName  : Mod
@@ -198,56 +214,23 @@ structure CheckedMod {pol : BoundaryPolicy} (ownerOf : Tag → Option Mod) (decl
   base    : BoundaryMod tsPrimSig pol
   hDecl   : UsesDeclPreds ownerOf decls base.body
   surface : ModSurfaceMeta
+  hExpTy  : base.expTy = exportsToRTy surface.exports
 
-inductive CtxEntry where
-  | val    (ty : DataTy)
-  | fn     (sig : FnSig)
-  | modRec (exports : List (String × ExportSig))
+structure VerifiedProject where
+  brands      : List BrandMeta
+  decls       : BrandTable (projectPol brands)
+  hBrandSync  : decls.map (·.info) = brands
+  hUniqueTags : hasDuplicateNames (brands.map (·.tag)) = false
+  numMods     : Nat
+  dag         : ModuleDAG numMods (CheckedMod (ownerOfFromMeta brands) decls)
+  hWellLinked : ∀ i : Fin numMods,
+    dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy
 
-@[reducible] def CtxEntry.toRTy : CtxEntry → RTy tsPrimSig
-  | .val d     => d.toRTy
-  | .fn f      => f.toRTy
-  | .modRec es => exportsToRTy es
+@[reducible] def VerifiedProject.pol (p : VerifiedProject) : BoundaryPolicy :=
+  projectPol p.brands
 
-inductive Ctx : List (RTy tsPrimSig) → Type where
-  | nil  : Ctx []
-  | cons (name : String) (entry : CtxEntry) {Γ : List (RTy tsPrimSig)} (rest : Ctx Γ) :
-      Ctx (entry.toRTy :: Γ)
-
-structure CtxHit (Γ : List (RTy tsPrimSig)) where
-  entry : CtxEntry
-  mem   : Mem entry.toRTy Γ
-
-def Ctx.lookup : ∀ {Γ}, Ctx Γ → String → Option (CtxHit Γ)
-  | _, .nil, _ => none
-  | _, .cons n e rest, target =>
-      if n == target then some ⟨e, .here⟩
-      else (rest.lookup target).map (fun ⟨e', m⟩ => ⟨e', .there m⟩)
-
-def Ctx.contains {Γ} (ctx : Ctx Γ) (name : String) : Bool :=
-  (ctx.lookup name).isSome
-
-/-! ## 5. Total Acyclic Topological Sort for `ModuleDAG` -/
-
-private def soundDepsOf (f : RawFile) : List String :=
-  (f.imports.filter (fun imp => imp.kind == "sound-file")).map (·.resolvedMod)
-
-private def topoSortAux : Nat → List RawFile → List RawFile → Except String (List RawFile)
-  | _, [], acc => .ok acc.reverse
-  | 0, rem, _ =>
-      .error s!"Circular import dependency among sound modules: {String.intercalate ", " (rem.map (·.modName))}"
-  | fuel + 1, rem, acc =>
-      let placed := acc.map (·.modName)
-      let ready := rem.filter (fun f => (soundDepsOf f).all (fun d => placed.contains d))
-      if ready.isEmpty then
-        .error s!"Circular or unresolved import dependency among sound modules: {String.intercalate ", " (rem.map (·.modName))}"
-      else
-        let readyNames := ready.map (·.modName)
-        let nextRem := rem.filter (fun f => !readyNames.contains f.modName)
-        topoSortAux fuel nextRem (ready.reverse ++ acc)
-
-def topoSortSoundFiles (files : List RawFile) : Except String (List RawFile) :=
-  topoSortAux (files.length + 1) files []
+@[reducible] def VerifiedProject.ownerOf (p : VerifiedProject) : Tag → Option Mod :=
+  ownerOfFromMeta p.brands
 
 def buildVerifiedDeps {n : Nat} (names : List String) (i : Fin n) (depNames : List String) :
     Except String { ds : List (Fin n) // ∀ j ∈ ds, j.val < i.val } :=
@@ -266,5 +249,67 @@ def buildVerifiedDeps {n : Nat} (names : List String) (i : Fin n) (depNames : Li
               · exact hrs k htail⟩
           else
             .error s!"Non-acyclic dependency edge to '{d}' (index {idx} ≥ {i.val})"
+
+def checkAllWellLinked {pol : BoundaryPolicy} {ownerOf : Tag → Option Mod}
+    {decls : BrandTable pol} {n : Nat}
+    (dag : ModuleDAG n (CheckedMod ownerOf decls)) :
+    Except String (PLift (∀ i : Fin n, dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy)) :=
+  let rec go : (k : Nat) → (hk : k ≤ n) →
+      Except String (PLift (∀ i : Fin n, i.val < k →
+        dagSig (dag.mapImpl (·.base)) i = some (dag.impl i).base.expTy))
+    | 0, _ => .ok ⟨fun i hi => absurd hi (Nat.not_lt_zero i.val)⟩
+    | k + 1, hk => do
+        let ⟨prev⟩ ← go k (Nat.le_of_succ_le hk)
+        let cur : Fin n := ⟨k, hk⟩
+        if heq : dagSig (dag.mapImpl (·.base)) cur = some (dag.impl cur).base.expTy then
+          .ok ⟨fun i hi =>
+            if hlt : i.val < k then prev i hlt
+            else
+              have hEqFin : i = cur := Fin.ext (Nat.le_antisymm (Nat.lt_succ_iff.mp hi) (Nat.not_lt.mp hlt))
+              hEqFin ▸ heq⟩
+        else
+          .error s!"DAG link signature mismatch at module '{(dag.impl cur).base.modName}'."
+  do
+    let ⟨all⟩ ← go n (Nat.le_refl n)
+    .ok ⟨fun i => all i i.isLt⟩
+
+/-- Front-end-independent smart constructor assembling a `VerifiedProject` from compiled brands
+    and topologically ordered `CheckedMod`s. -/
+def VerifiedProject.assemble
+    (brands : List BrandMeta)
+    (decls : BrandTable (projectPol brands))
+    (hSync : decls.map (·.info) = brands)
+    (hUniq : hasDuplicateNames (brands.map (·.tag)) = false)
+    (checkedList : List (CheckedMod (ownerOfFromMeta brands) decls)) :
+    Except String VerifiedProject := do
+  let arr := checkedList.toArray
+  let names := checkedList.map (·.base.modName)
+  let n := arr.size
+  let mut depList : List (Σ i : Fin n, { ds : List (Fin n) // ∀ j ∈ ds, j.val < i.val }) := []
+  for hIdx : idx in [0:n] do
+    let i : Fin n := ⟨idx, hIdx.upper⟩
+    let cm := arr[i]
+    let ds ← buildVerifiedDeps names i cm.surface.depNames
+    depList := depList ++ [⟨i, ds⟩]
+  let depsOf (i : Fin n) : { ds : List (Fin n) // ∀ j ∈ ds, j.val < i.val } :=
+    match depList.find? (fun p => p.1 == i) with
+    | some ⟨j, ds⟩ =>
+        if hEq : j = i then hEq ▸ ds else ⟨[], fun _ h => by cases h⟩
+    | none => ⟨[], fun _ h => by cases h⟩
+  let dag : ModuleDAG n (CheckedMod (ownerOfFromMeta brands) decls) := {
+    deps    := fun i => (depsOf i).1
+    acyclic := fun i j hj => (depsOf i).2 j hj
+    impl    := fun i => arr[i]
+  }
+  let ⟨hLinked⟩ ← checkAllWellLinked dag
+  pure {
+    brands      := brands
+    decls       := decls
+    hBrandSync  := hSync
+    hUniqueTags := hUniq
+    numMods     := n
+    dag         := dag
+    hWellLinked := hLinked
+  }
 
 end SoundTs

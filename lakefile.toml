@@ -10,4 +10,4 @@ name = "SoundTs"
 
 [[lean_exe]]
 name = "sound-ts-kernel"
-root = "SoundTsKernel"
+root = "SoundTs.Cli.Main"

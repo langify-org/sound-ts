@@ -1,4 +1,4 @@
-import SoundTs.Prim
+import SoundTs.Model.Prim
 
 /-!
   SoundTs/Types.lean

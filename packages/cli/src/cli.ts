@@ -63,7 +63,7 @@ export type KernelValidateResult =
   | { readonly ok: true; readonly valid: boolean; readonly stage: string }
   | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
 
-// Tagged JS <-> JSON value codec matching `SoundTs/Manifest.lean` (for differential testing).
+// Tagged JS <-> JSON value codec matching `SoundTs/Cli/Oracle.lean` (for differential testing).
 export function encodeJsValue(val: unknown): unknown {
   if (val === undefined) return { $soundts: "undefined" };
   if (typeof val === "bigint") return { $soundts: "bigint", v: val.toString() };

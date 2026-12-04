@@ -8,11 +8,11 @@ import {
   runKernelEval,
   runKernelValidateBoundary,
   runKernelValidateBrand,
-} from "../src/cli.ts";
-import { parseProjectFromFiles, type RawProject } from "../src/parser.ts";
+} from "@sound-ts/cli";
+import { parseProjectFromFiles, type RawProject } from "@sound-ts/cli/parser";
 
-const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TMP_DIR = path.join(PKG_DIR, `.tmp-diff-${process.pid}`);
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
 
 const DIFF_FILES: Readonly<Record<string, string>> = {
   "auth.sound.ts": `
@@ -116,27 +116,20 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
   before(async () => {
     fs.mkdirSync(TMP_DIR, { recursive: true });
     const absFiles: string[] = [];
-    const runtimeImport = pathToFileURL(path.join(PKG_DIR, "src/runtime.ts")).href;
     for (const [rel, code] of Object.entries(DIFF_FILES)) {
       const abs = path.join(TMP_DIR, rel);
       fs.writeFileSync(abs, code, "utf8");
       absFiles.push(abs);
-      // Rewritten copy for direct V8 import pointing `"sound-ts"` to local runtime.ts
-      const v8Abs = path.join(TMP_DIR, `v8_${rel}`);
-      const v8Code = code
-        .replaceAll('"sound-ts"', JSON.stringify(runtimeImport))
-        .replaceAll('"./auth.sound.ts"', '"./v8_auth.sound.ts"')
-        .replaceAll('"./task.sound.ts"', '"./v8_task.sound.ts"');
-      fs.writeFileSync(v8Abs, v8Code, "utf8");
     }
     rawProject = parseProjectFromFiles(TMP_DIR, absFiles);
     const checkRes = runKernelCheck(rawProject);
     assert.equal(checkRes.ok, true, JSON.stringify(checkRes));
     assert.equal(checkRes.totalResidual, 0);
 
-    authMod = (await import(pathToFileURL(path.join(TMP_DIR, "v8_auth.sound.ts")).href)) as Record<string, unknown>;
-    taskMod = (await import(pathToFileURL(path.join(TMP_DIR, "v8_task.sound.ts")).href)) as Record<string, unknown>;
-    apiMod = (await import(pathToFileURL(path.join(TMP_DIR, "v8_api.sound.ts")).href)) as Record<string, unknown>;
+    // Direct-Exec: V8 imports the EXACT `.sound.ts` files checked by the Lean kernel!
+    authMod = (await import(pathToFileURL(path.join(TMP_DIR, "auth.sound.ts")).href)) as Record<string, unknown>;
+    taskMod = (await import(pathToFileURL(path.join(TMP_DIR, "task.sound.ts")).href)) as Record<string, unknown>;
+    apiMod = (await import(pathToFileURL(path.join(TMP_DIR, "api.sound.ts")).href)) as Record<string, unknown>;
   });
 
   after(() => {

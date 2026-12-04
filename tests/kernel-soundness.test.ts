@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, it } from "node:test";
-import { checkSources } from "../src/cli.ts";
+import { fileURLToPath } from "node:url";
+import { checkSources } from "@sound-ts/cli";
 
 const AUTH_CLEAN = `
 import { Sealed, Shape, type Infer } from "sound-ts";
@@ -564,5 +567,28 @@ export function f(s: string): string { return ;
       },
       "E_SYNTAX",
     );
+  });
+
+  it("keeps SoundTs/Model strictly isolated from Frontend, Cli, Json, and IO", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const modelDir = path.join(repoRoot, "SoundTs", "Model");
+    const files = fs
+      .readdirSync(modelDir)
+      .filter((f) => f.endsWith(".lean"))
+      .sort();
+    assert.ok(files.length > 0, "Expected Lean files under SoundTs/Model/");
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(modelDir, file), "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("import ")) {
+          const target = trimmed.slice("import ".length).trim();
+          assert.ok(
+            target.startsWith("Residual.") || target.startsWith("SoundTs.Model."),
+            `SoundTs/Model/${file} has forbidden import '${target}' (must only import Residual.* or SoundTs.Model.*)`,
+          );
+        }
+      }
+    }
   });
 });

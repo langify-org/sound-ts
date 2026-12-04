@@ -1,9 +1,9 @@
-import SoundTs.Elaborate
+import SoundTs.Model.Project
 
 /-!
-  SoundTs/Cert.lean
-  ==================
-  Machine-checked soundness theorems connecting `SoundTs` directly to upstream
+  SoundTs/Model/Cert.lean
+  ========================
+  Machine-checked soundness theorems (ZERO dependency on `Frontend`, `Json`, or `IO`):
   `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`, and
   `Residual.graph_cert`:
   1. `verifiedProject_sound`: residual `Γ` soundness (`Residual.Cert`).
