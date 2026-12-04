@@ -199,6 +199,7 @@ export const clamp = contract(
     assert.equal(res.refuted?.[0]?.kind, "ensures");
     assert.equal(res.refuted?.[0]?.fnName, "clamp");
     assert.equal(res.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(res.refuted?.[0]?.stratum, "[P]");
     assert.ok(res.refuted?.[0]?.counterexample && res.refuted[0].counterexample.includes("x ="));
     assert.ok(res.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
     assert.equal(res.modules?.[0]?.grade, "REFUTED");
@@ -260,6 +261,7 @@ export function swappedClamp(x: bigint, lo: bigint, hi: bigint): bigint {
     assert.ok(callRef, JSON.stringify(res));
     assert.equal(callRef.calleeMod, "math");
     assert.equal(callRef.verdict, "REFUTED");
+    assert.equal(callRef.stratum, "[P]");
     assert.ok(callRef.counterexample && callRef.counterexample.includes("lo ="));
 
     // Upstream math itself remains clean (blaming caller, not callee)
@@ -333,7 +335,7 @@ export const pickBounded = contract(
     assert.match(absObl.abstractDetail ?? "", /allowed by its ensures/);
   });
 
-  it("6. Vacuous precondition: honestly reported VACUOUS (never TESTED, never PROVED)", () => {
+  it("6. Vacuous precondition: honestly reported VACUOUS [E] (never TESTED [T], never PROVED [P], propagates [E])", () => {
     const res = checkSources({
       "vac.sound.ts": `
 import { contract } from "sound-ts";
@@ -346,6 +348,16 @@ export const impossible = contract(
   (x: bigint): bigint => x,
 );
 `,
+      "down.sound.ts": `
+import { impossible } from "./vac.sound.ts";
+
+export function useImpossible(x: bigint): bigint {
+  if (x > 10n && x < 5n) {
+    return impossible(x);
+  }
+  return 0n;
+}
+`,
     });
 
     assert.equal(res.ok, true, JSON.stringify(res));
@@ -353,13 +365,17 @@ export const impossible = contract(
     assert.deepEqual(res.abstractFailures, []);
 
     const vacMod = res.modules.find((m) => m.modName === "vac")!;
+    const downMod = res.modules.find((m) => m.modName === "down")!;
     assert.equal(vacMod.grade, "VACUOUS");
+    assert.equal(vacMod.stratum, "[E]");
     assert.notEqual(vacMod.grade, "TESTED");
     assert.notEqual(vacMod.grade, "PROVED");
     assert.equal(vacMod.obligations.length, 1);
     assert.equal(vacMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(vacMod.obligations[0]?.stratum, "[E]");
     assert.equal(vacMod.obligations[0]?.valid, 0);
-    assert.match(res.manifest, /\[VACUOUS \[T\]\].*WARNING: vacuous\/sparse precondition/);
+    assert.equal(downMod.stratum, "[E]");
+    assert.match(res.manifest, /\[VACUOUS \[E\]\].*WARNING: vacuous\/sparse precondition/);
   });
 
   it("7. Evidence non-laundering: module depending on [T] stays TESTED [T], independent uncontracted stays PROVED [P]", () => {
@@ -545,5 +561,343 @@ export const f = contract({ ensures: (_x, r: string) => r !== "" }, (x: bigint):
       },
       "E_CONTRACT_TYPE_MISMATCH",
     );
+  });
+
+  it("9. CrossCallObl: cross-module Opaque.unwrap requires and imported-constant requires work natively", () => {
+    const MONEY_OWNER = `
+import { Opaque, Shape, contract, type Infer } from "sound-ts";
+
+export const Money = Opaque("Money", Shape.record({ cents: Shape.big }));
+export type Money = Infer<typeof Money>;
+
+export function mkMoney(cents: bigint): Money {
+  return Money.wrap({ cents });
+}
+
+export function hasFunds(bal: Money, amt: Money): boolean {
+  return Money.unwrap(bal).cents >= Money.unwrap(amt).cents;
+}
+
+export const withdraw = contract(
+  {
+    requires: (bal, amt) => Money.unwrap(bal).cents >= Money.unwrap(amt).cents,
+    ensures: (bal, amt, res) => Money.unwrap(res).cents === Money.unwrap(bal).cents - Money.unwrap(amt).cents,
+  },
+  (bal: Money, amt: Money): Money => Money.wrap({ cents: Money.unwrap(bal).cents - Money.unwrap(amt).cents }),
+);
+`;
+
+    // Guarded non-owner caller succeeds without needing Money.unwrap permissions
+    const guarded = checkSources({
+      "money.sound.ts": MONEY_OWNER,
+      "wallet.sound.ts": `
+import { hasFunds, mkMoney, withdraw, type Money } from "./money.sound.ts";
+
+export function safeWithdraw(balCents: bigint, amtCents: bigint): Money | undefined {
+  const bal = mkMoney(balCents);
+  const amt = mkMoney(amtCents);
+  if (hasFunds(bal, amt)) {
+    return withdraw(bal, amt);
+  }
+  return undefined;
+}
+`,
+    });
+    assert.equal(guarded.ok, true, JSON.stringify(guarded));
+    assert.deepEqual(guarded.refuted, []);
+    const walletMod = guarded.modules.find((m) => m.modName === "wallet")!;
+    assert.equal(walletMod.grade, "TESTED");
+    assert.equal(walletMod.stratum, "[T]");
+    assert.ok(
+      walletMod.obligations.some(
+        (o) =>
+          o.kind === "callRequires" &&
+          o.calleeMod === "money" &&
+          o.calleeName === "withdraw" &&
+          o.verdict === "TESTED",
+      ),
+      JSON.stringify(walletMod.obligations),
+    );
+
+    // Unguarded non-owner caller is refuted via Verify.Witness.checkCrossCallWitness at [P]
+    const unguarded = checkSources({
+      "money.sound.ts": MONEY_OWNER,
+      "bad_wallet.sound.ts": `
+import { mkMoney, withdraw, type Money } from "./money.sound.ts";
+
+export function unsafeWithdraw(balCents: bigint, amtCents: bigint): Money {
+  return withdraw(mkMoney(balCents), mkMoney(amtCents));
+}
+`,
+    });
+    assert.equal(unguarded.ok, false);
+    assert.ok(unguarded.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    const moneyRef = unguarded.refuted?.find(
+      (o) => o.kind === "callRequires" && o.calleeMod === "money" && o.calleeName === "withdraw",
+    );
+    assert.ok(moneyRef, JSON.stringify(unguarded));
+    assert.equal(moneyRef.verdict, "REFUTED");
+    assert.equal(moneyRef.stratum, "[P]");
+
+    // Cross-module requires referencing an imported constant MAX
+    const CFG_MOD = `export const MAX: bigint = 100n;`;
+    const LIB_MOD = `
+import { contract } from "sound-ts";
+import { MAX } from "./cfg.sound.ts";
+
+export const bounded = contract(
+  {
+    requires: (x) => 0n <= x && x <= MAX,
+    ensures: (x, res) => res === x,
+  },
+  (x: bigint): bigint => x,
+);
+`;
+    const constOk = checkSources({
+      "cfg.sound.ts": CFG_MOD,
+      "lib.sound.ts": LIB_MOD,
+      "app.sound.ts": `
+import { MAX } from "./cfg.sound.ts";
+import { bounded } from "./lib.sound.ts";
+
+export function useBounded(x: bigint): bigint {
+  if (0n <= x && x <= MAX) {
+    return bounded(x);
+  }
+  return 0n;
+}
+`,
+    });
+    assert.equal(constOk.ok, true, JSON.stringify(constOk));
+    const appMod = constOk.modules.find((m) => m.modName === "app")!;
+    assert.equal(appMod.grade, "TESTED");
+    assert.ok(
+      appMod.obligations.some(
+        (o) => o.kind === "callRequires" && o.calleeMod === "lib" && o.calleeName === "bounded",
+      ),
+    );
+
+    const constBad = checkSources({
+      "cfg.sound.ts": CFG_MOD,
+      "lib.sound.ts": LIB_MOD,
+      "bad_app.sound.ts": `
+import { bounded } from "./lib.sound.ts";
+
+export function badBounded(x: bigint): bigint {
+  return bounded(x);
+}
+`,
+    });
+    assert.equal(constBad.ok, false);
+    assert.ok(constBad.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    const constRef = constBad.refuted?.find(
+      (o) => o.kind === "callRequires" && o.calleeMod === "lib" && o.calleeName === "bounded",
+    );
+    assert.ok(constRef, JSON.stringify(constBad));
+    assert.equal(constRef.stratum, "[P]");
+  });
+
+  it("10. Violating callee requires inside an ensures clause is caught as CONTRACT_REFUTED [P]", () => {
+    const badEns = checkSources({
+      "math.sound.ts": MATH_CLAMP_OK,
+      "bad_ens.sound.ts": `
+import { contract } from "sound-ts";
+import { clamp } from "./math.sound.ts";
+
+export const sneaky = contract(
+  {
+    ensures: (x, res) => res === clamp(x, 10n, 0n),
+  },
+  (x: bigint): bigint => x,
+);
+`,
+    });
+    assert.equal(badEns.ok, false);
+    assert.ok(badEns.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    const callRef = badEns.refuted?.find(
+      (o) => o.kind === "callRequires" && o.fnName === "sneaky" && o.calleeMod === "math" && o.calleeName === "clamp",
+    );
+    assert.ok(callRef, JSON.stringify(badEns));
+    assert.equal(callRef.verdict, "REFUTED");
+    assert.equal(callRef.stratum, "[P]");
+
+    // Calls inside ensures guarded by the function's own requires pass cleanly
+    const goodEns = checkSources({
+      "math.sound.ts": MATH_CLAMP_OK,
+      "good_ens.sound.ts": `
+import { contract } from "sound-ts";
+import { clamp } from "./math.sound.ts";
+
+export const mirrorClamp = contract(
+  {
+    requires: (_x, lo, hi) => lo <= hi,
+    ensures: (x, lo, hi, res) => res === clamp(x, lo, hi),
+  },
+  (x: bigint, lo: bigint, hi: bigint): bigint => clamp(x, lo, hi),
+);
+`,
+    });
+    assert.equal(goodEns.ok, true, JSON.stringify(goodEns));
+    assert.deepEqual(goodEns.refuted, []);
+  });
+
+  it("11. Distinct-input vacuity check: singleton requires (x === 42n) stays VACUOUS [E], never TESTED", () => {
+    const res = checkSources({
+      "singleton.sound.ts": `
+import { contract } from "sound-ts";
+
+export const only42 = contract(
+  {
+    requires: (x) => x === 42n,
+    ensures: (_x, res) => res === 42n,
+  },
+  (x: bigint): bigint => x,
+);
+`,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const mod = res.modules.find((m) => m.modName === "singleton")!;
+    assert.equal(mod.grade, "VACUOUS");
+    assert.equal(mod.stratum, "[E]");
+    assert.equal(mod.obligations.length, 1);
+    assert.equal(mod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(mod.obligations[0]?.stratum, "[E]");
+    assert.equal(mod.obligations[0]?.valid, 1);
+  });
+
+  it("12. Multi-arg scraped literal refutation and non-starved Abstract Mode branch coverage", () => {
+    const multiLit = checkSources({
+      "multi.sound.ts": `
+import { contract } from "sound-ts";
+
+export const needle = contract(
+  {
+    ensures: (_a, _b, _c, res) => res === true,
+  },
+  (a: bigint, b: bigint, c: bigint): boolean => {
+    if (a === 5000n && b === 5000n && c === 5000n) {
+      return false;
+    }
+    return true;
+  },
+);
+`,
+    });
+    assert.equal(multiLit.ok, false);
+    assert.ok(multiLit.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    assert.equal(multiLit.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(multiLit.refuted?.[0]?.stratum, "[P]");
+    assert.match(multiLit.refuted?.[0]?.counterexample ?? "", /5000n/);
+
+    // Branch guarded by x > 5n must not be starved by arg0 = 0n boundary combos in Abstract Mode
+    const branchAbs = checkSources({
+      "math.sound.ts": `
+import { contract } from "sound-ts";
+
+export const clamp = contract(
+  {
+    requires: (_x, lo, hi) => lo <= hi,
+    ensures: (_x, lo, _hi, res) => lo <= res,
+  },
+  (x: bigint, lo: bigint, hi: bigint): bigint => {
+    if (x < lo) {
+      return lo;
+    }
+    if (x > hi) {
+      return hi;
+    }
+    return x;
+  },
+);
+`,
+      "branch_caller.sound.ts": `
+import { contract } from "sound-ts";
+import { clamp } from "./math.sound.ts";
+
+export const guardedPick = contract(
+  {
+    requires: (_x, lo, hi) => lo <= hi,
+    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
+  },
+  (x: bigint, lo: bigint, hi: bigint): bigint => {
+    if (x > 5n) {
+      return clamp(x, lo, hi);
+    }
+    return lo;
+  },
+);
+`,
+    });
+    assert.equal(branchAbs.ok, false);
+    assert.ok(branchAbs.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
+    assert.ok((branchAbs.abstractFailures?.length ?? 0) >= 1);
+  });
+
+  it("13. Abstract Mode respects [P] brand parametricity: non-owner Brand pass-through stays TESTED", () => {
+    const TOK_OWNER = `
+import { Brand, Shape, type Infer } from "sound-ts";
+
+export const Token = Brand("Token", Shape.str);
+export type Token = Infer<typeof Token>;
+`;
+    const PASS_MOD = `
+import { contract } from "sound-ts";
+import type { Token } from "./tok.sound.ts";
+
+export const chooseToken = contract(
+  {
+    requires: (a, b) => a !== "" && b !== "",
+    ensures: (_a, _b, res) => res !== "",
+  },
+  (a: Token, _b: Token): Token => a,
+);
+`;
+
+    // Non-owner chooseToken cannot mint fresh Tokens: chooseToken(tok, tok) === tok is [P]-forced!
+    const okRes = checkSources({
+      "tok.sound.ts": TOK_OWNER,
+      "pass.sound.ts": PASS_MOD,
+      "caller.sound.ts": `
+import { contract } from "sound-ts";
+import type { Token } from "./tok.sound.ts";
+import { chooseToken } from "./pass.sound.ts";
+
+export const keepSame = contract(
+  {
+    requires: (tok) => tok !== "",
+    ensures: (tok, res) => res === tok,
+  },
+  (tok: Token): Token => chooseToken(tok, tok),
+);
+`,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    assert.deepEqual(okRes.refuted, []);
+    assert.deepEqual(okRes.abstractFailures, []);
+    const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
+    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.stratum, "[T]");
+
+    // With two distinct Token inputs, non-owner chooseToken CAN return b instead of a -> ABSTRACT_FAIL
+    const badRes = checkSources({
+      "tok.sound.ts": TOK_OWNER,
+      "pass.sound.ts": PASS_MOD,
+      "bad_caller.sound.ts": `
+import { contract } from "sound-ts";
+import type { Token } from "./tok.sound.ts";
+import { chooseToken } from "./pass.sound.ts";
+
+export const assumeFirst = contract(
+  {
+    requires: (a, b) => a !== "" && b !== "",
+    ensures: (a, _b, res) => res === a,
+  },
+  (a: Token, b: Token): Token => chooseToken(a, b),
+);
+`,
+    });
+    assert.equal(badRes.ok, false);
+    assert.ok(badRes.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
+    assert.ok((badRes.abstractFailures?.length ?? 0) >= 1);
   });
 });

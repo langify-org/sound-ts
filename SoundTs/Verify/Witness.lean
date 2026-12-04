@@ -14,6 +14,9 @@ import SoundTs.Model.Cert
   - `checkScopedWitness` / `checkScopedWitness_sound` / `checkScopedWitness_refutes_holdsUnder`:
     computable witness verification under a caller-supplied dependency environment (for
     Abstract-mode Assume–Guarantee callee mutation in `Cli/Pbt.lean`).
+  - `checkScopedCrossCallWitness` / `checkScopedCrossCallWitness_sound` &
+    `checkCrossCallWitness` / `checkCrossCallWitness_sound`: computable witness verification for
+    cross-module `CrossCallObl` (`callRequires`) obligations over total semantics.
   - `projectWitnessTool` / `projectWitnessTool_isExact` / `projectWitnessTool_refuted_iff` /
     `projectWitnessTool_sound_refute`: genuine `Residual.Tool (FixedEnvObl.holds)` turning any
     untrusted parameter proposer into a theorem-backed refutation pass.
@@ -117,6 +120,59 @@ theorem checkProjectWitness_refutes_transitiveObls (p : VerifiedProject) (root d
     checkProjectWitness_sound p dst mobl γ h
       (hAll (mobl.toFixedEnvObl (p.evalDepEnv dst))
         (p.reachable_localFixedObls_in_transitive hReach (List.mem_map_of_mem hMem)))
+
+/-! ## 2b. Cross-Module `CrossCallObl` Witness Verification -/
+
+/-- Computable counterexample witness checker for a `CrossCallObl` evaluated under a caller-supplied
+    `callerDepEnv` and resolved `calleeDepEnv` (enables Abstract-mode callee mutation). -/
+def checkScopedCrossCallWitness {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CrossCallObl pol callerImpTys)
+    (callerDepEnv : SemEnv (fun _ => Unit) callerImpTys)
+    (calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys)
+    (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Bool :=
+  match evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ callerDepEnv) with
+  | some δ =>
+      let argVals := denote (ρ := fun _ => Unit) cobl.argsTerm δ
+      !(denote (ρ := fun _ => Unit) cobl.calleeReq
+        (appendEnv (tupleToEnv cobl.calleeParams argVals) calleeDepEnv))
+  | none => false
+
+/-- Soundness of `checkScopedCrossCallWitness`: returning `true` proves `¬ cobl.holdsAt`. -/
+theorem checkScopedCrossCallWitness_sound {pol : BoundaryPolicy} {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CrossCallObl pol callerImpTys)
+    (callerDepEnv : SemEnv (fun _ => Unit) callerImpTys)
+    (calleeDepEnv : SemEnv (fun _ => Unit) cobl.calleeImpTys)
+    (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy))
+    (h : checkScopedCrossCallWitness cobl callerDepEnv calleeDepEnv γ = true) :
+    ¬ cobl.holdsAt callerDepEnv calleeDepEnv := by
+  intro hHolds
+  dsimp [checkScopedCrossCallWitness] at h
+  cases hp : evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ callerDepEnv) with
+  | none => rw [hp] at h; cases h
+  | some δ =>
+      have hc := hHolds γ δ hp
+      simp [hp, hc] at h
+
+/-- Computable counterexample witness checker for a project-linked `CrossCallObl` in module `i`,
+    evaluating caller path/arguments in `(γ, p.evalDepEnv i)` and callee `requires` natively in
+    `(tupleToEnv argVals, p.evalDepEnv calleeIdx)`. -/
+def checkCrossCallWitness (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys)
+    (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Bool :=
+  match p.resolveCalleeDepEnv? cobl with
+  | some calleeDepEnv => checkScopedCrossCallWitness cobl (p.evalDepEnv i) calleeDepEnv γ
+  | none => false
+
+/-- Soundness of `checkCrossCallWitness`: returning `true` proves `¬ p.crossCallHolds i cobl`. -/
+theorem checkCrossCallWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys)
+    (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy))
+    (h : checkCrossCallWitness p i cobl γ = true) :
+    ¬ p.crossCallHolds i cobl := by
+  intro ⟨calleeDepEnv, hRes, hHolds⟩
+  dsimp [checkCrossCallWitness] at h
+  rw [hRes] at h
+  exact checkScopedCrossCallWitness_sound cobl (p.evalDepEnv i) calleeDepEnv γ h hHolds
 
 /-! ## 3. Theorem-Backed Witness Refutation Tool (`projectWitnessTool`) -/
 

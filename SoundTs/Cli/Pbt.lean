@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Std.Data.HashSet
 import SoundTs.Model.Cert
 import SoundTs.Verify.Discharge
 import SoundTs.Verify.Witness
@@ -7,20 +8,29 @@ import SoundTs.Verify.Witness
   SoundTs/Cli/Pbt.lean
   =====================
   Untrusted Layer 3 contract proposer & Concrete/Abstract PBT runner over `VerifiedProject`.
-  Imports ONLY `SoundTs.Model.Cert`, `SoundTs.Verify.Discharge`, `SoundTs.Verify.Witness`, and
-  `Lean.Data.Json` (NEVER `SoundTs.Frontend.*` or `SoundTs.Ts.*`; NEVER imported by `Model` or `Verify`):
+  Imports ONLY `SoundTs.Model.Cert`, `SoundTs.Verify.Discharge`, `SoundTs.Verify.Witness`,
+  `Std.Data.HashSet`, and `Lean.Data.Json` (NEVER `SoundTs.Frontend.*` or `SoundTs.Ts.*`;
+  NEVER imported by `Model` or `Verify`):
 
   1. Pure deterministic SplitMix64 PRNG (zero `IO` randomness, reproducible across runs).
-  2. Constant & boundary scraper over `Residual.Term` and `Residual.PathFrame`.
-  3. Typed `DataTy` boundary + seeded random generators and `SemEnv` counterexample pretty-printer.
-  4. Per-obligation pipeline:
-     - Trusted `Verify.Discharge.dischargeTool` first (`[P]` exact discharge or refutation).
-     - Concrete PBT + trusted `Verify.Witness.checkProjectWitness` (`REFUTED` or `VACUOUS`).
-     - Abstract Mode (Assume–Guarantee callee mutation within `callee.ens`) + trusted
-       `Verify.Witness.checkScopedWitness` (`ABSTRACT_FAIL` catching undocumented impl dependencies).
+  2. Constant & boundary scraper over `Residual.Term` and `Residual.PathFrame`, prioritizing
+     exact scraped literals ahead of generic defaults.
+  3. Typed `DataTy` strided/round-robin boundary + seeded random generators, canonical injective
+     input keys (distinct-input vacuity counting), and `SemEnv` counterexample pretty-printer.
+  4. Per-obligation pipeline (for both `ModObl` and cross-module `CrossCallObl`):
+     - Trusted `Verify.Discharge.{dischargeTool, dischargeCrossCall}` first (`[P]` exact discharge
+       or refutation).
+     - Concrete PBT (16 distinct boundary + ≥16 distinct random valid samples) + trusted
+       `Verify.Witness.{checkProjectWitness, checkCrossCallWitness}` (`REFUTED` at `[P]` because
+       it is a machine-checked mathematical disproof; or `VACUOUS` at `[E]` if fewer than
+       `minValid` distinct reaching inputs exist).
+     - Abstract Mode (Assume–Guarantee callee mutation within `callee.ens`, strictly respecting
+       `[P]` parametricity by never forging unintroducible `Brand`/`Opaque`/`Secret` values) +
+       trusted `Verify.Witness.{checkScopedWitness, checkScopedCrossCallWitness}` (`ABSTRACT_FAIL`
+       at `[T]`).
      - Otherwise `TESTED` (`Stratum.testing` `[T]`).
-  5. Graded evidence propagation over `ModuleDAG` using `Residual.Stratum.join` (never laundering
-     `[T]` into `[P]`).
+  5. Graded evidence propagation over `ModuleDAG` wired directly through `Residual.checklistStratum`
+     and `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata).
 -/
 
 namespace SoundTs
@@ -121,12 +131,6 @@ structure ScrapedPools where
 def ScrapedPools.append (a b : ScrapedPools) : ScrapedPools :=
   { bigs := a.bigs ++ b.bigs, strs := a.strs ++ b.strs }
 
-private def dedupList {α : Type} [BEq α] : List α → List α
-  | []      => []
-  | x :: xs =>
-      let rest := dedupList xs
-      if rest.contains x then rest else x :: rest
-
 private def dedupKeepFirst {α : Type} [BEq α] (xs : List α) : List α :=
   (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
 
@@ -176,9 +180,11 @@ private structure GenPools where
   strs : Array String
 
 private def buildGenPools (scraped : ScrapedPools) : GenPools :=
-  let expandedBigs := scraped.bigs.flatMap fun k => [k - 1, k, k + 1]
-  let bigList := dedupKeepFirst ([0, 1, -1, 2, -2, 10, -10] ++ expandedBigs)
-  let strList := dedupKeepFirst (["", "a", "x"] ++ scraped.strs ++ scraped.strs.map (· ++ "!"))
+  let exactBigs := dedupKeepFirst scraped.bigs
+  let neighborBigs := exactBigs.flatMap fun k => [k - 1, k + 1]
+  let bigList := dedupKeepFirst (exactBigs ++ neighborBigs ++ [0, 1, -1, 2, -2, 10, -10])
+  let exactStrs := dedupKeepFirst scraped.strs
+  let strList := dedupKeepFirst (exactStrs ++ ["", "a", "x"] ++ exactStrs.map (· ++ "!"))
   { bigs := bigList.toArray, strs := strList.toArray }
 
 /-! ## 3. Typed `SemEnv` Pretty-Printer, Value Equality & Sample Pool Extractor -/
@@ -246,6 +252,31 @@ private def dataValEq (d : DataTy) (a b : SemTy (fun _ => Unit) d.toRTy) : Bool 
   optBaseValEq d.opt d.base a b
 
 mutual
+  private def baseValKey : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → String
+    | .str,       (s : String) => s!"S{s.length}:{s}"
+    | .big,       (n : Int)    => s!"B{n}"
+    | .bool,      (b : Bool)   => if b then "T" else "F"
+    | .brand _ c, v            => baseValKey c v
+    | .record fs, v            => "R(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
+
+  private def fieldsValKey : (fs : List (String × Bool × BaseTy)) →
+      SemTy (fun _ => Unit) (fieldsToRTy fs) → List String
+    | [], () => []
+    | (_, opt, b) :: rest, (v, r) => optBaseValKey opt b v :: fieldsValKey rest r
+
+  private def optBaseValKey : (opt : Bool) → (b : BaseTy) →
+      SemTy (fun _ => Unit) (optRTy opt b.toRTy) → String
+    | false, b, v      => baseValKey b v
+    | true,  b, .inl x => "I(" ++ baseValKey b x ++ ")"
+    | true,  _, .inr _ => "U"
+end
+
+private def paramEnvKey : (tys : List DataTy) →
+    SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → String
+  | [],      ()       => "()"
+  | t :: ts, (v, env) => optBaseValKey t.opt t.base v ++ ";" ++ paramEnvKey ts env
+
+mutual
   private def extractBasePools : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → ScrapedPools
     | .str,       s => { strs := [s] }
     | .big,       n => { bigs := [n] }
@@ -273,15 +304,24 @@ private def extractParamPools : (tys : List DataTy) →
 
 /-! ## 4. Typed Value Generators (Boundary + Seeded Random) -/
 
+/-- Round-robin / diagonal-strided Cartesian product capped at `cap` items:
+    bijectively enumerates all `xs × ys` pairs without duplicates when `xs.length * ys.length ≤ cap`,
+    and evenly covers all positions in `xs` and `ys` when capped (never starving `xs` at index 0). -/
 private def cartesianCap {α β γ : Type} (cap : Nat) (f : α → β → γ) (xs : List α) (ys : List β) : List γ :=
-  let rec goX (rem : Nat) : List α → List γ
-    | []      => []
-    | x :: xt =>
-        if rem == 0 then []
-        else
-          let row := (ys.take rem).map (f x)
-          row ++ goX (rem - row.length) xt
-  goX cap xs
+  let xa := xs.toArray
+  let ya := ys.toArray
+  let nx := xa.size
+  let ny := ya.size
+  if nx == 0 || ny == 0 || cap == 0 then []
+  else
+    let total := min cap (nx * ny)
+    (List.range total).filterMap fun k =>
+      let r := k / nx
+      let c := k % nx
+      let j := (r + c) % ny
+      match xa[c]?, ya[j]? with
+      | some x, some y => some (f x y)
+      | _, _ => none
 
 mutual
   private def boundaryBaseVals (pools : GenPools) (cap : Nat) :
@@ -295,8 +335,9 @@ mutual
   private def boundaryFieldsVals (pools : GenPools) (cap : Nat) :
       (fs : List (String × Bool × BaseTy)) → List (SemTy (fun _ => Unit) (fieldsToRTy fs))
     | [] => [()]
+    | [(_, opt, b)] => (boundaryOptVals pools cap opt b).map fun v => (v, ())
     | (_, opt, b) :: rest =>
-        let fieldCap := if rest.isEmpty then cap else min 4 cap
+        let fieldCap := min 4 cap
         let vs := boundaryOptVals pools fieldCap opt b
         let rs := boundaryFieldsVals pools cap rest
         cartesianCap cap Prod.mk vs rs
@@ -311,15 +352,23 @@ private def boundaryDataVals (pools : GenPools) (cap : Nat) (d : DataTy) :
     List (SemTy (fun _ => Unit) d.toRTy) :=
   boundaryOptVals pools cap d.opt d.base
 
-private def boundaryParamEnvs (pools : GenPools) (maxCombos : Nat) :
+private def boundaryParamEnvsAux (pools : GenPools) (perParam maxCombos : Nat) :
     (tys : List DataTy) → List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))
-  | [] => [()]
-  | [t] => (boundaryDataVals pools (min 16 maxCombos) t).map fun v => (v, ())
+  | []      => [()]
+  | [t]     => (boundaryDataVals pools (min perParam maxCombos) t).map fun v => (v, ())
   | t :: ts =>
-      let perParam := if ts.length == 1 then 8 else if ts.length == 2 then 4 else 3
       let vs := boundaryDataVals pools perParam t
-      let rs := boundaryParamEnvs pools maxCombos ts
+      let rs := boundaryParamEnvsAux pools perParam maxCombos ts
       cartesianCap maxCombos Prod.mk vs rs
+
+private def boundaryParamEnvs (pools : GenPools) (maxCombos : Nat)
+    (tys : List DataTy) : List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)) :=
+  let perParam := match tys.length with
+    | 0 | 1 => min 16 maxCombos
+    | 2     => 8
+    | 3     => 4
+    | _     => 3
+  boundaryParamEnvsAux pools perParam maxCombos tys
 
 private def randAsciiStr (r : Rng) : String × Rng :=
   let alphabet : Array Char := #['a', 'b', 'c', 'x', 'y', 'z', '0', '1', '_']
@@ -456,42 +505,146 @@ private def buildAbstractPools (samplePools oblPools : ScrapedPools) : GenPools 
     (samplePools.strs.map (· ++ "!") ++ samplePools.strs ++ oblPools.strs ++ ["", "a", "__mutated__"])
   { bigs := bigList.toArray, strs := strList.toArray }
 
+private abbrev ArgBrandPool := List (Σ b : BaseTy, SemTy (fun _ => Unit) b.toRTy)
+
+private def lookupArgBrands (pool : ArgBrandPool) (target : BaseTy) :
+    List (SemTy (fun _ => Unit) target.toRTy) :=
+  pool.filterMap fun ⟨b, v⟩ =>
+    if h : b = target then some (h ▸ v) else none
+
 mutual
-  private def perturbBaseVal (pools : GenPools) :
+  private def hasUnintroducibleBrandBase (pol : BoundaryPolicy) (calleeMod : Mod) : BaseTy → Bool
+    | .str | .big | .bool => false
+    | .brand tag c => (!pol.canIntro tag calleeMod) || hasUnintroducibleBrandBase pol calleeMod c
+    | .record fs   => hasUnintroducibleBrandFields pol calleeMod fs
+
+  private def hasUnintroducibleBrandFields (pol : BoundaryPolicy) (calleeMod : Mod) :
+      List (String × Bool × BaseTy) → Bool
+    | [] => false
+    | (_, _, b) :: rest =>
+        hasUnintroducibleBrandBase pol calleeMod b || hasUnintroducibleBrandFields pol calleeMod rest
+end
+
+mutual
+  private def collectArgBrandsBase (pol : BoundaryPolicy) (calleeMod : Mod) :
+      (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → ArgBrandPool
+    | .str, _ | .big, _ | .bool, _ => []
+    | .brand tag c, v =>
+        let self : ArgBrandPool := [⟨.brand tag c, v⟩]
+        if pol.canElim tag calleeMod then
+          self ++ collectArgBrandsBase pol calleeMod c v
+        else
+          self
+    | .record fs, v => collectArgBrandsFields pol calleeMod fs v
+
+  private def collectArgBrandsFields (pol : BoundaryPolicy) (calleeMod : Mod) :
+      (fs : List (String × Bool × BaseTy)) → SemTy (fun _ => Unit) (fieldsToRTy fs) → ArgBrandPool
+    | [], () => []
+    | (_, opt, b) :: rest, (v, r) =>
+        collectArgBrandsOpt pol calleeMod opt b v ++ collectArgBrandsFields pol calleeMod rest r
+
+  private def collectArgBrandsOpt (pol : BoundaryPolicy) (calleeMod : Mod) :
+      (opt : Bool) → (b : BaseTy) → SemTy (fun _ => Unit) (optRTy opt b.toRTy) → ArgBrandPool
+    | false, b, v      => collectArgBrandsBase pol calleeMod b v
+    | true,  b, .inl x => collectArgBrandsBase pol calleeMod b x
+    | true,  _, .inr _ => []
+end
+
+private def collectArgBrandsEnv (pol : BoundaryPolicy) (calleeMod : Mod) :
+    (tys : List DataTy) → SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → ArgBrandPool
+  | [],      ()       => []
+  | t :: ts, (v, env) =>
+      collectArgBrandsOpt pol calleeMod t.opt t.base v ++ collectArgBrandsEnv pol calleeMod ts env
+
+mutual
+  /-- Policy-aware boundary value generator for Abstract Mode callee return mutations:
+      whenever `pol.canIntro tag calleeMod == false` (non-owner `Brand`, non-owner `Opaque`,
+      or `Secret`), NEVER synthesizes a fresh carrier value — only selects values of that exact
+      `.brand tag c` type already present in `argBrands` (respecting `[P]` parametricity). -/
+  private def abstractBoundaryBaseVals (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
+      (b : BaseTy) → List (SemTy (fun _ => Unit) b.toRTy)
+    | .str       => pools.strs.toList.take cap
+    | .big       => pools.bigs.toList.take cap
+    | .bool      => [false, true].take cap
+    | .brand tag c =>
+        if pol.canIntro tag calleeMod then
+          abstractBoundaryBaseVals pol calleeMod argBrands pools cap c
+        else
+          (lookupArgBrands argBrands (.brand tag c)).take cap
+    | .record fs => abstractBoundaryFieldsVals pol calleeMod argBrands pools cap fs
+
+  private def abstractBoundaryFieldsVals (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
+      (fs : List (String × Bool × BaseTy)) → List (SemTy (fun _ => Unit) (fieldsToRTy fs))
+    | [] => [()]
+    | [(_, opt, b)] => (abstractBoundaryOptVals pol calleeMod argBrands pools cap opt b).map fun v => (v, ())
+    | (_, opt, b) :: rest =>
+        let fieldCap := min 4 cap
+        let vs := abstractBoundaryOptVals pol calleeMod argBrands pools fieldCap opt b
+        let rs := abstractBoundaryFieldsVals pol calleeMod argBrands pools cap rest
+        cartesianCap cap Prod.mk vs rs
+
+  private def abstractBoundaryOptVals (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
+      (opt : Bool) → (b : BaseTy) → List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
+    | false, b => abstractBoundaryBaseVals pol calleeMod argBrands pools cap b
+    | true,  b => (.inr false :: (abstractBoundaryBaseVals pol calleeMod argBrands pools cap b).map .inl).take cap
+end
+
+private def abstractBoundaryDataVals (pol : BoundaryPolicy) (calleeMod : Mod)
+    (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) (d : DataTy) :
+    List (SemTy (fun _ => Unit) d.toRTy) :=
+  abstractBoundaryOptVals pol calleeMod argBrands pools cap d.opt d.base
+
+mutual
+  /-- Policy-aware value perturbation for Abstract Mode callee return mutations:
+      never forges/perturbs carriers of unintroducible `.brand tag c` types. -/
+  private def abstractPerturbBaseVal (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) :
       (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → List (SemTy (fun _ => Unit) b.toRTy)
     | .str,       (s : String) =>
         (dedupKeepFirst (α := String) ([s ++ "!", "", "a", "__mutated__"] ++ pools.strs.toList.take 6) : List String)
     | .big,       (n : Int)    =>
         (dedupKeepFirst (α := Int) [n + 1, n - 1, n + 2, n - 2, n + 10, n - 10, n + 1000, n - 1000, -n, 0] : List Int)
     | .bool,      (b : Bool)   => ([!b] : List Bool)
-    | .brand _ c, v            => perturbBaseVal pools c v
-    | .record fs, v            => perturbFieldsVal pools fs v
+    | .brand tag c, v =>
+        if pol.canIntro tag calleeMod then
+          abstractPerturbBaseVal pol calleeMod argBrands pools c v
+        else
+          lookupArgBrands argBrands (.brand tag c)
+    | .record fs, v            => abstractPerturbFieldsVal pol calleeMod argBrands pools fs v
 
-  private def perturbFieldsVal (pools : GenPools) :
+  private def abstractPerturbFieldsVal (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) :
       (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List (SemTy (fun _ => Unit) (fieldsToRTy fs))
     | [], () => []
     | (_, opt, b) :: rest, (v, r) =>
-        let headAlts := (perturbOptVal pools opt b v).take 4 |>.map fun v' => (v', r)
-        let tailAlts := (perturbFieldsVal pools rest r).take 4 |>.map fun r' => (v, r')
+        let headAlts := (abstractPerturbOptVal pol calleeMod argBrands pools opt b v).take 4 |>.map fun v' => (v', r)
+        let tailAlts := (abstractPerturbFieldsVal pol calleeMod argBrands pools rest r).take 4 |>.map fun r' => (v, r')
         headAlts ++ tailAlts
 
-  private def perturbOptVal (pools : GenPools) :
+  private def abstractPerturbOptVal (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) :
       (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
-    | false, b, v      => perturbBaseVal pools b v
-    | true,  b, .inl x => .inr false :: (perturbBaseVal pools b x).map .inl
-    | true,  b, .inr _ => (boundaryBaseVals pools 6 b).map .inl
+    | false, b, v      => abstractPerturbBaseVal pol calleeMod argBrands pools b v
+    | true,  b, .inl x => .inr false :: (abstractPerturbBaseVal pol calleeMod argBrands pools b x).map .inl
+    | true,  b, .inr _ => (abstractBoundaryBaseVals pol calleeMod argBrands pools 6 b).map .inl
 end
 
-private def perturbDataVal (pools : GenPools) (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
+private def abstractPerturbDataVal (pol : BoundaryPolicy) (calleeMod : Mod)
+    (argBrands : ArgBrandPool) (pools : GenPools) (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
     List (SemTy (fun _ => Unit) d.toRTy) :=
-  perturbOptVal pools d.opt d.base v
+  abstractPerturbOptVal pol calleeMod argBrands pools d.opt d.base v
 
 private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (paramNames : List String) (paramTys : List DataTy)
+    (checkWit : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
+      SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (oblPools : ScrapedPools)
-    (validSamples : List (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
+    (validSamples : List (SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy)))
     (calleeName : String) (calleeSig : FnSig)
     (calleeEc : ExportContract p.pol (p.dag.impl depIdx).surface.modName (p.dag.impl depIdx).impTys calleeSig) :
     Option (String × String) :=
@@ -500,35 +653,42 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
   let depEnv := p.evalDepEnv depIdx
   let calleePools := (scrapeTerm calleeEc.req).append (scrapeTerm calleeEc.ens)
   let baseOblPools := oblPools.append calleePools
-  -- Phase 1: Exact constant overrides per sample (yields exact mutated return value in report)
-  let phase1 := validSamples.findSome? fun γ =>
-    let sPools := buildAbstractPools (extractParamPools mobl.paramTys γ) baseOblPools
-    let cands := boundaryDataVals sPools 24 calleeSig.ret
-    cands.findSome? fun c =>
-      let mutExpVal := replaceExportFn calleeName calleeSig
-        (fun origFn => wrapContractedFn calleeEc depEnv origFn (fun _ _ => [c]))
-        depCm.surface.exports (p.eval depIdx)
-      match buildMutatedDepEnv p i depIdx mutExpVal with
-      | none => none
-      | some mutDepEnv =>
-          if checkScopedWitness p i mobl mutDepEnv γ then
-            let cex := prettyParamEnv mobl.paramNames mobl.paramTys γ
-            let detail :=
-              s!"callee '{depModName}.{calleeName}' returned {prettyDataVal calleeSig.ret c} (allowed by its ensures) which violated caller obligation"
-            some (cex, detail)
-          else none
+  -- Phase 1: Exact constant overrides per sample (ONLY when return type contains no unintroducible
+  -- Brand/Opaque/Secret, so Phase 1 never forges a brand outside its owner module).
+  let phase1 : Option (String × String) :=
+    if hasUnintroducibleBrandBase p.pol depModName calleeSig.ret.base then
+      none
+    else
+      validSamples.findSome? fun γ =>
+        let sPools := buildAbstractPools (extractParamPools paramTys γ) baseOblPools
+        let cands := abstractBoundaryDataVals p.pol depModName [] sPools 24 calleeSig.ret
+        cands.findSome? fun c =>
+          let mutExpVal := replaceExportFn calleeName calleeSig
+            (fun origFn => wrapContractedFn calleeEc depEnv origFn (fun _ _ => [c]))
+            depCm.surface.exports (p.eval depIdx)
+          match buildMutatedDepEnv p i depIdx mutExpVal with
+          | none => none
+          | some mutDepEnv =>
+              if checkWit mutDepEnv γ then
+                let cex := prettyParamEnv paramNames paramTys γ
+                let detail :=
+                  s!"callee '{depModName}.{calleeName}' returned {prettyDataVal calleeSig.ret c} (allowed by its ensures) which violated caller obligation"
+                some (cex, detail)
+              else none
   match phase1 with
   | some hit => some hit
   | none =>
-      -- Phase 2: Relative perturbations (res ± δ, negated, arg-relative)
+      -- Phase 2: Relative perturbations & arg-derived brand selections (strictly `[P]`-parametric)
       let pPools := buildGenPools baseOblPools
       let pickIndices : List Nat := [0, 1, 2, 3]
       pickIndices.findSome? fun pickIdx =>
         let mutExpVal := replaceExportFn calleeName calleeSig
           (fun origFn => wrapContractedFn calleeEc depEnv origFn fun args res =>
+            let argBrands := collectArgBrandsEnv p.pol depModName calleeSig.params args
             let argPools := buildAbstractPools (extractParamPools calleeSig.params args) baseOblPools
-            let rawAlts := (perturbDataVal pPools calleeSig.ret res) ++
-              (boundaryDataVals argPools 8 calleeSig.ret)
+            let rawAlts :=
+              (abstractPerturbDataVal p.pol depModName argBrands pPools calleeSig.ret res) ++
+              (abstractBoundaryDataVals p.pol depModName argBrands argPools 8 calleeSig.ret)
             let diffAlts := rawAlts.filter (fun alt => !dataValEq calleeSig.ret alt res)
             let validAlts := diffAlts.filter (fun alt =>
               denote (ρ := fun _ => Unit) calleeEc.ens (alt, appendEnv args depEnv))
@@ -540,22 +700,25 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
         | none => none
         | some mutDepEnv =>
             validSamples.findSome? fun γ =>
-              if checkScopedWitness p i mobl mutDepEnv γ then
-                let cex := prettyParamEnv mobl.paramNames mobl.paramTys γ
+              if checkWit mutDepEnv γ then
+                let cex := prettyParamEnv paramNames paramTys γ
                 let detail :=
                   s!"callee '{depModName}.{calleeName}' returned a contract-valid alternative value (allowed by its ensures) which violated caller obligation"
                 some (cex, detail)
               else none
 
 private def runAbstractMode (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (paramNames : List String) (paramTys : List DataTy)
+    (calleeDepIdx? : Option (Nat × String))
+    (checkWit : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
+      SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
     (oblPools : ScrapedPools)
-    (validSamples : List (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy))) :
+    (validSamples : List (SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy))) :
     Option (String × String) :=
   let deps : List (Fin p.numMods) := p.dag.deps i
   -- Prioritize the direct calleeDepIdx? if recorded, then scan all remaining upstream deps
   let orderedDeps : List (Fin p.numMods) :=
-    match mobl.calleeDepIdx? with
+    match calleeDepIdx? with
     | some (targetIdx, _) =>
         let matching := deps.filter (fun (j : Fin p.numMods) => j.val == targetIdx)
         let rest := deps.filter (fun (j : Fin p.numMods) => j.val != targetIdx)
@@ -570,7 +733,7 @@ private def runAbstractMode (p : VerifiedProject) (i : Fin p.numMods)
       depContracts.filter fun entry => !entry.2.2.ens.isLitTrue
     let orderedContracts : List (String × Σ sig : FnSig,
         ExportContract p.pol (p.dag.impl depIdx).surface.modName (p.dag.impl depIdx).impTys sig) :=
-      match mobl.calleeDepIdx? with
+      match calleeDepIdx? with
       | some (targetIdx, targetName) =>
           if depIdx.val == targetIdx then
             nonTrivContracts.filter (fun entry => entry.1 == targetName) ++
@@ -578,16 +741,83 @@ private def runAbstractMode (p : VerifiedProject) (i : Fin p.numMods)
           else nonTrivContracts
       | none => nonTrivContracts
     orderedContracts.findSome? fun entry =>
-      runAbstractCheckForCallee p i depIdx mobl oblPools validSamples entry.1 entry.2.1 entry.2.2
+      runAbstractCheckForCallee p i depIdx paramNames paramTys checkWit oblPools validSamples
+        entry.1 entry.2.1 entry.2.2
 
 /-! ## 6. Per-Obligation Pipeline & DAG Graded Evidence Propagation -/
 
-private def evalOblPath (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (depEnv : SemEnv (fun _ => Unit) (p.dag.impl i).impTys)
-    (γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)) :
-    Option (SemEnv (fun _ => Unit) mobl.obl.gateΓ) :=
-  evalPath (ρ := fun _ => Unit) mobl.obl.path (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)
+private def runConcretePhase {tys : List DataTy}
+    (evalReach : SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
+    (checkWitness : SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
+    (paramNames : List String)
+    (sampleCap : Nat)
+    (trials valid : Nat)
+    (seen : Std.HashSet String)
+    (samplesRev : List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))) :
+    List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)) →
+    Except (Nat × Nat × String)
+      (Nat × Nat × Std.HashSet String × List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)))
+  | [] => .ok (trials, valid, seen, samplesRev)
+  | γ :: rest =>
+      let trials' := trials + 1
+      if !evalReach γ then
+        runConcretePhase evalReach checkWitness paramNames sampleCap trials' valid seen samplesRev rest
+      else
+        let key := paramEnvKey tys γ
+        let isNew := !seen.contains key
+        let seen' := if isNew then seen.insert key else seen
+        let valid' := if isNew then valid + 1 else valid
+        if checkWitness γ then
+          .error (trials', valid', prettyParamEnv paramNames tys γ)
+        else
+          let samplesRev' :=
+            if isNew && samplesRev.length < sampleCap then γ :: samplesRev else samplesRev
+          runConcretePhase evalReach checkWitness paramNames sampleCap trials' valid' seen' samplesRev' rest
+
+private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
+    (kind : ContractOblKind) (fnName : String)
+    (paramNames : List String) (paramTys : List DataTy)
+    (calleeDepIdx? : Option (Nat × String))
+    (oblPools : ScrapedPools)
+    (evalReach : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (checkConcrete : SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (checkScoped : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
+      SemEnv (fun _ => Unit) (paramTys.map DataTy.toRTy) → Bool)
+    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+  let genPools := buildGenPools oblPools
+  let boundaryCands := boundaryParamEnvs genPools 64 paramTys
+  let rng := seedOf (p.dag.impl i).surface.modName fnName oblIdx
+  let randCands := genRandParamEnvs genPools paramTys maxRandTrials rng
+  let concreteRes := do
+    -- Phase A: up to 16 distinct boundary valid samples (checking all boundary candidates)
+    let (t1, v1, seen1, bSamplesRev) ←
+      runConcretePhase evalReach checkConcrete paramNames 16 0 0 {} [] boundaryCands
+    -- Phase B: at least 16 distinct random valid samples (never starved by boundary candidates)
+    let randCap := 32 - bSamplesRev.length
+    let (t2, v2, _, rSamplesRev) ←
+      runConcretePhase evalReach checkConcrete paramNames randCap t1 v1 seen1 [] randCands
+    pure (t2, v2, bSamplesRev.reverse ++ rSamplesRev.reverse)
+  match concreteRes with
+  | .error (trials, valid, cex) =>
+      -- Certified by `Verify.Witness.{checkProjectWitness, checkCrossCallWitness}` (`¬ holds`): `[P]`
+      { kind := kind, fnName := fnName, verdict := .refuted, stratum := .platform,
+        trials := trials, valid := valid, counterexample := some cex }
+  | .ok (trials, valid, validSamples) =>
+      if valid < minValid then
+        -- Vacuous/sparse precondition (< minValid distinct reaching inputs): `[E]` (never `[T]`)
+        { kind := kind, fnName := fnName, verdict := .vacuous, stratum := .external,
+          trials := trials, valid := valid }
+      else
+        -- Step 3: Abstract Mode (undocumented implementation dependency detector)
+        match runAbstractMode p i paramNames paramTys calleeDepIdx? checkScoped oblPools validSamples with
+        | some (cex, detail) =>
+            { kind := kind, fnName := fnName, verdict := .abstractFail, stratum := .testing,
+              trials := trials, valid := valid,
+              counterexample := some cex, abstractDetail := some detail }
+        | none =>
+            -- Step 4: Passed Concrete + Abstract PBT → `[T]` TESTED
+            { kind := kind, fnName := fnName, verdict := .tested, stratum := .testing,
+              trials := trials, valid := valid }
 
 def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
@@ -612,67 +842,67 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
       { kind := mobl.kind, fnName := mobl.fnName, verdict := .refuted, stratum := .platform,
         trials := 1, valid := 1, counterexample := some cex }
   | _ =>
-      -- Step 2: Concrete PBT (boundary combinations first + deterministic SplitMix64 random samples)
       let oblPools := (scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)
-      let genPools := buildGenPools oblPools
-      let boundaryCands := boundaryParamEnvs genPools 64 mobl.paramTys
-      let rng := seedOf (p.dag.impl i).surface.modName mobl.fnName oblIdx
-      let randCands := genRandParamEnvs genPools mobl.paramTys maxRandTrials rng
-      let allCands := boundaryCands ++ randCands
-      let rec runConcrete (trials valid : Nat)
-          (validRev : List (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy))) :
-          List (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)) →
-          Except (Nat × Nat × String) (Nat × Nat × List (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
-        | [] => .ok (trials, valid, validRev.reverse)
-        | γ :: rest =>
-            let trials' := trials + 1
-            match evalOblPath p i mobl depEnv γ with
-            | none => runConcrete trials' valid validRev rest
-            | some _ =>
-                let valid' := valid + 1
-                if checkProjectWitness p i mobl γ then
-                  .error (trials', valid', prettyParamEnv mobl.paramNames mobl.paramTys γ)
-                else
-                  let validRev' := if validRev.length < 32 then γ :: validRev else validRev
-                  runConcrete trials' valid' validRev' rest
-      match runConcrete 0 0 [] allCands with
-      | .error (trials, valid, cex) =>
-          { kind := mobl.kind, fnName := mobl.fnName, verdict := .refuted, stratum := .testing,
-            trials := trials, valid := valid, counterexample := some cex }
-      | .ok (trials, valid, validSamples) =>
-          if valid < minValid then
-            { kind := mobl.kind, fnName := mobl.fnName, verdict := .vacuous, stratum := .testing,
-              trials := trials, valid := valid }
-          else
-            -- Step 3: Abstract Mode (undocumented implementation dependency detector)
-            match runAbstractMode p i mobl oblPools validSamples with
-            | some (cex, detail) =>
-                { kind := mobl.kind, fnName := mobl.fnName, verdict := .abstractFail, stratum := .testing,
-                  trials := trials, valid := valid,
-                  counterexample := some cex, abstractDetail := some detail }
-            | none =>
-                -- Step 4: Passed Concrete + Abstract PBT → `[T]` TESTED
-                { kind := mobl.kind, fnName := mobl.fnName, verdict := .tested, stratum := .testing,
-                  trials := trials, valid := valid }
+      let evalReach γ :=
+        (evalPath (ρ := fun _ => Unit) mobl.obl.path (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
+      runConcreteAndAbstract p i oblIdx mobl.kind mobl.fnName mobl.paramNames mobl.paramTys
+        mobl.calleeDepIdx? oblPools evalReach (checkProjectWitness p i mobl)
+        (fun mutDepEnv γ => checkScopedWitness p i mobl mutDepEnv γ)
+        maxRandTrials minValid
 
-/-- Verify all contract obligations across `p.dag` in topological order and propagate weakest-link
-    graded trust strata via `Residual.Stratum.join` (never laundering `[T]` into `[P]`). -/
+def checkCrossCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
+    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys)
+    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+  let kind : ContractOblKind := .callRequires cobl.fnName cobl.calleeMod cobl.calleeName
+  -- Step 1: Trusted exact `[P]` discharger (`Verify.Discharge.dischargeCrossCall`)
+  match dischargeCrossCall p i cobl with
+  | some true =>
+      { kind := kind, fnName := cobl.fnName, verdict := .proved, stratum := .platform,
+        trials := 0, valid := 0 }
+  | some false =>
+      let cex :=
+        match cobl.paramTys with
+        | [] => "()"
+        | _  => "<unresolved callee dependency>"
+      { kind := kind, fnName := cobl.fnName, verdict := .refuted, stratum := .platform,
+        trials := 1, valid := 1, counterexample := some cex }
+  | none =>
+      match p.resolveCalleeDepEnv? cobl with
+      | none =>
+          { kind := kind, fnName := cobl.fnName, verdict := .refuted, stratum := .platform,
+            trials := 1, valid := 1, counterexample := some "<unresolved callee dependency>" }
+      | some calleeDepEnv =>
+          let depEnv := p.evalDepEnv i
+          let oblPools :=
+            ((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append (scrapeTerm cobl.calleeReq)
+          let evalReach γ :=
+            (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome
+          runConcreteAndAbstract p i oblIdx kind cobl.fnName cobl.paramNames cobl.paramTys
+            (some (cobl.calleeModIdx, cobl.calleeName)) oblPools evalReach
+            (checkCrossCallWitness p i cobl)
+            (fun mutDepEnv γ => checkScopedCrossCallWitness cobl mutDepEnv calleeDepEnv γ)
+            maxRandTrials minValid
+
+/-- Verify all contract obligations (local `ModObl` + cross-module `CrossCallObl`) across `p.dag`
+    in topological order and propagate weakest-link graded trust strata directly via
+    `Residual.checklistStratum` and `Residual.Stratum.join` (never laundering `[E]` or `[T]` into
+    stronger strata). -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
   for hIdx : idx in [0:p.numMods] do
     let i : Fin p.numMods := ⟨idx, hIdx.upper⟩
     let cm := p.dag.impl i
-    let oblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
+    let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
       checkModObl p i oIdx mobl
+    let crossOffset := cm.contracts.localObls.length
+    let crossOblResults := (cm.contracts.crossCallObls.zipIdx).map fun (cobl, cIdx) =>
+      checkCrossCallObl p i (crossOffset + cIdx) cobl
+    let oblResults := localOblResults ++ crossOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
-    let localStratum := oblResults.foldl (fun s r => s.join r.stratum) .platform
-    let mut modGrade := localGrade
-    let mut modStratum := localStratum
-    for dep in p.dag.deps i do
-      if hDep : dep.val < results.size then
-        let depRes := results[dep.val]
-        modGrade := modGrade.join depRes.grade
-        modStratum := modStratum.join depRes.stratum
+    let localStratum := Residual.checklistStratum (·.stratum) oblResults
+    let depResults := (p.dag.deps i).filterMap fun dep => results[dep.val]?
+    let modGrade := depResults.foldl (fun g d => g.join d.grade) localGrade
+    let modStratum := localStratum.join (Residual.checklistStratum (·.stratum) depResults)
     results := results.push {
       modIdx      := idx
       grade       := modGrade

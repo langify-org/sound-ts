@@ -19,10 +19,13 @@ import SoundTs.Model.Project
      full non-interference and bi-sealed ADT representation independence for every `Opaque` brand
      outside its declaring owner module.
   6. `VerifiedProject.evalDepEnv`, `VerifiedProject.eval_eq_denote_evalDepEnv`,
+     `VerifiedProject.resolveCalleeDepEnv?`, `VerifiedProject.crossCallHolds`,
      `verifiedProject_contracts_cert`, `verifiedProject_transitive_contracts_cert`,
-     `verifiedProject_dag_contract_cert` (via `Residual.contractExtractor` / `dag_contract_cert`),
-     `verifiedProject_non_contracted_zero_obls`, and `verifiedProject_graded_no_launder`:
-     linked contract certificates and `[P]`/`[T]` trust-stratum non-laundering.
+     `verifiedProject_non_contracted_zero_obls`, `verifiedProject_contracts_gradedCert`,
+     `verifiedProject_transitive_contracts_gradedCert`, `verifiedProject_graded_no_launder`,
+     and `verifiedProject_graded_no_launder_external`:
+     non-vacuous linked contract certificates, cross-module `callRequires` semantics, and
+     `[P]`/`[T]`/`[E]` trust-stratum non-laundering.
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -470,83 +473,32 @@ theorem verifiedProject_transitive_contracts_cert (p : VerifiedProject) (root : 
     (verifiedProject_contracts_cert p k).sound
       (fun f hf => hAll f (p.reachable_localFixedObls_in_transitive hReach hf))⟩
 
-/-- Package module `i` of a `VerifiedProject` as a `Residual.ContractMod` for compositional
-    Assume–Guarantee extraction via `Residual.contractExtractor` and `Residual.dag_contract_cert`. -/
-def VerifiedProject.toContractMod (p : VerifiedProject) (i : Fin p.numMods) :
-    ContractMod tsPrimSig p.pol (fun _ => Unit) where
-  base          := (p.dag.impl i).base
-  impAssumes    := fun depEnv => depEnv = p.evalDepEnv i
-  expGuarantees := fun v =>
-    v = p.eval i ∧ (p.dag.impl i).contracts.allExportContractsHold (p.evalDepEnv i) v
-  localObls     := (p.dag.impl i).contracts.localObls.map (·.obl.toContractObl)
-  hLocal        := fun depEnv hAss hLoc => by
-    subst hAss
-    refine ⟨(p.eval_eq_denote_evalDepEnv i).symm, ?_⟩
-    apply (p.dag.impl i).hContracts (p.evalDepEnv i)
-    intro mobl hMem
-    exact mobl.obl.holdsAt_of_toContractObl (p.evalDepEnv i)
-      (hLoc mobl.obl.toContractObl (List.mem_map_of_mem hMem))
+/-- Resolve a `CrossCallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`
+    using `cobl.calleeModIdx`, verifying `calleeModIdx < p.numMods` and matching `impTys`. -/
+def VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) {callerImpTys : List (RTy tsPrimSig)}
+    (cobl : CrossCallObl p.pol callerImpTys) :
+    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
+  if hLt : cobl.calleeModIdx < p.numMods then
+    let calleeIdx : Fin p.numMods := ⟨cobl.calleeModIdx, hLt⟩
+    if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
+      some (hImp ▸ p.evalDepEnv calleeIdx)
+    else none
+  else none
 
-/-- Lift `p.dag` into a `ModuleDAG` of `Residual.ContractMod`s. -/
-def VerifiedProject.toContractDAG (p : VerifiedProject) :
-    ModuleDAG p.numMods (ContractMod tsPrimSig p.pol (fun _ => Unit)) where
-  impl    := p.toContractMod
-  deps    := p.dag.deps
-  acyclic := p.dag.acyclic
-
-private theorem buildSemEnv_of_depGuarantees (p : VerifiedProject) :
-    ∀ (deps : List (Fin p.numMods)) (impTys : List (RTy tsPrimSig))
-      (env : SemEnv (fun _ => Unit) impTys),
-      DepGuaranteesHold p.toContractDAG deps impTys env →
-      buildSemEnv (ρ := fun _ => Unit) impTys
-        (deps.map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)))) = some env
-  | [],      [],       (),        _ => rfl
-  | [],      _ :: _,   _,         h => False.elim h
-  | _ :: _,  [],       _,         h => False.elim h
-  | j :: js, τ :: tys, (v, rest), h => by
-      rcases h with ⟨⟨hEq, hvEq, _⟩, hRest⟩
-      change τ = exportsToRTy (p.dag.impl j).surface.exports at hEq
-      subst hEq
-      dsimp [VerifiedProject.toContractDAG, VerifiedProject.toContractMod] at hvEq
-      subst hvEq
-      have hev := p.evalDAG_eq_eval j
-      have hRec := buildSemEnv_of_depGuarantees p js tys rest hRest
-      simp [List.map_cons, buildSemEnv, hev, hRec]
-
-private theorem depGuarantees_eq_evalDepEnv (p : VerifiedProject) (k : Fin p.numMods)
-    (env : SemEnv (fun _ => Unit) (p.dag.impl k).impTys)
-    (h : DepGuaranteesHold p.toContractDAG (p.dag.deps k) (p.dag.impl k).impTys env) :
-    env = p.evalDepEnv k :=
-  Option.some.inj ((buildSemEnv_of_depGuarantees p (p.dag.deps k) (p.dag.impl k).impTys env h).symm.trans
-    (p.buildSemEnv_eq_evalDepEnv k))
-
-/-- Compositional Assume–Guarantee certificate over `p.toContractDAG` via `Residual.contractExtractor`
-    and `Residual.dag_contract_cert`. -/
-theorem verifiedProject_dag_contract_cert (p : VerifiedProject) (root : Fin p.numMods) :
-    Cert (ContractObl.holds (sig := tsPrimSig) (pol := p.pol) (fun _ => Unit))
-         (transitiveObls (contractExtractor (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
-           p.toContractDAG root)
-         ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)) := by
-  have hCert := dag_contract_cert p.toContractDAG root
-    (p.hWellLinked root)
-    (fun k _ env hDep => depGuarantees_eq_evalDepEnv p k env hDep)
-  exact ⟨fun hAll => by
-    rcases hCert.sound hAll with ⟨v, _, hvEq, hContracts⟩
-    exact hvEq ▸ hContracts⟩
+/-- Project-linked validity of a cross-module `callRequires` obligation `cobl` in module `i`:
+    `cobl.calleeModIdx` resolves cleanly to `calleeDepEnv = p.evalDepEnv calleeIdx` and
+    `cobl.holdsAt` holds under `(p.evalDepEnv i, calleeDepEnv)`. -/
+def VerifiedProject.crossCallHolds (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CrossCallObl p.pol (p.dag.impl i).impTys) : Prop :=
+  ∃ calleeDepEnv,
+    p.resolveCalleeDepEnv? cobl = some calleeDepEnv ∧
+    cobl.holdsAt (p.evalDepEnv i) calleeDepEnv
 
 /-- Any non-contracted module (`localObls = []`) emits zero local `FixedEnvObl`s. -/
 theorem verifiedProject_non_contracted_zero_obls (p : VerifiedProject) (i : Fin p.numMods)
     (hEmpty : (p.dag.impl i).contracts.localObls = []) :
     p.localFixedObls i = [] := by
   simp [VerifiedProject.localFixedObls, hEmpty]
-
-/-- Any non-contracted module emits zero local obligations in `Residual.contractExtractor`. -/
-theorem verifiedProject_non_contracted_zero_dag_obls (p : VerifiedProject) (i : Fin p.numMods)
-    (hEmpty : (p.dag.impl i).contracts.localObls = []) :
-    localOblsOf (contractExtractor (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
-      p.toContractDAG i = [] :=
-  contract_non_obligated_zero_local p.toContractDAG i
-    (by dsimp [VerifiedProject.toContractDAG, VerifiedProject.toContractMod]; simp [hEmpty])
 
 /-- Graded contract certificate over `p.localFixedObls root` carrying weakest-link trust stratum
     `checklistStratum stratum (p.localFixedObls root)`. -/
@@ -557,6 +509,16 @@ theorem verifiedProject_contracts_gradedCert (p : VerifiedProject) (root : Fin p
       (checklistStratum stratum (p.localFixedObls root))
       ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)) :=
   GradedCert.ofCert stratum (verifiedProject_contracts_cert p root)
+
+/-- Transitive graded contract certificate over `p.transitiveFixedObls root`. -/
+theorem verifiedProject_transitive_contracts_gradedCert (p : VerifiedProject) (root : Fin p.numMods)
+    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum) :
+    GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+      stratum (p.transitiveFixedObls root)
+      (checklistStratum stratum (p.transitiveFixedObls root))
+      (∀ k, Reachable p.dag root k →
+        (p.dag.impl k).contracts.allExportContractsHold (p.evalDepEnv k) (p.eval k)) :=
+  GradedCert.ofCert stratum (verifiedProject_transitive_contracts_cert p root)
 
 /-- Trust-stratum non-laundering: any `GradedCert` for `root`'s export contracts containing an
     empirically tested (`[T]`) obligation can never be laundered to `.platform` (`[P]`). -/
@@ -570,6 +532,24 @@ theorem verifiedProject_graded_no_launder (p : VerifiedProject) (root : Fin p.nu
     (hf : f ∈ Γ) (hT : stratum f = .testing) :
     g ≠ .platform :=
   c.no_launder_testing hf hT
+
+/-- External/vacuous (`[E]`) non-laundering: any `GradedCert` containing an `.external` (`[E]`)
+    obligation (such as a vacuous contract) MUST carry overall grade `.external` (`[E]`),
+    never laundering into `.testing` (`[T]`) or `.platform` (`[P]`). -/
+theorem verifiedProject_graded_no_launder_external (p : VerifiedProject) (root : Fin p.numMods)
+    (stratum : FixedEnvObl tsPrimSig p.pol (fun _ => Unit) → Stratum)
+    {Γ : List (FixedEnvObl tsPrimSig p.pol (fun _ => Unit))} {g : Stratum}
+    (c : GradedCert (FixedEnvObl.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit))
+      stratum Γ g
+      ((p.dag.impl root).contracts.allExportContractsHold (p.evalDepEnv root) (p.eval root)))
+    {f : FixedEnvObl tsPrimSig p.pol (fun _ => Unit)}
+    (hf : f ∈ Γ) (hE : stratum f = .external) :
+    g = .external := by
+  have hle := c.grade_covers f hf
+  rw [hE] at hle
+  cases g with
+  | external => rfl
+  | platform | spec | testing => simp [Stratum.rank] at hle
 
 /-- Joining any `[P]`-proven boundary theorem (e.g., `verifiedProject_noninterference`) with a
     `[T]`-graded contract certificate preserves weakest-link grade `[T]` (`≠ [P]`). -/

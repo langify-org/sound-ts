@@ -8,7 +8,7 @@ import SoundTs.Cli.Pbt
   Deterministic IR manifest renderer ("print what you checked"): reports declared 2-bit abstract
   types (`Brand` `mode="transparent"`, `Opaque` `mode="opaque"`, unowned `Secret` tags), module
   exports, owner-local `.wrap` gates printed directly from elaborated `Residual.Term`, declared
-  contracts, and Concrete/Abstract PBT verification verdicts with `[P]`/`[T]` graded strata.
+  contracts, and Concrete/Abstract PBT verification verdicts with `[P]`/`[T]`/`[E]` graded strata.
 -/
 
 namespace SoundTs
@@ -345,8 +345,9 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
         else none
   let manifestHeader :=
     "// SoundTS Verified Manifest (generated directly from Residual.Term IR)\n" ++
-    "// [P] Intact JS realm + Term seam (parser/elaborator + V8 ≡ Residual.denote) + boundary structural validation\n" ++
-    "// [T] Deterministic Concrete + Abstract PBT over Residual.denote with Verify.Witness refutation\n"
+    "// [P] Intact JS realm + Term seam (parser/elaborator + V8 ≡ Residual.denote) + boundary validation + certified Witness refutation\n" ++
+    "// [T] Deterministic Concrete + Abstract PBT over Residual.denote with Verify.Witness refutation\n" ++
+    "// [E] External/unverified obligation (vacuous/sparse precondition below distinct-sample threshold)\n"
   let manifestBody := String.intercalate "\n\n" (modList.map renderModuleText)
   let totalGates := modList.foldl (fun acc m => acc + m.wrapGates.length) 0
   {
