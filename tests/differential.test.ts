@@ -16,7 +16,7 @@ const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
 
 const DIFF_FILES: Readonly<Record<string, string>> = {
   "auth.sound.ts": `
-import { Brand, Opaque, Secret, Shape, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, contract, type Infer } from "sound-ts";
 
 export type RawUser = {
   readonly role: string;
@@ -71,6 +71,37 @@ export function mkMoney(cents: bigint): Money {
 export function readMoneyCents(m: Money): bigint {
   return Money.unwrap(m).cents;
 }
+
+export const promoteAdmin = contract(
+  {
+    ensures: (_raw, res) => res === undefined || (res.role === "admin" && res.name !== ""),
+  },
+  (raw: RawUser): AdminUser | undefined => {
+    if (raw.role === "admin" && raw.name !== "") {
+      return AdminUser.wrap(raw);
+    }
+    return undefined;
+  },
+);
+`,
+  "math.sound.ts": `
+import { contract } from "sound-ts";
+
+export const clamp = contract(
+  {
+    requires: (_x, lo, hi) => lo <= hi,
+    ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
+  },
+  (x: bigint, lo: bigint, hi: bigint): bigint => {
+    if (x < lo) {
+      return lo;
+    }
+    if (x > hi) {
+      return hi;
+    }
+    return x;
+  },
+);
 `,
   "routing.sound.ts": `
 import type { AdminUser, OrderId, UserId } from "./auth.sound.ts";
@@ -195,6 +226,7 @@ export const hasApiKey = boundary(
 describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
   let project: TsProjectSnapshot;
   let authMod: Record<string, unknown>;
+  let mathMod: Record<string, unknown>;
   let routingMod: Record<string, unknown>;
   let apiMod: Record<string, unknown>;
 
@@ -212,6 +244,7 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
 
     // Direct-Exec: V8 imports the EXACT `.sound.ts` files checked by the Lean kernel!
     authMod = (await import(pathToFileURL(path.join(TMP_DIR, "auth.sound.ts")).href)) as Record<string, unknown>;
+    mathMod = (await import(pathToFileURL(path.join(TMP_DIR, "math.sound.ts")).href)) as Record<string, unknown>;
     routingMod = (await import(pathToFileURL(path.join(TMP_DIR, "routing.sound.ts")).href)) as Record<string, unknown>;
     apiMod = (await import(pathToFileURL(path.join(TMP_DIR, "api.sound.ts")).href)) as Record<string, unknown>;
   });
@@ -237,6 +270,12 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
     }[] = [
       { mod: "auth", v8Mod: () => authMod, fn: "makeAdmin", args: [{ role: "admin", name: "alice" }] },
       { mod: "auth", v8Mod: () => authMod, fn: "makeAdmin", args: [{ role: "guest", name: "bob" }] },
+      { mod: "auth", v8Mod: () => authMod, fn: "promoteAdmin", args: [{ role: "admin", name: "alice" }] },
+      { mod: "auth", v8Mod: () => authMod, fn: "promoteAdmin", args: [{ role: "admin", name: "" }] },
+      { mod: "auth", v8Mod: () => authMod, fn: "promoteAdmin", args: [{ role: "guest", name: "bob" }] },
+      { mod: "math", v8Mod: () => mathMod, fn: "clamp", args: [-5n, 0n, 10n] },
+      { mod: "math", v8Mod: () => mathMod, fn: "clamp", args: [5n, 0n, 10n] },
+      { mod: "math", v8Mod: () => mathMod, fn: "clamp", args: [99n, 0n, 10n] },
       { mod: "api", v8Mod: () => apiMod, fn: "runAdminPipeline", args: [{ role: "admin", name: "alice" }, "PROD"] },
       { mod: "api", v8Mod: () => apiMod, fn: "runAdminPipeline", args: [{ role: "admin", name: "alice" }, undefined] },
       { mod: "api", v8Mod: () => apiMod, fn: "runAdminPipeline", args: [{ role: "guest", name: "mallory" }, "PROD"] },

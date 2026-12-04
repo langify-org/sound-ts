@@ -41,6 +41,31 @@ export interface BrandManifest {
   readonly carrier: string;
 }
 
+export type OblVerdict = "PROVED" | "TESTED" | "VACUOUS" | "ABSTRACT_FAIL" | "REFUTED";
+export type TrustStratum = "[P]" | "[S]" | "[T]" | "[E]";
+
+export interface ContractManifest {
+  readonly fnName: string;
+  readonly sig: string;
+  readonly hasReq: boolean;
+  readonly hasEns: boolean;
+  readonly reqExpr: string;
+  readonly ensExpr: string;
+}
+
+export interface OblReport {
+  readonly kind: "ensures" | "callRequires";
+  readonly fnName: string;
+  readonly calleeMod?: string;
+  readonly calleeName?: string;
+  readonly verdict: OblVerdict;
+  readonly stratum: TrustStratum;
+  readonly trials: number;
+  readonly valid: number;
+  readonly counterexample?: string;
+  readonly abstractDetail?: string;
+}
+
 export interface ModuleManifest {
   readonly modName: string;
   readonly filePath: string;
@@ -49,6 +74,10 @@ export interface ModuleManifest {
   readonly brands: readonly BrandManifest[];
   readonly secrets: readonly string[];
   readonly wrapGates: readonly WrapGateManifest[];
+  readonly grade: OblVerdict;
+  readonly stratum: TrustStratum;
+  readonly contracts: readonly ContractManifest[];
+  readonly obligations: readonly OblReport[];
 }
 
 export type KernelCheckResult =
@@ -57,11 +86,18 @@ export type KernelCheckResult =
       readonly modules: readonly ModuleManifest[];
       readonly totalWrapGates: number;
       readonly manifest: string;
+      readonly refuted: readonly OblReport[];
+      readonly abstractFailures: readonly OblReport[];
     }
   | {
       readonly ok: false;
       readonly diagnostics?: readonly Diagnostic[];
       readonly error?: string;
+      readonly modules?: readonly ModuleManifest[];
+      readonly totalWrapGates?: number;
+      readonly manifest?: string;
+      readonly refuted?: readonly OblReport[];
+      readonly abstractFailures?: readonly OblReport[];
     };
 
 export type KernelEvalResult =

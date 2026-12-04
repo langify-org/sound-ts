@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Brand, Opaque, Secret, Shape, boundary, type Infer } from "sound-ts";
+import { Brand, Opaque, Secret, Shape, boundary, contract, type Infer } from "sound-ts";
 
 const AdminUser = Brand("AdminUser", Shape.record({ role: Shape.str, name: Shape.str }));
 type AdminUser = Infer<typeof AdminUser>;
@@ -198,5 +198,45 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
       () => Shape.record(Object.defineProperty({}, "__proto__", { value: Shape.str, enumerable: true })),
       TypeError,
     );
+  });
+
+  it("provides zero-cost contract(spec, fn) returning fn untouched with NoInfer parameter typing", () => {
+    const innerClamp = (x: bigint, lo: bigint, hi: bigint): bigint =>
+      x < lo ? lo : x > hi ? hi : x;
+
+    // Unannotated requires/ensures params infer exact (bigint, bigint, bigint) / bigint via NoInfer
+    const clamped = contract(
+      {
+        requires: (_x, lo, hi) => lo <= hi,
+        ensures: (_x, lo, hi, res) => lo <= res && res <= hi,
+      },
+      innerClamp,
+    );
+    assert.strictEqual(clamped, innerClamp);
+    assert.equal(clamped(5n, 0n, 10n), 5n);
+    assert.equal(clamped(-3n, 0n, 10n), 0n);
+    assert.equal(clamped(42n, 0n, 10n), 10n);
+
+    // Explicit matching annotations on requires/ensures also typecheck cleanly
+    const explicit = contract(
+      {
+        requires: (x: bigint, lo: bigint, hi: bigint): boolean => x >= lo || lo <= hi,
+        ensures: (_x: bigint, lo: bigint, hi: bigint, res: bigint): boolean => lo <= res && res <= hi,
+      },
+      innerClamp,
+    );
+    assert.strictEqual(explicit, innerClamp);
+
+    // Compile-time checks: NoInfer flows fn param/return types into spec and rejects bad clauses
+    const _badSpec = contract(
+      {
+        // @ts-expect-error lo is inferred as bigint, not string
+        requires: (_x, lo) => lo.startsWith("a"),
+        // @ts-expect-error ensures must return boolean, not bigint
+        ensures: (_x, _lo, _hi, res) => res + 1n,
+      },
+      innerClamp,
+    );
+    void _badSpec;
   });
 });

@@ -2,72 +2,63 @@
 
 A minimal, Direct-Exec verified TypeScript subset (`*.sound.ts`) built directly on top of [`residual-verification`](../residual-verification).
 
-`*.sound.ts` files are plain TypeScript modules that run directly on Node.js 26 without a build or transpile step (`erasableSyntaxOnly`), while a Lean 4 verification kernel (`sound-ts-kernel`) enforces an orthogonal **2-bit abstract-type policy (`canIntro`, `canElim`)** directly over `Residual.BoundaryPolicy`:
+`*.sound.ts` files are plain TypeScript modules that run directly on Node.js 26 without a build or transpile step (`erasableSyntaxOnly`), while a Lean 4 verification kernel (`sound-ts-kernel`) enforces:
+1. An orthogonal **2-bit abstract-type policy (`canIntro`, `canElim`)** directly over `Residual.BoundaryPolicy` (`[P]`).
+2. **Assume–Guarantee behavioral contracts (`contract({ requires?, ensures? }, fn)`)** with path-conditioned `ModObl`s, machine-checked `ModContractInfo.SoundFor` proofs, trusted exact `[P]` discharge (`Verify.Discharge`), theorem-backed witness refutation (`Verify.Witness`), deterministic Concrete + Abstract PBT (`Cli.Pbt`), and graded `[P]`/`[T]` trust-stratum propagation (`Residual.Stratum.join`, never laundering `[T]` into `[P]`).
 
-| Construct | `(canIntro, canElim)` | Semantics |
+| Construct | `(canIntro, canElim)` / Stratum | Semantics |
 | :--- | :--- | :--- |
-| **`Brand(tag, shape)`** | `(owner, all)` | Owner wraps via `X.wrap(v)`; every module transparently reads the carrier; non-owners introduce zero wrap gates (`verifiedProject_non_owner_zero_wrap_gates`). |
-| **`Opaque(tag, shape)`** | `(owner, owner)` | Bi-sealed ADT: ONLY owner may `X.wrap(v)` and `X.unwrap(v)`. Even inside the owner, reading the carrier requires explicit `.unwrap(v)` (matching TS phantom types). Enjoys non-interference on any non-owner DAG cone (`verifiedProject_opaque_noninterference_non_owner`) and bi-sealed ADT representation independence on every non-owner module (`verifiedProject_opaque_non_owner_rep_independence`). |
-| **`Secret(tag, shape)`** | `(none, none)` | Unowned reader-free negative seal: neither introducible nor eliminable inside `*.sound.ts`; `conceal`/`reveal` exist only in outer JS/TS. Unconditional project-level and per-export non-interference across all modules (`verifiedProject_noninterference`, `verifiedProject_export_fn_noninterference`), even when `Brand` and `Opaque` coexist. |
+| **`Brand(tag, shape)`** | `(owner, all)` `[P]` | Owner wraps via `X.wrap(v)`; every module transparently reads the carrier; non-owners introduce zero wrap gates (`verifiedProject_non_owner_zero_wrap_gates`). |
+| **`Opaque(tag, shape)`** | `(owner, owner)` `[P]` | Bi-sealed ADT: ONLY owner may `X.wrap(v)` and `X.unwrap(v)`. Even inside the owner, reading the carrier requires explicit `.unwrap(v)` (matching TS phantom types). Enjoys non-interference on any non-owner DAG cone (`verifiedProject_opaque_noninterference_non_owner`) and bi-sealed ADT representation independence on every non-owner module (`verifiedProject_opaque_non_owner_rep_independence`). |
+| **`Secret(tag, shape)`** | `(none, none)` `[P]` | Unowned reader-free negative seal: neither introducible nor eliminable inside `*.sound.ts`; `conceal`/`reveal` exist only in outer JS/TS. Unconditional project-level and per-export non-interference across all modules (`verifiedProject_noninterference`, `verifiedProject_export_fn_noninterference`), even when `Brand` and `Opaque` coexist. |
+| **`contract(spec, fn)`** | Erasure-invisible `[P]` / `[T]` | Zero-cost runtime identity (`contract(spec, fn) === fn`). Emits `ensures` and path-conditioned `callRequires` obligations checked by `Verify.Discharge` (`PROVED [P]`), Concrete PBT + `Verify.Witness` (`REFUTED` / `VACUOUS`), and Abstract Assume–Guarantee callee mutation (`ABSTRACT_FAIL` catching undocumented impl dependencies, else `TESTED [T]`). |
 
 ## Architecture & Repository Layout
 
 ```text
 sound-ts/
 ├── SoundTs/
-│   ├── Model/             # Pure verification core (Init + Residual + SoundTs.Model only)
+│   ├── Model/             # Layer 1: Pure verification core (Init + Residual + SoundTs.Model only)
 │   │   ├── Prim.lean      # TsBase / TsLit / TsOp / tsPrimSig
-│   │   ├── Types.lean     # BaseTy / DataTy / FnSig / ExportSig, BrandMode, BrandMeta, 2-bit projectPol
-│   │   ├── Project.lean   # ModSurfaceMeta, CheckedMod, VerifiedProject, VerifiedProject.assemble
-│   │   └── Cert.lean      # Computable VerifiedProject.eval, non-owner zero wrap gates, Secret & Opaque non-interference & ADT rep-independence
-│   ├── Ts/                # 100% SoundTS-agnostic TypeScript CST SDK (Lean.Data.Json only)
+│   │   ├── Types.lean     # BaseTy / DataTy / FnSig / ExportSig, BrandMode, BrandMeta, 2-bit projectPol (orthogonally isolated from Contract)
+│   │   ├── Contract.lean  # ExportContract, ModObl, ModContractInfo, SoundFor, ensuresLinked
+│   │   ├── Project.lean   # ModSurfaceMeta, CheckedMod (carrying hContracts : contracts.SoundFor body), VerifiedProject
+│   │   └── Cert.lean      # Computable VerifiedProject.eval/evalDepEnv, 2-bit NI/ADT theorems, linked & graded contract certificates
+│   ├── Verify/            # Layer 2: Trusted exact discharger & theorem-backed witness verifier (Init + Residual + Model + Verify only)
+│   │   ├── Discharge.lean # Exact [P] dischargeTool over FixedEnvObl
+│   │   └── Witness.lean   # checkFixedWitness, checkProjectWitness, checkScopedWitness, projectWitnessTool
+│   ├── Ts/                # SoundTS-agnostic TypeScript CST SDK (Lean.Data.Json only)
 │   │   └── Cst.lean       # TsProjectSnapshot decoder + pure Lean verifyLeavesSpellSource
-│   ├── Frontend/          # Pure, total CST -> Ir -> VerifiedProject pipeline (zero partial def / IO)
+│   ├── Frontend/          # Pure, total CST -> Ir -> VerifiedProject pipeline (zero partial def / Verify / IO)
 │   │   ├── Ir.lean        # Init-only pure syntax IR (zero Json/Ts/Model/Residual)
 │   │   ├── Extract.lean   # Exhaustive CST -> Ir extractor (SoundTs.Ts.Cst + Ir only)
-│   │   └── Elaborate.lean # 2-pass bidirectional Ir -> VerifiedProject elaborator (Model.Project + Ir only)
-│   └── Cli/               # Manifest renderer, Term-seam oracle, JSON kernel entrypoint
-│       ├── Manifest.lean
-│       ├── Oracle.lean
-│       └── Main.lean
+│   │   └── Elaborate.lean # 2-pass bidirectional Ir -> VerifiedProject elaborator with PathFrame obligations & SoundFor proofs
+│   └── Cli/               # Layer 3: Untrusted proposer, manifest renderer, Term-seam oracle, JSON kernel entrypoint
+│       ├── Pbt.lean       # SplitMix64 PRNG, boundary scraper, Concrete + Abstract PBT, DAG Stratum.join grading
+│       ├── Manifest.lean  # Deterministic IR & contract verdict manifest renderer
+│       ├── Oracle.lean    # Term-seam & Non-Interference differential oracle
+│       └── Main.lean      # sound-ts-kernel CLI binary
 ├── scripts/
-│   └── audit_model.lean   # Machine-checked .olean layer-boundary, computability, and axiom audit
+│   └── audit_model.lean   # Machine-checked .olean layer-boundary (8 rule groups / 11 closures), computability (7/7), and axiom (54/54) audit
 ├── packages/
-│   ├── sound-ts/          # Zero-dependency runtime (`Shape`, `Brand`, `Opaque`, `Secret`, `boundary`)
+│   ├── sound-ts/          # Zero-dependency runtime (`Shape`, `Brand`, `Opaque`, `Secret`, `boundary`, `contract`)
 │   └── cli/               # `@sound-ts/cli`: SoundTS-agnostic CST snapshotter (`snapshot.ts`) + CLI kernel bridge (`cli.ts`)
-└── tests/                 # Kernel soundness/CST integrity, runtime hardening, and Term-seam/NI differential tests
+└── tests/                 # Kernel soundness/CST integrity, Milestone 1 contract Concrete/Abstract PBT, runtime hardening, and differential tests
 ```
 
 ## Core Design Principles
 
-1. **Direct-Exec Stateless Runtime ([index.ts](packages/sound-ts/src/index.ts))**: Zero runtime dependencies, zero global tag registries, zero predicate execution. `Brand.wrap`, `Opaque.wrap`, `Opaque.unwrap`, and `Secret` are completely erased at runtime while presenting nominal/opaque phantom types to TypeScript (`BrandValue`, `OpaqueValue`, `SecretValue`). `boundary(argShapes, fn)` validates, deep-clones, and deep-freezes all incoming structural arguments (`str`, `big`, `bool`, `opt`, `record`, `secret`) and deep-clones + deep-freezes its return value.
+1. **Direct-Exec Stateless Runtime ([index.ts](packages/sound-ts/src/index.ts))**: Zero runtime dependencies, zero global tag registries, zero predicate execution. `Brand.wrap`, `Opaque.wrap`, `Opaque.unwrap`, `Secret`, and `contract` (`contract(spec, fn) === fn`) have zero runtime cost while presenting nominal/opaque phantom types and `NoInfer`-inferred contract signatures to TypeScript. `boundary(argShapes, fn)` validates, deep-clones, and deep-freezes all incoming structural arguments (`str`, `big`, `bool`, `opt`, `record`, `secret`) and deep-clones + deep-freezes its return value.
 2. **Agnostic TS CST Snapshotter + Lean Leaf Spell-Check**: [snapshot.ts](packages/cli/src/snapshot.ts) uses only `ts.createSourceFile` (no `ts.Program`, no `ts.TypeChecker`, zero SoundTS logic) to emit a canonical CST alongside exact raw source text. In Lean, [Cst.lean](SoundTs/Ts/Cst.lean) (`verifyLeavesSpellSource`) checks that CST leaves spell the raw source modulo whitespace/comments, and [Extract.lean](SoundTs/Frontend/Extract.lean) exhaustively matches every CST child list into [Ir.lean](SoundTs/Frontend/Ir.lean).
-3. **Unified 2-Bit Policy (`projectPol`)**: `RTy.box` carries no polarity flag; all three constructs (`Brand`, `Opaque`, `Secret`) compile to `projectPol` in [Types.lean](SoundTs/Model/Types.lean). Global uniqueness and disjointness across `Brand`, `Opaque`, and `Secret` tags is enforced during elaboration.
-4. **Machine-Checked Layer Boundaries & Axiom Audit ([audit_model.lean](scripts/audit_model.lean))**: Run automatically by `pnpm run test:formal`, inspecting `.olean` transitive closures (`trustLevel := 0`) across 6 one-way layer rules plus `!Lean.isNoncomputable SoundTs.VerifiedProject.eval` and `Lean.collectAxioms` across all 14 core Model declarations.
-5. **Term-Seam & Non-Interference Differential Oracle ([differential.test.ts](tests/differential.test.ts))**: Verifies Node 26 `module.stripTypeScriptTypes(..., { mode: "strip" })`, imports the exact checked `*.sound.ts` files directly in V8, and cross-checks computable Lean `VerifiedProject.eval` against V8 across `Brand`, `Opaque`, `Secret`, `boundary`, and non-interference.
+3. **Unified 2-Bit Policy (`projectPol`) & Erasure-Invisible Contracts**: `RTy.box` carries no polarity flag; `Types.lean` does not import `Contract.lean` (enforced by Audit Rule 1b), keeping contracts 100% orthogonal to 2-bit abstract types. `Elaborate.lean` proves `ModContractInfo.SoundFor body` structurally for every module without `sorry`.
+4. **Concrete + Abstract PBT with Theorem-Backed Refutation**: [Pbt.lean](SoundTs/Cli/Pbt.lean) runs trusted `Verify.Discharge.dischargeTool` first (`PROVED [P]`), then deterministic Concrete PBT backed by `Verify.Witness.checkProjectWitness` (`REFUTED` with concrete witness, or `VACUOUS` when `< 16` valid samples reach the path), then Abstract Mode mutating upstream contracted callees within their `ensures` and verifying via `Verify.Witness.checkScopedWitness` (`ABSTRACT_FAIL` catching undocumented implementation dependencies), propagating module grades via `Residual.Stratum.join`.
+5. **Machine-Checked Layer Boundaries & Axiom Audit ([audit_model.lean](scripts/audit_model.lean))**: Run automatically by `pnpm run test:formal`, inspecting `.olean` transitive closures (`trustLevel := 0`) across 8 one-way layer rule groups (11 closures), 7/7 computability checks, and `Lean.collectAxioms` across all 54 core Model + Verify declarations.
+6. **Term-Seam & Non-Interference Differential Oracle ([differential.test.ts](tests/differential.test.ts))**: Verifies Node 26 `module.stripTypeScriptTypes(..., { mode: "strip" })`, imports the exact checked `*.sound.ts` files directly in V8, and cross-checks computable Lean `VerifiedProject.eval` against V8 across `Brand`, `Opaque`, `Secret`, `boundary`, `contract` (`clamp` & `promoteAdmin`), and non-interference.
 
-## Machine-Checked Theorems (`SoundTs/Model/{Types,Cert}.lean`)
+## Explicit `[P]` / `[T]` Trust Boundary (What Is NOT Proved in Lean)
 
-| Declaration | Statement | Axioms |
-| :--- | :--- | :--- |
-| `projectPol_intro_owner` | Only a brand's declaring owner satisfies `canIntro`. | none |
-| `projectPol_elim_opaque_owner` | Only an `Opaque` brand's declaring owner satisfies `canElim`. | none |
-| `projectPol_elim_unowned` | Every unowned (`Secret`) tag satisfies `canElim = false` in every module. | none |
-| `VerifiedProject.eval` | Computable total DAG evaluator via `Residual.evalDAG_of_dagSig` (`isNoncomputable = false`). | `propext`, `Quot.sound` |
-| `VerifiedProject.evalDAG_eq_eval` | `Residual.evalDAG` returns `some (p.eval root)`. | `propext`, `Quot.sound` |
-| `VerifiedProject.findBrandMeta_of_mem` | Every declared brand resolves uniquely to itself via `findBrandMeta`. | `propext`, `Classical.choice`, `Quot.sound` |
-| `verifiedProject_non_owner_zero_wrap_gates` | Any module owning no brands emits `[]` local wrap gates. | `propext` |
-| `verifiedProject_noninterference` | Unconditional project-level non-interference: every module's `p.eval root` preserves `NegBoxRelSet p.isSecretTag`. | `propext`, `Quot.sound` |
-| `verifiedProject_rel_eq_of_no_secret` | On any secret-free first-order type (`Brand`/`Opaque` allowed), `NegBoxRelSet p.isSecretTag` collapses to `v₁ = v₂`. | `propext` |
-| `verifiedProject_export_fn_rel` | Generic `Rbox`-parametric export projection & multi-argument application lemma (`paramsTupleRTy`). | `propext`, `Quot.sound` |
-| `verifiedProject_export_fn_noninterference` | Every exported function preserves `NegBoxRelSet p.isSecretTag`, and yields `out₁ = out₂` when secret-free. | `propext`, `Quot.sound` |
-| `verifiedProject_opaque_noninterference_non_owner` | For any `Opaque` brand `b`, any DAG cone excluding `b.owner` satisfies `Rel ... (NegBoxRel b.tag)`. | `propext`, `Classical.choice`, `Quot.sound` |
-| `verifiedProject_opaque_export_fn_noninterference` | Per-export non-interference for an `Opaque` brand `b` in any non-owner DAG cone. | `propext`, `Classical.choice`, `Quot.sound` |
-| `verifiedProject_opaque_non_owner_rep_independence` | Every non-owner module respects `ADTBoxRel b.tag R_ADT` for arbitrary `R_ADT` (even when importing `b.owner`). | `propext`, `Classical.choice`, `Quot.sound` |
-
-## Explicit `[P]` Trust Boundary (What Is NOT Proved in Lean)
-
-- **Audit distinction**: In [audit_model.lean](scripts/audit_model.lean), the 6 `.olean` transitive-import checks are an architecture lint; **`Lean.collectAxioms`** is the soundness/axiom check (confirming zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
+- **Audit distinction**: In [audit_model.lean](scripts/audit_model.lean), the 11 `.olean` transitive-import checks are an architecture lint; **`Lean.collectAxioms`** is the soundness/axiom check (confirming zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms across all 54 Model + Verify declarations).
+- **Non-laundering**: Empirically tested obligations (`TESTED [T]`) never launder into `[P]` (`verifiedProject_graded_no_launder`); any module depending on a `[T]` module inherits `[T]` via `Residual.Stratum.join`.
 - **Host JS realm & loader integrity**: Assumes an intact JS realm (no prototype poisoning of built-in globals), that `"sound-ts"` resolves to this package's runtime, and that checked `*.sound.ts` files match the files executed by Node.js 26.
 - **Outer caller discipline**: Unchecked outer JS/TS must enter verified modules through `[boundary]` exports (accepting structural `Shape`s only—never `Brand`/`Opaque`) and is trusted with `Secret.conceal` / `Secret.reveal` outside `*.sound.ts`.
 - **Term & Value seams**: Fidelity of `snapshot.ts` + `Cst.lean` + `Extract.lean` + `Elaborate.lean` + V8 execution relative to `VerifiedProject.eval` / `Residual.denote`, and structural validation in [index.ts](packages/sound-ts/src/index.ts) (differential-tested in [differential.test.ts](tests/differential.test.ts) and host-hardening-tested in [entry-runtime.test.ts](tests/entry-runtime.test.ts)).
@@ -75,10 +66,10 @@ sound-ts/
 ## Quick Start
 
 ```bash
-# Build pure Lean verification model (`SoundTs.Model.Cert`), full kernel binary, and run 6-rule + axiom audit
+# Build pure Lean verification model (`SoundTs.Model.Cert`), full kernel binary, and run 8-rule (11-closure) + 54-axiom audit
 nix develop --command pnpm run test:formal
 
-# Typecheck all packages and run kernel soundness, runtime hardening, and differential tests
+# Typecheck all 3 TS packages and run kernel soundness, Milestone 1 contract, runtime hardening, and differential tests
 nix develop --command pnpm run test:ts
 
 # Run everything (formal + TS)

@@ -64,6 +64,19 @@ structure RawParam where
   shape? : Option RawShape := none
   deriving Repr
 
+structure RawContractClause where
+  params : List (String × Option RawType)
+  retTy? : Option RawType := none
+  body   : List RawStmt
+  span   : Span
+  deriving Repr
+
+structure RawContractSpec where
+  requires? : Option RawContractClause := none
+  ensures?  : Option RawContractClause := none
+  span      : Span
+  deriving Repr
+
 inductive RawDecl where
   | typeAlias  (exported : Bool) (name : String) (ty : RawType) (span : Span)
   | brandDecl  (isOpaque : Bool) (exported : Bool) (name : String) (tag : String)
@@ -71,6 +84,7 @@ inductive RawDecl where
   | secretDecl (exported : Bool) (name : String) (tag : String) (shape : RawShape) (span : Span)
   | fnDecl     (exported : Bool) (isBoundary : Bool) (name : String) (params : List RawParam)
                (retTy : RawType) (body : List RawStmt) (span : Span)
+               (contract? : Option RawContractSpec := none)
   | valDecl    (exported : Bool) (name : String) (ty : RawType) (init : RawExpr) (span : Span)
   deriving Repr
 

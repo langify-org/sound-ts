@@ -9,5 +9,6 @@ import SoundTs.Ts.Cst
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.Extract
 import SoundTs.Frontend.Elaborate
+import SoundTs.Cli.Pbt
 import SoundTs.Cli.Manifest
 import SoundTs.Cli.Oracle

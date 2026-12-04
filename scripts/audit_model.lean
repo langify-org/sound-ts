@@ -14,7 +14,7 @@ import Lean
      - Rule 4: `SoundTs.Frontend.Ir` Init-only
      - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor
      - Rule 6: `SoundTs.Frontend.Elaborate` pure Ir → VerifiedProject elaborator (NO `Verify`)
-     - Rule 7/8: `SoundTs.Cli.Manifest` & `SoundTs.Cli.Oracle` isolated from `Frontend` / `Ts`
+     - Rule 7/7c/8: `SoundTs.Cli.Manifest`, `SoundTs.Cli.Pbt`, & `SoundTs.Cli.Oracle` isolated from `Frontend` / `Ts`
   2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` and `SoundTs.Verify` theorem & key
      executable definition, asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}`
      (zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
@@ -162,8 +162,10 @@ def main : IO Unit := do
     !(inPrefix s "Lean" || inPrefix s "Std" || inPrefix s "SoundTs.Ts" ||
       inPrefix s "SoundTs.Verify" || s == "SoundTs.Frontend.Extract" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 7 & 8: SoundTs.Cli.Manifest & SoundTs.Cli.Oracle — no Frontend/Ts dependencies
+  -- Rule 7, 7c & 8: SoundTs.Cli.{Manifest,Pbt,Oracle} — no Frontend/Ts dependencies
   let _ ← checkRule "Rule 7 (Cli.Manifest boundary)" `SoundTs.Cli.Manifest fun s =>
+    !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
+  let _ ← checkRule "Rule 7c (Cli.Pbt boundary)" `SoundTs.Cli.Pbt fun s =>
     !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
   let _ ← checkRule "Rule 8 (Cli.Oracle boundary)" `SoundTs.Cli.Oracle fun s =>
     !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
@@ -183,4 +185,4 @@ def main : IO Unit := do
   let nWitness   ← checkAxioms witnessEnv   "SoundTs.Verify.Witness"   auditedWitnessDecls
   let nTotal := nModel + nDischarge + nWitness
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (10 closures), 7/7 computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (11 closures), 7/7 computability checks, and {nTotal}/{nTotal} axiom checks clean."

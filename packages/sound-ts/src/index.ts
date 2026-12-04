@@ -9,6 +9,7 @@
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
 // - `boundary(argShapes, fn)`: validates + deep-clones + deep-freezes all incoming arguments
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
+// - `contract(spec, fn)`: zero-cost verification annotation returning `fn` untouched at runtime.
 
 declare const BRAND_TAG: unique symbol;
 declare const OPAQUE_BRAND: unique symbol;
@@ -308,6 +309,18 @@ export function Secret<const Name extends string, T extends string | bigint | bo
   });
   secretVault.set(secret, shapeNode);
   return secret;
+}
+
+export interface ContractSpec<Args extends readonly unknown[], R> {
+  readonly requires?: (...args: Args) => boolean;
+  readonly ensures?: (...args: [...Args, R]) => boolean;
+}
+
+export function contract<Args extends unknown[], R>(
+  _spec: NoInfer<ContractSpec<Args, R>>,
+  fn: (...args: Args) => R,
+): (...args: Args) => R {
+  return fn;
 }
 
 export function boundary<const Shapes extends readonly Shape<any>[], R>(
