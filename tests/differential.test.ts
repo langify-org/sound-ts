@@ -16,7 +16,7 @@ const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
 
 const DIFF_FILES: Readonly<Record<string, string>> = {
   "auth.sound.ts": `
-import { Sealed, Shape, type Infer } from "sound-ts";
+import { Sealed, Secret, Shape, type Infer } from "sound-ts";
 
 export type RawUser = {
   readonly role: string;
@@ -29,6 +29,9 @@ export const AdminUser = Sealed(
   (u): boolean => u.role === "admin" && u.name !== "",
 );
 export type AdminUser = Infer<typeof AdminUser>;
+
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
 
 export function makeAdmin(raw: RawUser): AdminUser | undefined {
   return AdminUser.trySeal(raw);
@@ -55,6 +58,7 @@ export function createAuthorizedTask(raw: RawUser, title: string): AuthorizedTas
 `,
   "api.sound.ts": `
 import { Shape, boundary } from "sound-ts";
+import { AdminUser, ApiKey } from "./auth.sound.ts";
 import { AuthorizedTask, createAuthorizedTask } from "./task.sound.ts";
 
 export const runTaskPipeline = boundary(
@@ -104,6 +108,28 @@ export function c2UndefName(x: string | undefined, __undef: string): string {
   }
   return x + ":" + __undef;
 }
+
+export const formatAuditLog = boundary(
+  [Shape.record({ user: Shape.brand(AdminUser), apiKey: Shape.secret(ApiKey) })],
+  (req): { readonly actor: AdminUser; readonly message: string } => ({
+    actor: req.user,
+    message: "AUDIT:" + req.user.name,
+  }),
+);
+
+export const buildRequestPlan = boundary(
+  [Shape.brand(AdminUser), Shape.secret(ApiKey)],
+  (user, apiKey): { readonly actor: AdminUser; readonly targetUrl: string; readonly authKey: ApiKey } => ({
+    actor: user,
+    targetUrl: "https://api.example.com/users/" + user.name,
+    authKey: apiKey,
+  }),
+);
+
+export const hasApiKey = boundary(
+  [Shape.opt(Shape.secret(ApiKey))],
+  (maybeKey): boolean => maybeKey !== undefined,
+);
 `,
 };
 
@@ -185,11 +211,68 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     }
   });
 
+  it("Non-Interference Differential: Positive (AdminUser) + Negative (ApiKey) match across Lean evalDAG and V8", () => {
+    const ApiKey = authMod["ApiKey"] as {
+      readonly conceal: (v: string) => unknown;
+      readonly reveal: (v: unknown) => string;
+    };
+    const formatAuditLog = apiMod["formatAuditLog"] as (req: unknown) => unknown;
+    const buildRequestPlan = apiMod["buildRequestPlan"] as (u: unknown, k: unknown) => {
+      readonly actor: unknown;
+      readonly targetUrl: string;
+      readonly authKey: unknown;
+    };
+    const hasApiKey = apiMod["hasApiKey"] as (k: unknown) => boolean;
+
+    const admin = { role: "admin", name: "alice" };
+    const k1 = ApiKey.conceal("sk-live-secret-alpha-001");
+    const k2 = ApiKey.conceal("sk-live-totally-different-999");
+
+    // 1. Secret-free return type (still containing Positive Seal AdminUser): outputs strictly equal across k1 != k2!
+    const leanLog1 = runKernelEval(rawProject, "api", "formatAuditLog", [{ user: admin, apiKey: k1 }]);
+    const leanLog2 = runKernelEval(rawProject, "api", "formatAuditLog", [{ user: admin, apiKey: k2 }]);
+    assert.equal(leanLog1.ok, true, JSON.stringify(leanLog1));
+    assert.equal(leanLog2.ok, true, JSON.stringify(leanLog2));
+    const v8Log1 = formatAuditLog({ user: admin, apiKey: k1 });
+    const v8Log2 = formatAuditLog({ user: admin, apiKey: k2 });
+    assert.deepEqual(v8Log1, leanLog1.value);
+    assert.deepEqual(v8Log2, leanLog2.value);
+    assert.deepEqual(v8Log1, v8Log2);
+    assert.deepEqual(leanLog1.value, leanLog2.value);
+
+    // 2. Mixed return type: public fields (actor, targetUrl) strictly invariant, Secret authKey passes through intact!
+    const leanPlan1 = runKernelEval(rawProject, "api", "buildRequestPlan", [admin, k1]);
+    const leanPlan2 = runKernelEval(rawProject, "api", "buildRequestPlan", [admin, k2]);
+    assert.equal(leanPlan1.ok, true, JSON.stringify(leanPlan1));
+    assert.equal(leanPlan2.ok, true, JSON.stringify(leanPlan2));
+    const v8Plan1 = buildRequestPlan(admin, k1);
+    const v8Plan2 = buildRequestPlan(admin, k2);
+    assert.deepEqual(v8Plan1, leanPlan1.value);
+    assert.deepEqual(v8Plan2, leanPlan2.value);
+    assert.deepEqual(v8Plan1.actor, v8Plan2.actor);
+    assert.equal(v8Plan1.targetUrl, v8Plan2.targetUrl);
+    assert.equal(ApiKey.reveal(v8Plan1.authKey), "sk-live-secret-alpha-001");
+    assert.equal(ApiKey.reveal(v8Plan2.authKey), "sk-live-totally-different-999");
+
+    // 3. Optional Secret presence check (outside the box) matches across Lean & V8
+    for (const [arg, expected] of [
+      [k1, true],
+      [k2, true],
+      [undefined, false],
+    ] as const) {
+      const leanHas = runKernelEval(rawProject, "api", "hasApiKey", [arg]);
+      assert.equal(leanHas.ok, true, JSON.stringify(leanHas));
+      assert.equal(leanHas.value, expected);
+      assert.equal(hasApiKey(arg), expected);
+    }
+  });
+
   it("Value Seam: Lean decodeDataVal + checkDataRel (proved <-> Rel) matches V8 trySeal and boundary", () => {
     const AdminUser = authMod["AdminUser"] as { readonly trySeal: (v: unknown) => unknown };
     const AuthorizedTask = taskMod["AuthorizedTask"] as { readonly trySeal: (v: unknown) => unknown };
     const executeTask = apiMod["executeTask"] as (...args: unknown[]) => unknown;
     const bigMath = apiMod["bigMath"] as (...args: unknown[]) => unknown;
+    const formatAuditLog = apiMod["formatAuditLog"] as (...args: unknown[]) => unknown;
 
     // 1. Brand trySeal differential matrix (AdminUser & nested AuthorizedTask)
     const brandInputs: readonly { readonly tag: string; readonly brand: { readonly trySeal: (v: unknown) => unknown }; readonly input: unknown; readonly label: string }[] = [
@@ -281,6 +364,24 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
       { exportName: "bigMath", v8Fn: bigMath, args: [10n, -5n], label: "valid bigints" },
       { exportName: "bigMath", v8Fn: bigMath, args: ["10", -5n], label: "string rejected for bigint" },
       { exportName: "bigMath", v8Fn: bigMath, args: [10, -5n], label: "number rejected for bigint" },
+      {
+        exportName: "formatAuditLog",
+        v8Fn: formatAuditLog,
+        args: [{ user: { role: "admin", name: "alice" }, apiKey: "sk-live-1" }],
+        label: "valid AdminUser + Secret ApiKey",
+      },
+      {
+        exportName: "formatAuditLog",
+        v8Fn: formatAuditLog,
+        args: [{ user: { role: "admin", name: "alice" }, apiKey: 42 }],
+        label: "non-string rejected for Secret ApiKey",
+      },
+      {
+        exportName: "formatAuditLog",
+        v8Fn: formatAuditLog,
+        args: [{ user: { role: "guest", name: "mallory" }, apiKey: "sk-live-1" }],
+        label: "forged guest rejected alongside valid Secret ApiKey",
+      },
     ];
 
     for (const tc of boundaryCases) {

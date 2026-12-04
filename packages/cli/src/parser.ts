@@ -25,6 +25,7 @@ export type RawShape =
   | { readonly kind: "prim"; readonly name: string }
   | { readonly kind: "opt"; readonly inner: RawShape }
   | { readonly kind: "brand"; readonly brandName: string }
+  | { readonly kind: "secret"; readonly secretName: string }
   | { readonly kind: "record"; readonly fields: readonly { readonly name: string; readonly shape: RawShape }[] }
   | { readonly kind: "bad"; readonly reason: string };
 
@@ -67,6 +68,14 @@ export type RawDecl =
       readonly paramName: string;
       readonly paramTy: RawType | null;
       readonly predBody: readonly RawStmt[];
+      readonly span: Span;
+    }
+  | {
+      readonly kind: "secretDecl";
+      readonly exported: boolean;
+      readonly name: string;
+      readonly tag: string;
+      readonly shape: RawShape;
       readonly span: Span;
     }
   | {
@@ -210,6 +219,11 @@ function dumpShape(expr: ts.Expression): RawShape {
       const arg = unwrapParens(e.arguments[0]!);
       if (ts.isIdentifier(arg)) return { kind: "brand", brandName: arg.text };
       return { kind: "bad", reason: "Shape.brand(...) requires a brand identifier." };
+    }
+    if (method === "secret" && e.arguments.length === 1) {
+      const arg = unwrapParens(e.arguments[0]!);
+      if (ts.isIdentifier(arg)) return { kind: "secret", secretName: arg.text };
+      return { kind: "bad", reason: "Shape.secret(...) requires a secret identifier." };
     }
     if (method === "record" && e.arguments.length === 1) {
       const arg = unwrapParens(e.arguments[0]!);
@@ -388,8 +402,8 @@ function checkArrowCommon(fn: ts.ArrowFunction, label: string): string | null {
   if (fn.typeParameters?.length || fn.asteriskToken) return `${label}: generic/generator arrows not supported.`;
   if (hasDisallowedModifiers(fn, [])) return `${label}: async/modified arrows not supported.`;
   for (const p of fn.parameters) {
-    if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.questionToken || p.initializer) {
-      return `${label}: parameters must be plain required identifiers.`;
+    if (!ts.isIdentifier(p.name) || p.name.text === "this" || p.dotDotDotToken || p.questionToken || p.initializer) {
+      return `${label}: parameters must be plain required non-'this' identifiers.`;
     }
   }
   return null;
@@ -436,6 +450,26 @@ function dumpConstDecl(sf: ts.SourceFile, st: ts.VariableStatement, exported: bo
       paramName: (param.name as ts.Identifier).text,
       paramTy: param.type ? dumpType(param.type) : null,
       predBody: dumpBlockBody(sf, predExpr.body),
+      span,
+    };
+  }
+
+  // Pattern 1b: const Key = Secret("Tag", shape)
+  if (ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "Secret") {
+    if (d.type || init.typeArguments?.length || init.arguments.length !== 2) {
+      return { kind: "bad", reason: "Secret(...) requires exactly 2 arguments: (tag, shape).", span };
+    }
+    const tagExpr = unwrapParens(init.arguments[0]!);
+    const shapeArg = init.arguments[1]!;
+    if (!ts.isStringLiteral(tagExpr) || !tagExpr.text.isWellFormed()) {
+      return { kind: "bad", reason: "Secret tag must be a well-formed string literal.", span };
+    }
+    return {
+      kind: "secretDecl",
+      exported,
+      name: d.name.text,
+      tag: tagExpr.text,
+      shape: dumpShape(shapeArg),
       span,
     };
   }
@@ -594,8 +628,8 @@ export function parseSoundFile(rootDir: string, filePath: string, code: string):
       const params: RawParam[] = [];
       let badParam: string | null = null;
       for (const p of st.parameters) {
-        if (!ts.isIdentifier(p.name) || !p.type || p.dotDotDotToken || p.questionToken || p.initializer) {
-          badParam = "Function parameters must be plain typed identifiers.";
+        if (!ts.isIdentifier(p.name) || p.name.text === "this" || !p.type || p.dotDotDotToken || p.questionToken || p.initializer) {
+          badParam = "Function parameters must be plain typed non-'this' identifiers.";
           break;
         }
         params.push({ name: p.name.text, ty: dumpType(p.type), shape: null });

@@ -38,6 +38,7 @@ export interface ModuleManifest {
   readonly deps: readonly string[];
   readonly exports: readonly (readonly [string, string])[];
   readonly brands: readonly BrandManifest[];
+  readonly secrets: readonly string[];
   readonly localResidual: readonly GateManifest[];
   readonly transResidual: readonly GateManifest[];
 }

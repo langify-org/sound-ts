@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkSources } from "@sound-ts/cli";
+import { checkSources, runKernelCheck } from "@sound-ts/cli";
 
 const AUTH_CLEAN = `
 import { Sealed, Shape, type Infer } from "sound-ts";
@@ -569,6 +569,384 @@ export function f(s: string): string { return ;
     );
   });
 
+  it("verifies Positive (AdminUser) + Reader-Free Negative (ApiKey) Seal composition with zero residual", () => {
+    const res = checkSources({
+      "auth.sound.ts": `
+import { Sealed, Secret, Shape, type Infer } from "sound-ts";
+
+export const AdminUser = Sealed(
+  "AdminUser",
+  Shape.record({ role: Shape.str, name: Shape.str }),
+  (u): boolean => u.role === "admin" && u.name !== "",
+);
+export type AdminUser = Infer<typeof AdminUser>;
+
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
+`,
+      "api.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { AdminUser, ApiKey } from "./auth.sound.ts";
+
+export const formatAuditLog = boundary(
+  [Shape.record({ user: Shape.brand(AdminUser), apiKey: Shape.secret(ApiKey) })],
+  (req): { readonly actor: AdminUser; readonly message: string } => ({
+    actor: req.user,
+    message: "AUDIT:" + req.user.name,
+  }),
+);
+
+export const buildRequestPlan = boundary(
+  [Shape.brand(AdminUser), Shape.secret(ApiKey)],
+  (user, apiKey): { readonly actor: AdminUser; readonly targetUrl: string; readonly authKey: ApiKey } => ({
+    actor: user,
+    targetUrl: "https://api.example.com/users/" + user.name,
+    authKey: apiKey,
+  }),
+);
+
+export const hasApiKey = boundary(
+  [Shape.opt(Shape.secret(ApiKey))],
+  (maybeKey): boolean => maybeKey !== undefined,
+);
+`,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.totalResidual, 0);
+    const apiMod = res.modules.find((m) => m.modName === "api")!;
+    assert.deepEqual(apiMod.secrets, ["ApiKey"]);
+    assert.match(res.manifest, /secrets \(non-interfering\): ApiKey/);
+  });
+
+  it("blocks all red-team Secret inspection, coercion, forgery, collision, and reveal attempts inside *.sound.ts", () => {
+    const SECRET_AUTH = `
+import { Sealed, Secret, Shape, type Infer } from "sound-ts";
+export const AdminUser = Sealed("AdminUser", Shape.str, (s): boolean => s !== "");
+export type AdminUser = Infer<typeof AdminUser>;
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
+`;
+
+    // 1. Concatenating a Secret
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_concat.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return "Bearer " + k; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // 2. Comparing a Secret to a literal
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_eq_lit.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): boolean { return k === "sk-live"; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // 3. Comparing two Secrets (leaks equality bit!)
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_eq_pair.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k1: ApiKey, k2: ApiKey): boolean { return k1 === k2; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // 4. Coercing a Secret to its carrier type
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_coerce.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return k; }
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // 5. Property access on a Secret
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_prop.sound.ts": `
+import type { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return k.length; }
+`,
+      },
+      "E_NOT_RECORD",
+    );
+
+    // 6. Calling .reveal / .conceal inside *.sound.ts
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "leak_reveal.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function leak(k: ApiKey): string { return ApiKey.reveal(k); }
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "forge_conceal.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function forge(): ApiKey { return ApiKey.conceal("fake"); }
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    // 7. Calling .seal / .trySeal on a Secret, or mixing Shape.brand / Shape.secret
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "forge_seal.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function forge(): ApiKey { return ApiKey.seal("fake"); }
+`,
+      },
+      "E_UNKNOWN_BRAND",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "mix_brand.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { ApiKey } from "./auth.sound.ts";
+export const f = boundary([Shape.brand(ApiKey)], (k): ApiKey => k);
+`,
+      },
+      "E_UNKNOWN_BRAND",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "mix_secret.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { AdminUser } from "./auth.sound.ts";
+export const f = boundary([Shape.secret(AdminUser)], (u): AdminUser => u);
+`,
+      },
+      "E_UNKNOWN_SECRET",
+    );
+
+    // 8. CRITICAL: Tag collision between Sealed brand and Secret MUST be rejected
+    assertRejected(
+      {
+        "a.sound.ts": `
+import { Sealed, Shape } from "sound-ts";
+export const Foo = Sealed("SharedTag", Shape.str, (s): boolean => s !== "");
+`,
+        "b.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const Bar = Secret("SharedTag", Shape.str);
+`,
+      },
+      "E_DUPLICATE_BRAND_TAG",
+    );
+
+    // 9. Duplicate Secret tags across modules
+    assertRejected(
+      {
+        "a.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const K1 = Secret("DupSec", Shape.str);
+`,
+        "b.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const K2 = Secret("DupSec", Shape.big);
+`,
+      },
+      "E_DUPLICATE_BRAND_TAG",
+    );
+
+    // 10. Non-primitive Secret carriers rejected
+    assertRejected(
+      {
+        "rec_sec.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const Bad = Secret("Bad", Shape.record({ a: Shape.str }));
+`,
+      },
+      "E_INVALID_SECRET_CARRIER",
+    );
+
+    assertRejected(
+      {
+        "opt_sec.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+export const Bad = Secret("Bad", Shape.opt(Shape.str));
+`,
+      },
+      "E_INVALID_SECRET_CARRIER",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "brand_sec.sound.ts": `
+import { Secret, Shape } from "sound-ts";
+import { AdminUser } from "./auth.sound.ts";
+export const Bad = Secret("Bad", Shape.brand(AdminUser));
+`,
+      },
+      "E_INVALID_SECRET_CARRIER",
+    );
+
+    // 11. Type-only Secret import used at runtime in Shape.secret
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "type_sec.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import type { ApiKey } from "./auth.sound.ts";
+export const f = boundary([Shape.secret(ApiKey)], (k): ApiKey => k);
+`,
+      },
+      "E_UNKNOWN_SECRET",
+    );
+
+    // 12. Shadowing reserved `Secret` or a declared Secret identifier
+    assertRejected(
+      {
+        "shadow_kw.sound.ts": `
+export function f(): string {
+  const Secret: string = "hijack";
+  return Secret;
+}
+`,
+      },
+      "E_RESERVED_IDENT",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "shadow_sec.sound.ts": `
+import { ApiKey } from "./auth.sound.ts";
+export function f(): string {
+  const ApiKey: string = "hijack";
+  return ApiKey;
+}
+`,
+      },
+      "E_SHADOWING",
+    );
+
+    // 13. Inspecting a Secret field inside a Sealed brand predicate
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "pred_leak.sound.ts": `
+import { Sealed, Shape } from "sound-ts";
+import { ApiKey } from "./auth.sound.ts";
+export const BadReq = Sealed(
+  "BadReq",
+  Shape.record({ key: Shape.secret(ApiKey) }),
+  (r): boolean => r.key === "sk-live",
+);
+`,
+      },
+      "E_TYPE_MISMATCH",
+    );
+
+    // 14. CRITICAL Term-Seam Regression: TypeScript `this` parameter erasure MUST be rejected!
+    // (V8 type-stripping erases `this: ApiKey` and shifts all remaining arguments left by 1.)
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "this_param_fn.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { ApiKey } from "./auth.sound.ts";
+function pick(this: ApiKey, s: string): string { return s; }
+export const audit = boundary([Shape.secret(ApiKey), Shape.str], (k, s): string => pick(k, s));
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": SECRET_AUTH,
+        "this_param_arrow.sound.ts": `
+import { Shape, boundary } from "sound-ts";
+import { ApiKey } from "./auth.sound.ts";
+export const audit = boundary([Shape.secret(ApiKey), Shape.str], (this: ApiKey, s: string): string => s);
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    // Also verify Lean's own reservedIdents rejects `this` (even if parser.ts were bypassed!),
+    // `arguments` / `eval` parameters, and cross-namespace duplicate imports
+    const rawThisRes = runKernelCheck({
+      files: [
+        {
+          modName: "bypass",
+          filePath: "/virtual/bypass.sound.ts",
+          imports: [],
+          decls: [
+            {
+              kind: "fnDecl",
+              exported: true,
+              isBoundary: false,
+              name: "pick",
+              params: [
+                { name: "this", ty: { kind: "prim", name: "string" }, shape: null },
+                { name: "s", ty: { kind: "prim", name: "string" }, shape: null },
+              ],
+              retTy: { kind: "prim", name: "string" },
+              body: [{ kind: "ret", expr: { kind: "var", name: "s", span: { line: 1, col: 1 } }, span: { line: 1, col: 1 } }],
+              span: { line: 1, col: 1 },
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(rawThisRes.ok, false);
+    assert.ok((rawThisRes.diagnostics ?? []).some((d) => d.code === "E_RESERVED_IDENT"));
+
+    assertRejected(
+      {
+        "bad_args.sound.ts": `
+export function f(arguments: string): string { return arguments; }
+`,
+      },
+      "E_RESERVED_IDENT",
+    );
+
+    assertRejected(
+      {
+        "auth.sound.ts": `
+import { Sealed, Shape } from "sound-ts";
+export const Email = Sealed("Email", Shape.str, (s): boolean => s !== "");
+export function helper(s: string): string { return s; }
+`,
+        "dup_imp.sound.ts": `
+import { helper as X, Email as X } from "./auth.sound.ts";
+export function f(s: string): string { return X(s); }
+`,
+      },
+      "E_SHADOWING",
+    );
+  });
+
   it("keeps SoundTs/Model strictly isolated from Frontend, Cli, Json, and IO", () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const modelDir = path.join(repoRoot, "SoundTs", "Model");
@@ -581,8 +959,9 @@ export function f(s: string): string { return ;
       const content = fs.readFileSync(path.join(modelDir, file), "utf8");
       for (const line of content.split(/\r?\n/)) {
         const trimmed = line.trim();
-        if (trimmed.startsWith("import ")) {
-          const target = trimmed.slice("import ".length).trim();
+        const m = /^(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?(\S+)/.exec(trimmed);
+        if (m) {
+          const target = m[1]!;
           assert.ok(
             target.startsWith("Residual.") || target.startsWith("SoundTs.Model."),
             `SoundTs/Model/${file} has forbidden import '${target}' (must only import Residual.* or SoundTs.Model.*)`,

@@ -4,15 +4,19 @@ import SoundTs.Model.Project
   SoundTs/Model/Cert.lean
   ========================
   Machine-checked soundness theorems (ZERO dependency on `Frontend`, `Json`, or `IO`):
-  `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`, and
-  `Residual.graph_cert`:
-  1. `verifiedProject_sound`: residual `Γ` soundness (`Residual.Cert`).
+  `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`,
+  `Residual.graph_cert`, and `Residual.dag_negative_seal_set_rel`:
+  1. `verifiedProject_sound`: residual `Γ` soundness (`Residual.Cert`) for Positive Seals.
   2. `verifiedProject_zero_residual_unconditional`: zero-gate projects hold unconditionally.
   3. `verifiedProject_non_owner_zero_local_obls`: non-owner modules contribute `[]` to `Γ`.
   4. `VerifiedProject.decl_tracked`: non-vacuity and exact predicate faithfulness.
   5. `checkDataRel_iff_rel`: exact equivalence between executable `checkDataRel` (used in
      Value-Seam differential testing against JS `validateAndFreeze` / `boundary`) and the
      upstream semantic relation `Rel ... (PosBoxRelFamily (trackedPreds ...))`.
+  6. `verifiedProject_noninterference` & `verifiedProject_export_fn_noninterference`: unconditional
+     project-level and per-export multi-argument non-interference for every unowned (reader-free
+     Negative Seal / `Secret`) tag, even when Positive Seals coexist in the return type
+     (`verifiedProject_rel_eq_of_no_secret`).
 
   ZERO `sorry`, ZERO custom axioms.
 -/
@@ -250,5 +254,189 @@ theorem checkDataRel_iff_rel (p : VerifiedProject) (d : DataTy)
         (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
         d.toRTy v v :=
   checkOptBaseRel_iff_rel p d.opt d.base v
+
+/-! ## 4. Unconditional Project-Level Negative-Seal Non-Interference -/
+
+/-- An unowned tag (`p.ownerOf tag = none`) is a reader-free Negative Seal (`Secret`):
+    `p.pol.canIntro tag m = false` and `p.pol.canElim tag m = false` in every module `m`. -/
+@[reducible] def VerifiedProject.isSecretTag (p : VerifiedProject) (tag : Tag) : Prop :=
+  p.ownerOf tag = none
+
+@[reducible] def VerifiedProject.isOwnedTag (p : VerifiedProject) (tag : Tag) : Bool :=
+  (p.ownerOf tag).isSome
+
+/-- **Unconditional Project-Level Non-Interference (`verifiedProject_noninterference`)**:
+    For EVERY `VerifiedProject` and EVERY module `root` — regardless of DAG topology, regardless
+    of residual gates `Γ`, and regardless of whether Positive Seals are also present — `evalDAG`
+    evaluates `root` to a value satisfying `Rel ... (NegBoxRelSet p.isSecretTag)`.
+
+    Every exported function maps any two input tuples that agree outside unowned (Secret) tags
+    to outputs that agree outside unowned (Secret) tags. -/
+theorem verifiedProject_noninterference (p : VerifiedProject) (root : Fin p.numMods) :
+    ∃ (v : SemTy (fun _ => Unit) (p.dag.impl root).base.expTy),
+      evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
+        some ⟨(p.dag.impl root).base.expTy, v⟩ ∧
+      Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag)
+        (p.dag.impl root).base.expTy v v :=
+  dag_negative_seal_set_rel (ρ := fun _ => Unit) p.isSecretTag
+    (p.dag.mapImpl (·.base)) root
+    (fun k _ tag hSec => by
+      dsimp [ModuleDAG.mapImpl, VerifiedProject.pol]
+      rw [projectPol_elim_unowned p.brands tag _ hSec]
+      decide)
+    (p.hWellLinked root)
+
+/-- On any first-order type containing NO unowned (Secret) tags — including types containing
+    Positive Seals (`AdminUser`, `AuthorizedTask`, records, optionals) — `NegBoxRelSet p.isSecretTag`
+    collapses to strict propositional equality `v₁ = v₂`. -/
+theorem verifiedProject_rel_eq_of_no_secret (p : VerifiedProject) {τ : RTy tsPrimSig}
+    (hNoSec : τ.firstOrderBoxPred p.isOwnedTag = true)
+    {v₁ v₂ : SemTy (fun _ => Unit) τ}
+    (hRel : Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) τ v₁ v₂) :
+    v₁ = v₂ :=
+  rel_eq_of_box_inner p.isOwnedTag
+    (fun tag _ _ _ _ hOwned hBox =>
+      match hBox with
+      | Or.inl hNone => by
+          dsimp [VerifiedProject.isOwnedTag, VerifiedProject.isSecretTag] at hOwned hNone
+          rw [hNone] at hOwned
+          cases hOwned
+      | Or.inr hInner => hInner)
+    hNoSec hRel
+
+/-- Typed argument tuple matching a `List DataTy` parameter list (for applying a curried `FnSig`). -/
+def ArgTuple : List DataTy → Type
+  | []            => Unit
+  | [p]           => SemTy (fun _ => Unit) p.toRTy
+  | p :: p2 :: ps => SemTy (fun _ => Unit) p.toRTy × ArgTuple (p2 :: ps)
+
+/-- Apply a curried semantic function of type `paramsToRTy ps ret` to an `ArgTuple ps`. -/
+def applyArgs {ret : RTy tsPrimSig} :
+    (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret) → ArgTuple ps →
+    SemTy (fun _ => Unit) ret
+  | [],            f, ()      => f ()
+  | [_],           f, a       => f a
+  | _ :: p2 :: ps, f, (a, rs) => applyArgs (p2 :: ps) (f a) rs
+
+/-- Elementwise `NegBoxRelSet S` relation on `ArgTuple ps`: two argument tuples agree everywhere
+    outside Secret tags `S` (and may hold arbitrary distinct payloads at every Secret tag). -/
+def ArgsNegRel (S : Tag → Prop) : (ps : List DataTy) → ArgTuple ps → ArgTuple ps → Prop
+  | [],            _,        _        => True
+  | [p],           a₁,       a₂       => Rel (fun _ x y => x = y) (NegBoxRelSet S) p.toRTy a₁ a₂
+  | p :: p2 :: ps, (a₁, r₁), (a₂, r₂) =>
+      Rel (fun _ x y => x = y) (NegBoxRelSet S) p.toRTy a₁ a₂ ∧ ArgsNegRel S (p2 :: ps) r₁ r₂
+
+/-- Project a named export's semantic value out of a module's evaluated export record. -/
+def projectExportSem (target : String) :
+    (es : List (String × ExportSig)) → SemTy (fun _ => Unit) (exportsToRTy es) →
+    Option (Σ s : ExportSig, SemTy (fun _ => Unit) s.toRTy)
+  | [], _ => none
+  | (k, s) :: rest, (v, r) =>
+      if k == target then some ⟨s, v⟩ else projectExportSem target rest r
+
+private theorem projectExportSem_of_find? (target : String) :
+    ∀ (es : List (String × ExportSig)) (recVal : SemTy (fun _ => Unit) (exportsToRTy es))
+      (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
+      (s : ExportSig),
+      es.find? (fun e => e.1 == target) = some (target, s) →
+      Rel (fun _ x y => x = y) Rbox (exportsToRTy es) recVal recVal →
+      ∃ v : SemTy (fun _ => Unit) s.toRTy,
+        projectExportSem target es recVal = some ⟨s, v⟩ ∧
+        Rel (fun _ x y => x = y) Rbox s.toRTy v v
+  | [], _, _, _, hFind, _ => by cases hFind
+  | (k, s') :: rest, (v', r), Rbox, s, hFind, hRel => by
+      dsimp only [List.find?] at hFind
+      dsimp only [projectExportSem]
+      cases hk : (k == target)
+      · rw [hk] at hFind
+        rw [ite_eq_right (by decide)]
+        exact projectExportSem_of_find? target rest r Rbox s hFind hRel.2
+      · rw [hk] at hFind
+        have hEq := Option.some.inj hFind
+        have hs : s' = s := (Prod.mk.inj hEq).2
+        subst hs
+        rw [ite_eq_left rfl]
+        exact ⟨v', rfl, hRel.1⟩
+
+private theorem applyArgs_rel (S : Tag → Prop) {ret : RTy tsPrimSig} :
+    ∀ (ps : List DataTy) {f₁ f₂ : SemTy (fun _ => Unit) (paramsToRTy ps ret)},
+      Rel (fun _ x y => x = y) (NegBoxRelSet S) (paramsToRTy ps ret) f₁ f₂ →
+      ∀ {args₁ args₂ : ArgTuple ps}, ArgsNegRel S ps args₁ args₂ →
+        Rel (fun _ x y => x = y) (NegBoxRelSet S) ret (applyArgs ps f₁ args₁) (applyArgs ps f₂ args₂)
+  | [],            _, _, hRel, (),        (),        _     => hRel () () rfl
+  | [_],           _, _, hRel, a₁,        a₂,        hArgs => hRel a₁ a₂ hArgs
+  | _ :: p2 :: ps, _, _, hRel, (a₁, _r₁), (a₂, _r₂), hArgs =>
+      applyArgs_rel S (p2 :: ps) (hRel a₁ a₂ hArgs.1) hArgs.2
+
+/-- **Per-Export Multi-Argument Non-Interference (`verifiedProject_export_fn_noninterference`)**:
+    For EVERY `p : VerifiedProject`, EVERY module `root`, and EVERY exported function `exportName`
+    of `root` (of any arity `0..N`), `evalDAG` evaluates `root` and projects `exportName` to a
+    semantic function `f` such that for ANY two argument tuples `args₁, args₂` agreeing outside
+    unowned (Secret) tags (`ArgsNegRel p.isSecretTag sig.params args₁ args₂`):
+    1. Outputs agree outside unowned (Secret) tags (`Rel ... (NegBoxRelSet p.isSecretTag)`).
+    2. If `sig.ret` contains no unowned (Secret) tags (`sig.ret.toRTy.firstOrderBoxPred p.isOwnedTag = true`,
+       Positive Seals like `AdminUser` allowed), outputs are strictly equal:
+       `applyArgs sig.params f args₁ = applyArgs sig.params f args₂`. -/
+theorem verifiedProject_export_fn_noninterference (p : VerifiedProject) (root : Fin p.numMods)
+    (exportName : String) (sig : FnSig)
+    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
+      some (exportName, .fn sig)) :
+    ∃ (recVal : SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports))
+      (f : SemTy (fun _ => Unit) sig.toRTy),
+      evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
+        some ⟨exportsToRTy (p.dag.impl root).surface.exports, recVal⟩ ∧
+      projectExportSem exportName (p.dag.impl root).surface.exports recVal = some ⟨.fn sig, f⟩ ∧
+      (∀ args₁ args₂ : ArgTuple sig.params,
+        ArgsNegRel p.isSecretTag sig.params args₁ args₂ →
+          Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) sig.ret.toRTy
+            (applyArgs sig.params f args₁) (applyArgs sig.params f args₂)) ∧
+      (sig.ret.toRTy.firstOrderBoxPred p.isOwnedTag = true →
+        ∀ args₁ args₂ : ArgTuple sig.params,
+          ArgsNegRel p.isSecretTag sig.params args₁ args₂ →
+            applyArgs sig.params f args₁ = applyArgs sig.params f args₂) := by
+  rcases verifiedProject_noninterference p root with ⟨v, hEval, hRel⟩
+  have hExpTy : (p.dag.impl root).base.expTy = exportsToRTy (p.dag.impl root).surface.exports :=
+    (p.dag.impl root).hExpTy
+  revert v hEval hRel
+  rw [hExpTy]
+  intro recVal hEval' hRel'
+  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports recVal
+      (NegBoxRelSet p.isSecretTag) (.fn sig) hExport hRel' with ⟨f, hProj, hfRel⟩
+  refine ⟨recVal, f, hEval', hProj, ?_, ?_⟩
+  · intro args₁ args₂ hArgs
+    exact applyArgs_rel p.isSecretTag sig.params hfRel hArgs
+  · intro hNoSec args₁ args₂ hArgs
+    exact verifiedProject_rel_eq_of_no_secret p hNoSec
+      (applyArgs_rel p.isSecretTag sig.params hfRel hArgs)
+
+mutual
+  /-- Every `BaseTy` value is self-related under `NegBoxRelSet` (equal public parts trivially relate). -/
+  theorem baseTy_negBox_refl (S : Tag → Prop) :
+      ∀ (b : BaseTy) (v : SemTy (fun _ => Unit) b.toRTy),
+        Rel (fun _ x y => x = y) (NegBoxRelSet S) b.toRTy v v
+    | .str,  _ => rfl
+    | .big,  _ => rfl
+    | .bool, _ => rfl
+    | .brand _ c, v => Or.inr (baseTy_negBox_refl S c v)
+    | .record fs, v => fields_negBox_refl S fs v
+
+  theorem fields_negBox_refl (S : Tag → Prop) :
+      ∀ (fs : List (String × Bool × BaseTy)) (v : SemTy (fun _ => Unit) (fieldsToRTy fs)),
+        Rel (fun _ x y => x = y) (NegBoxRelSet S) (fieldsToRTy fs) v v
+    | [], _ => rfl
+    | (_, opt, b) :: rest, (v, r) =>
+        ⟨optBase_negBox_refl S opt b v, fields_negBox_refl S rest r⟩
+
+  theorem optBase_negBox_refl (S : Tag → Prop) :
+      ∀ (opt : Bool) (b : BaseTy) (v : SemTy (fun _ => Unit) (optRTy opt b.toRTy)),
+        Rel (fun _ x y => x = y) (NegBoxRelSet S) (optRTy opt b.toRTy) v v
+    | false, b, v => baseTy_negBox_refl S b v
+    | true,  b, .inl x => baseTy_negBox_refl S b x
+    | true,  _, .inr _ => rfl
+end
+
+theorem dataTy_negBox_refl (S : Tag → Prop) (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
+    Rel (fun _ x y => x = y) (NegBoxRelSet S) d.toRTy v v :=
+  optBase_negBox_refl S d.opt d.base v
 
 end SoundTs

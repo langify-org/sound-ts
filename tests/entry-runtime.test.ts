@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Sealed, Shape, boundary, type Infer } from "sound-ts";
+import { Sealed, Secret, Shape, boundary, type Infer } from "sound-ts";
 
 const AdminUser = Sealed(
   "AdminUser",
@@ -184,5 +184,51 @@ describe("SoundTS v0.1 Stateless Runtime Boundary & Shape Hardening", () => {
     const _forged2: AdminUser = { role: "admin", name: "alice" };
     void _forged1;
     void _forged2;
+  });
+
+  it("supports erased Reader-Free Secret with opaque TS phantom type and outer conceal/reveal", () => {
+    const ApiKey = Secret("ApiKey", Shape.str);
+    type ApiKey = Infer<typeof ApiKey>;
+    const DbToken = Secret("DbToken", Shape.str);
+    type DbToken = Infer<typeof DbToken>;
+
+    const concealed = ApiKey.conceal("sk-live-12345");
+    assert.equal(ApiKey.reveal(concealed), "sk-live-12345");
+    // Completely erased at runtime: raw primitive string with zero wrapper object
+    assert.equal(typeof concealed, "string");
+
+    // Boundary validates carrier primitive and preserves secret pass-through
+    const passSecret = boundary([Shape.secret(ApiKey)], (k): ApiKey => k);
+    const out = passSecret(concealed);
+    assert.equal(ApiKey.reveal(out), "sk-live-12345");
+
+    // Runtime guards on conceal, Secret, Shape.secret, and boundary
+    assert.throws(() => ApiKey.conceal("\uD800"), TypeError);
+    assert.throws(() => ApiKey.conceal(123 as unknown as string), TypeError);
+    assert.throws(() => passSecret(123 as unknown as ApiKey), TypeError);
+    assert.throws(() => passSecret("\uD800" as unknown as ApiKey), TypeError);
+    assert.throws(() => Secret("BadRec", Shape.record({ a: Shape.str }) as unknown as Shape<string>), TypeError);
+    assert.throws(() => Secret("BadOpt", Shape.opt(Shape.str) as unknown as Shape<string>), TypeError);
+    assert.throws(() => Shape.secret({} as unknown as typeof ApiKey), TypeError);
+
+    // Compile-time opacity checks: SecretValue is NOT assignable to its carrier or another Secret
+    // @ts-expect-error SecretValue<"ApiKey", string> must NOT be assignable to string
+    const _leakedStr: string = concealed;
+    // @ts-expect-error Raw string must NOT be assignable to ApiKey without conceal
+    const _rawKey: ApiKey = "sk-raw";
+    // @ts-expect-error Distinct Secret tags must NOT be interchangeable
+    const _wrongTag: DbToken = concealed;
+    // @ts-expect-error Operator '+' cannot inspect an opaque SecretValue
+    const _concat = concealed + "x";
+    // @ts-expect-error Template literal cannot implicitly stringify an opaque SecretValue
+    const _tmpl = `Bearer ${concealed}`;
+    // @ts-expect-error Comparing opaque SecretValue to carrier literal is rejected
+    const _cmp = concealed === "sk-live-12345";
+    void _leakedStr;
+    void _rawKey;
+    void _wrongTag;
+    void _concat;
+    void _tmpl;
+    void _cmp;
   });
 });

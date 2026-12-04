@@ -99,6 +99,7 @@ structure ModuleManifestJson where
   deps          : List String
   exports       : List (String × String)
   brands        : List BrandManifestJson
+  secrets       : List String
   localResidual : List ResidualGateJson
   transResidual : List ResidualGateJson
   deriving Repr, ToJson
@@ -120,6 +121,20 @@ private def renderGateLine (g : ResidualGateJson) : String :=
   let envPart := if g.envTys.isEmpty then "" else s!" ∀[{String.intercalate ", " g.envTys}]"
   s!"    - [{g.kind}] {g.ownerMod}.{g.tag}{envPart}: {g.expr}"
 
+private def dedupStrings : List String → List String
+  | []      => []
+  | x :: xs =>
+      let rest := dedupStrings xs
+      if rest.contains x then rest else x :: rest
+
+private def collectUnownedTags (p : VerifiedProject) : RTy tsPrimSig → List String
+  | .int | .bool | .base _ | .tvar _ => []
+  | .pair a b | .sum a b | .arr a b  => collectUnownedTags p a ++ collectUnownedTags p b
+  | .list a                          => collectUnownedTags p a
+  | .box tag a =>
+      let rest := collectUnownedTags p a
+      if p.isOwnedTag tag then rest else tag :: rest
+
 private def renderModuleText (mm : ModuleManifestJson) : String :=
   let header := s!"module {mm.modName} ({mm.filePath})"
   let depsLine :=
@@ -127,6 +142,9 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
     else "  deps: " ++ String.intercalate ", " mm.deps
   let brandLines := mm.brands.map fun b =>
     s!"  brand {b.tag} carrier={b.carrier} pred=(v => {b.pred})"
+  let secretLines :=
+    if mm.secrets.isEmpty then []
+    else ["  secrets (non-interfering): " ++ String.intercalate ", " mm.secrets]
   let expLines := mm.exports.map fun (n, ty) =>
     s!"  export {n}: {ty}"
   let locLines :=
@@ -135,7 +153,7 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
   let trLines :=
     if mm.transResidual.isEmpty then ["  transitive Γ: []"]
     else ("  transitive Γ:" :: mm.transResidual.map renderGateLine)
-  String.intercalate "\n" ([header, depsLine] ++ brandLines ++ expLines ++ locLines ++ trLines)
+  String.intercalate "\n" ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ locLines ++ trLines)
 
 def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
   let modList : List ModuleManifestJson := (List.finRange p.numMods).map fun i =>
@@ -149,6 +167,7 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
       carrier  := cb.info.carrier.pretty
       pred     := prettyTerm ["v"] 0 cb.pred
     }
+    let secretTags := dedupStrings (collectUnownedTags p cm.base.expTy)
     {
       modName       := sm.modName
       filePath      := sm.filePath
@@ -159,6 +178,7 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
           | .val _ => "[value] "
         (n, tag ++ s.pretty)
       brands        := brandJsons
+      secrets       := secretTags
       localResidual := (p.localResidual i).map gateToJson
       transResidual := (p.residualObls i).map gateToJson
     }

@@ -12,6 +12,7 @@
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
 
 declare const SEALED_BRAND: unique symbol;
+declare const SECRET_BRAND: unique symbol;
 declare const SHAPE_TAG: unique symbol;
 
 // Nominal private marker prevents `{ ...sealedObj }` spread forgery in TypeScript.
@@ -24,6 +25,17 @@ export type SealedValue<Name extends string, T> = T &
   ([Extract<T, object>] extends [never] ? T : SealedNominalMarker) & {
     readonly [SEALED_BRAND]: { readonly [K in Name]: true };
   };
+
+// Opaque phantom type for Reader-Free Negative Seals (Secrets):
+// - Modeled as a branded `symbol` purely as a compile-time DX guard so `tsc` rejects carrier
+//   assignment, `key + "x"`, template interpolation `` `${key}` ``, `key === "lit"`, and
+//   cross-secret mixing. (Outer TS is unchecked; `String(key)`/`key.toString()`/`obj[key]` still
+//   compile outside `*.sound.ts` and `typeof` at runtime is the erased primitive.)
+// - NOT constructible from `T` without outer `Secret.conceal`.
+// - Erased at runtime: the underlying JS value is the raw immutable primitive `T`.
+export type SecretValue<Name extends string, T extends string | bigint | boolean> = symbol & {
+  readonly [SECRET_BRAND]: { readonly name: Name; readonly carrier: T };
+};
 
 export interface Shape<out T> {
   readonly [SHAPE_TAG]: T;
@@ -38,7 +50,19 @@ export interface SealedBrand<Name extends string, T> {
   readonly seal: (value: T) => SealedValue<Name, T>;
 }
 
-export type Infer<B> = B extends SealedBrand<infer Name, infer T> ? SealedValue<Name, T> : never;
+export interface SecretBrand<Name extends string, T extends string | bigint | boolean> {
+  readonly name: Name;
+  readonly shape: Shape<T>;
+  readonly conceal: (value: T) => SecretValue<Name, T>;
+  readonly reveal: (value: SecretValue<Name, T>) => T;
+}
+
+export type Infer<B> =
+  B extends SealedBrand<infer Name, infer T>
+    ? SealedValue<Name, T>
+    : B extends SecretBrand<infer Name, infer T>
+      ? SecretValue<Name, T>
+      : never;
 
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 
@@ -58,6 +82,7 @@ interface BrandEntry {
 
 const shapeVault = new WeakMap<object, ShapeNode>();
 const brandVault = new WeakMap<object, BrandEntry>();
+const secretVault = new WeakMap<object, ShapeNode>();
 const FAIL = Symbol("SOUNDTS_VALIDATE_FAIL");
 
 function registerShape<T>(node: ShapeNode): Shape<T> {
@@ -209,6 +234,17 @@ export const Shape = Object.freeze({
     if (!entry) throw new TypeError("Shape.brand: unrecognized brand object.");
     return registerShape<SealedValue<Name, T>>({ kind: "brand", entry });
   },
+
+  secret<Name extends string, T extends string | bigint | boolean>(
+    secret: SecretBrand<Name, T>,
+  ): Shape<SecretValue<Name, T>> {
+    if (typeof secret !== "object" || secret === null) {
+      throw new TypeError("Shape.secret: expected a Secret descriptor.");
+    }
+    const node = secretVault.get(secret);
+    if (!node) throw new TypeError("Shape.secret: unrecognized Secret object.");
+    return registerShape<SecretValue<Name, T>>(node);
+  },
 });
 
 export function Sealed<const Name extends string, T>(
@@ -216,8 +252,8 @@ export function Sealed<const Name extends string, T>(
   shape: Shape<T>,
   pred: (value: T) => boolean,
 ): SealedBrand<Name, T> {
-  if (typeof name !== "string" || name.length === 0) {
-    throw new TypeError("Sealed: brand name must be a non-empty string.");
+  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+    throw new TypeError("Sealed: brand name must be a non-empty well-formed string.");
   }
   const shapeNode = getShapeNode(shape, `Sealed(${name})`);
   if (shapeNode.kind === "opt") {
@@ -245,6 +281,35 @@ export function Sealed<const Name extends string, T>(
   });
   brandVault.set(brand, entry);
   return brand;
+}
+
+export function Secret<const Name extends string, T extends string | bigint | boolean>(
+  name: Name,
+  shape: Shape<T>,
+): SecretBrand<Name, T> {
+  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+    throw new TypeError("Secret: secret name must be a non-empty well-formed string.");
+  }
+  const shapeNode = getShapeNode(shape, `Secret(${name})`);
+  if (shapeNode.kind !== "str" && shapeNode.kind !== "big" && shapeNode.kind !== "bool") {
+    throw new TypeError(`Secret(${name}): secret carrier must be a primitive Shape (str, big, or bool).`);
+  }
+  const secret: SecretBrand<Name, T> = Object.freeze({
+    name,
+    shape,
+    conceal(value: T): SecretValue<Name, T> {
+      const checked = validateAndFreeze(shapeNode, value, new WeakSet());
+      if (checked === FAIL) {
+        throw new TypeError(`Secret(${name}).conceal: value failed primitive carrier validation.`);
+      }
+      return checked as unknown as SecretValue<Name, T>;
+    },
+    reveal(value: SecretValue<Name, T>): T {
+      return value as unknown as T;
+    },
+  });
+  secretVault.set(secret, shapeNode);
+  return secret;
 }
 
 export function boundary<const Shapes extends readonly Shape<any>[], R>(

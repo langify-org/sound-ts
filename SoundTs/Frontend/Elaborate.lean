@@ -76,7 +76,7 @@ private def fail {α : Type} (fp code msg : String) (sp : Span := {}) : ElabM α
   .error [{ filePath := fp, code := code, message := msg, span := sp }]
 
 private def reservedIdents : List String :=
-  ["undefined", "Sealed", "Shape", "boundary"]
+  ["undefined", "this", "arguments", "eval", "Sealed", "Secret", "Shape", "boundary"]
 
 private def checkValidIdent (fp name : String) (sp : Span) : ElabM Unit :=
   if name.isEmpty || name.contains '<' || name.contains '>' || reservedIdents.contains name then
@@ -135,15 +135,23 @@ mutual
         pure ((k, (d.opt, d.base)) :: rs)
 end
 
+private structure SecretInfo where
+  localName : String
+  tag       : Tag
+  owner     : Mod
+  carrier   : BaseTy
+  deriving DecidableEq
+
 mutual
-  private def resolveRawShape (fp : String) (brandScope : List (String × BrandMeta)) (sp : Span) :
+  private def resolveRawShape (fp : String) (brandScope : List (String × BrandMeta))
+      (secretScope : List (String × SecretInfo)) (sp : Span) :
       RawShape → ElabM DataTy
     | .prim "string"  => pure (.plain .str)
     | .prim "bigint"  => pure (.plain .big)
     | .prim "boolean" => pure (.plain .bool)
     | .prim other     => fail fp "E_UNSUPPORTED_SHAPE" s!"Unsupported Shape '{other}' in v0.1." sp
     | .opt inner => do
-        let d ← resolveRawShape fp brandScope sp inner
+        let d ← resolveRawShape fp brandScope secretScope sp inner
         if d.opt then
           fail fp "E_NESTED_OPTIONAL" "Nested 'Shape.opt(Shape.opt(...))' is not allowed." sp
         else pure (.optional d.base)
@@ -153,30 +161,42 @@ mutual
         | none    =>
             fail fp "E_UNKNOWN_BRAND"
               s!"Unknown runtime brand '{bName}' in Shape.brand (type-only imports are not values)." sp
+    | .secret sName =>
+        match lookupAssoc secretScope sName with
+        | some si => pure (.plain (.brand si.tag si.carrier))
+        | none    =>
+            fail fp "E_UNKNOWN_SECRET"
+              s!"Unknown runtime secret '{sName}' in Shape.secret (type-only imports are not values)." sp
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           fail fp "E_DUPLICATE_FIELD" "Duplicate field name in Shape.record." sp
-        let resolved ← resolveRawShapeFields fp brandScope sp fs
+        let resolved ← resolveRawShapeFields fp brandScope secretScope sp fs
         pure (.plain (.record (sortFields resolved)))
     | .bad reason => fail fp "E_SYNTAX" reason sp
 
-  private def resolveRawShapeFields (fp : String) (brandScope : List (String × BrandMeta)) (sp : Span) :
+  private def resolveRawShapeFields (fp : String) (brandScope : List (String × BrandMeta))
+      (secretScope : List (String × SecretInfo)) (sp : Span) :
       List (String × RawShape) → ElabM (List (String × Bool × BaseTy))
     | [] => pure []
     | (k, s) :: rest => do
         checkValidFieldName fp k sp
-        let d ← resolveRawShape fp brandScope sp s
-        let rs ← resolveRawShapeFields fp brandScope sp rest
+        let d ← resolveRawShape fp brandScope secretScope sp s
+        let rs ← resolveRawShapeFields fp brandScope secretScope sp rest
         pure ((k, (d.opt, d.base)) :: rs)
 end
 
 /-! ## 3. Bidirectional Expression & Statement Elaborator -/
 
 private structure ElabEnv (brands : List BrandMeta) (decls : BrandTable (projectPol brands)) where
-  fp         : String
-  modName    : Mod
-  typeEnv    : List (String × DataTy)
-  brandScope : List (String × BrandMeta)
+  fp          : String
+  modName     : Mod
+  typeEnv     : List (String × DataTy)
+  brandScope  : List (String × BrandMeta)
+  secretScope : List (String × SecretInfo)
+
+private def ElabEnv.isBoundDecl {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
+    (env : ElabEnv brands decls) (name : String) : Bool :=
+  (lookupAssoc env.brandScope name).isSome || (lookupAssoc env.secretScope name).isSome
 
 /-- Strip outer eliminable (Positive-Seal) brands to expose underlying carrier; stops at opaque/unowned tags. -/
 private def unwrapBrands {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
@@ -538,8 +558,8 @@ private def checkStmts {brands : List BrandMeta} {decls : BrandTable (projectPol
   | .ret _ sp :: _ :: _ => fail env.fp "E_UNREACHABLE_CODE" "Unreachable statement after 'return'." sp
   | .constDecl name ty? init sp :: rest => do
       checkValidIdent env.fp name sp
-      if ctx.contains name || (lookupAssoc env.brandScope name).isSome then
-        fail env.fp "E_SHADOWING" s!"Variable '{name}' shadows an existing binding or brand in scope." sp
+      if ctx.contains name || env.isBoundDecl name then
+        fail env.fp "E_SHADOWING" s!"Variable '{name}' shadows an existing binding, brand, or secret in scope." sp
       else
         match ty? with
         | some rawTy =>
@@ -587,15 +607,15 @@ private def checkFnBody {brands : List BrandMeta} {decls : BrandTable (projectPo
       pure (CTerm.lam bT)
   | [(pName, pTy)] => do
       checkValidIdent env.fp pName sp
-      if ctx.contains pName || (lookupAssoc env.brandScope pName).isSome then
-        fail env.fp "E_SHADOWING" s!"Parameter '{pName}' shadows an existing binding or brand in scope." sp
+      if ctx.contains pName || env.isBoundDecl pName then
+        fail env.fp "E_SHADOWING" s!"Parameter '{pName}' shadows an existing binding, brand, or secret in scope." sp
       else
         let bT ← checkStmts env (.cons pName (.val pTy) ctx) ret body sp
         pure (CTerm.lam bT)
   | (pName, pTy) :: p2 :: ps => do
       checkValidIdent env.fp pName sp
-      if ctx.contains pName || (lookupAssoc env.brandScope pName).isSome then
-        fail env.fp "E_SHADOWING" s!"Parameter '{pName}' shadows an existing binding or brand in scope." sp
+      if ctx.contains pName || env.isBoundDecl pName then
+        fail env.fp "E_SHADOWING" s!"Parameter '{pName}' shadows an existing binding, brand, or secret in scope." sp
       else
         let restT ← checkFnBody env (.cons pName (.val pTy) ctx) ret body sp (p2 :: ps)
         pure (CTerm.lam restT)
@@ -603,30 +623,35 @@ private def checkFnBody {brands : List BrandMeta} {decls : BrandTable (projectPo
 /-! ## 4. Three-Pass Project Elaboration & `VerifiedProject` -/
 
 private structure Pass1Brand where
-  info       : BrandMeta
-  span       : Span
-  fp         : String
-  typeEnv    : List (String × DataTy)
-  brandScope : List (String × BrandMeta)
-  paramName  : String
-  paramTy?   : Option RawType
-  predBody   : List RawStmt
+  info        : BrandMeta
+  span        : Span
+  fp          : String
+  typeEnv     : List (String × DataTy)
+  brandScope  : List (String × BrandMeta)
+  secretScope : List (String × SecretInfo)
+  paramName   : String
+  paramTy?    : Option RawType
+  predBody    : List RawStmt
 
 private structure Pass1Mod where
   file            : RawFile
   depNames        : List Mod
   typeEnv         : List (String × DataTy)
   brandScope      : List (String × BrandMeta)
+  secretScope     : List (String × SecretInfo)
   exportedTypes   : List (String × DataTy)
   exportedBrands  : List (String × BrandMeta)
+  exportedSecrets : List (String × SecretInfo)
 
 private def allowedSoundTsImports : List String :=
-  ["Sealed", "Shape", "boundary", "Infer", "InferShape", "SealedValue"]
+  ["Sealed", "Secret", "Shape", "boundary", "Infer", "InferShape", "SealedValue", "SecretValue"]
 
 private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
-    ElabM (Pass1Mod × List Pass1Brand) := do
+    ElabM (Pass1Mod × List Pass1Brand × List SecretInfo) := do
   let mut typeEnv : List (String × DataTy) := []
   let mut brandScope : List (String × BrandMeta) := []
+  let mut secretScope : List (String × SecretInfo) := []
+  let mut seenImportLocals : List String := []
   let mut depNames : List Mod := []
   for imp in f.imports do
     if imp.isNamespace then
@@ -649,6 +674,12 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
         | some pm =>
             for n in imp.names do
               checkValidIdent f.filePath n.localName imp.span
+              if seenImportLocals.contains n.localName ||
+                 (lookupAssoc typeEnv n.localName).isSome ||
+                 (lookupAssoc brandScope n.localName).isSome ||
+                 (lookupAssoc secretScope n.localName).isSome then
+                fail f.filePath "E_SHADOWING" s!"Duplicate import binding '{n.localName}'." imp.span
+              seenImportLocals := n.localName :: seenImportLocals
               if let some ty := lookupAssoc pm.exportedTypes n.imported then
                 typeEnv := (n.localName, ty) :: typeEnv
               else if imp.typeOnly then
@@ -657,35 +688,43 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
               if !imp.typeOnly then
                 if let some bm := lookupAssoc pm.exportedBrands n.imported then
                   brandScope := (n.localName, bm) :: brandScope
+                if let some si := lookupAssoc pm.exportedSecrets n.imported then
+                  secretScope := (n.localName, si) :: secretScope
     | _ =>
         fail f.filePath "E_EXTERNAL_IMPORT"
           s!"Cannot import non-sound module '{imp.specifier}' inside '*.sound.ts'." imp.span
   let mut exportedTypes : List (String × DataTy) := []
   let mut exportedBrands : List (String × BrandMeta) := []
+  let mut exportedSecrets : List (String × SecretInfo) := []
   let mut p1Brands : List Pass1Brand := []
+  let mut p1Secrets : List SecretInfo := []
   for decl in f.decls do
     match decl with
     | .typeAlias exported name rawTy sp =>
         checkValidIdent f.filePath name sp
         let isCompanion := match rawTy with
-          | .ref r => r == name && (lookupAssoc brandScope name).isSome
+          | .ref r => r == name && ((lookupAssoc brandScope name).isSome || (lookupAssoc secretScope name).isSome)
           | _ => false
         if !isCompanion && (lookupAssoc typeEnv name).isSome then
           fail f.filePath "E_SHADOWING" s!"Duplicate type alias '{name}'." sp
         -- Companion alias `export type Foo = Infer<typeof Foo>` lowers to `.ref name`
         let resolved ← if isCompanion then
-          match lookupAssoc brandScope name with
-          | some bm => pure (.plain (.brand bm.tag bm.carrier))
-          | none    => resolveRawType f.filePath typeEnv sp rawTy
+          match lookupAssoc brandScope name, lookupAssoc secretScope name with
+          | some bm, _ => pure (.plain (.brand bm.tag bm.carrier))
+          | _, some si => pure (.plain (.brand si.tag si.carrier))
+          | none, none => resolveRawType f.filePath typeEnv sp rawTy
         else resolveRawType f.filePath typeEnv sp rawTy
         typeEnv := (name, resolved) :: typeEnv
         if exported then exportedTypes := (name, resolved) :: exportedTypes
     | .brandDecl exported name tag shape paramName paramTy? predBody sp =>
         checkValidIdent f.filePath name sp
         checkValidIdent f.filePath paramName sp
-        if (lookupAssoc brandScope name).isSome || (lookupAssoc typeEnv name).isSome then
-          fail f.filePath "E_SHADOWING" s!"Duplicate brand or type name '{name}'." sp
-        let carrierData ← resolveRawShape f.filePath brandScope sp shape
+        if tag.isEmpty then
+          fail f.filePath "E_INVALID_TAG" "Brand tag must be a non-empty string." sp
+        if (lookupAssoc brandScope name).isSome || (lookupAssoc secretScope name).isSome ||
+           (lookupAssoc typeEnv name).isSome then
+          fail f.filePath "E_SHADOWING" s!"Duplicate brand, secret, or type name '{name}'." sp
+        let carrierData ← resolveRawShape f.filePath brandScope secretScope sp shape
         if carrierData.opt then
           fail f.filePath "E_OPTIONAL_CARRIER"
             s!"Brand '{tag}' carrier cannot be optional ('T | undefined')." sp
@@ -697,18 +736,45 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
         typeEnv := (name, brandTy) :: typeEnv
         brandScope := (name, bm) :: brandScope
         p1Brands := p1Brands ++ [{
-          info := bm, span := sp, fp := f.filePath, typeEnv := typeEnv, brandScope := brandScope,
+          info := bm, span := sp, fp := f.filePath, typeEnv := typeEnv,
+          brandScope := brandScope, secretScope := secretScope,
           paramName := paramName, paramTy? := paramTy?, predBody := predBody
         }]
         if exported then
           exportedTypes := (name, brandTy) :: exportedTypes
           exportedBrands := (name, bm) :: exportedBrands
+    | .secretDecl exported name tag shape sp =>
+        checkValidIdent f.filePath name sp
+        if tag.isEmpty then
+          fail f.filePath "E_INVALID_TAG" "Secret tag must be a non-empty string." sp
+        if (lookupAssoc brandScope name).isSome || (lookupAssoc secretScope name).isSome ||
+           (lookupAssoc typeEnv name).isSome then
+          fail f.filePath "E_SHADOWING" s!"Duplicate brand, secret, or type name '{name}'." sp
+        let carrierData ← resolveRawShape f.filePath brandScope secretScope sp shape
+        let carrierBase ← match carrierData with
+          | ⟨false, .str⟩  => pure BaseTy.str
+          | ⟨false, .big⟩  => pure BaseTy.big
+          | ⟨false, .bool⟩ => pure BaseTy.bool
+          | _ =>
+              fail f.filePath "E_INVALID_SECRET_CARRIER"
+                s!"Secret '{tag}' carrier must be a plain primitive (Shape.str, Shape.big, or Shape.bool); got '{carrierData.pretty}'." sp
+        let si : SecretInfo := {
+          localName := name, tag := tag, owner := f.modName, carrier := carrierBase
+        }
+        let secretTy : DataTy := .plain (.brand tag carrierBase)
+        typeEnv := (name, secretTy) :: typeEnv
+        secretScope := (name, si) :: secretScope
+        p1Secrets := p1Secrets ++ [si]
+        if exported then
+          exportedTypes := (name, secretTy) :: exportedTypes
+          exportedSecrets := (name, si) :: exportedSecrets
     | .bad reason sp => fail f.filePath "E_SYNTAX" reason sp
     | _ => pure ()
   pure ({
-    file := f, depNames := depNames, typeEnv := typeEnv, brandScope := brandScope,
-    exportedTypes := exportedTypes, exportedBrands := exportedBrands
-  }, p1Brands)
+    file := f, depNames := depNames, typeEnv := typeEnv,
+    brandScope := brandScope, secretScope := secretScope,
+    exportedTypes := exportedTypes, exportedBrands := exportedBrands, exportedSecrets := exportedSecrets
+  }, p1Brands, p1Secrets)
 
 private def pass2CompileBrand (allBrands : List BrandMeta) (b : Pass1Brand) :
     ElabM { cb : CompiledBrand (projectPol allBrands) // cb.info = b.info } := do
@@ -719,7 +785,8 @@ private def pass2CompileBrand (allBrands : List BrandMeta) (b : Pass1Brand) :
         s!"Predicate parameter annotation '{annTy.pretty}' does not match Shape carrier '{b.info.carrier.pretty}'."
         b.span
   let env : ElabEnv allBrands ([] : BrandTable (projectPol allBrands)) := {
-    fp := b.fp, modName := b.info.owner, typeEnv := b.typeEnv, brandScope := b.brandScope
+    fp := b.fp, modName := b.info.owner, typeEnv := b.typeEnv,
+    brandScope := b.brandScope, secretScope := b.secretScope
   }
   let ctx : Ctx [b.info.carrier.toRTy] := .cons b.paramName (.val (.plain b.info.carrier)) .nil
   let predT ← checkStmts env ctx (.plain .bool) b.predBody b.span
@@ -739,13 +806,14 @@ private def pass2CompileAll (allBrands : List BrandMeta) :
       pure ⟨cb :: ds, by simp [hcb, hds]⟩
 
 private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
-    (brandScope : List (String × BrandMeta)) (isBoundary : Bool) (sp : Span) :
+    (brandScope : List (String × BrandMeta)) (secretScope : List (String × SecretInfo))
+    (isBoundary : Bool) (sp : Span) :
     List RawParam → ElabM (List (String × DataTy))
   | [] => pure []
   | p :: rest => do
       let d ← match isBoundary, p.shape?, p.ty? with
         | true, some rawShape, optTy => do
-            let sd ← resolveRawShape fp brandScope sp rawShape
+            let sd ← resolveRawShape fp brandScope secretScope sp rawShape
             if let some rawAnn := optTy then
               let ann ← resolveRawType fp typeEnv sp rawAnn
               if ann != sd then
@@ -754,7 +822,7 @@ private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
             pure sd
         | false, none, some rawTy => resolveRawType fp typeEnv sp rawTy
         | _, _, _ => fail fp "E_SYNTAX" s!"Invalid parameter specification for '{p.name}'." sp
-      pure ((p.name, d) :: (← resolveParams fp typeEnv brandScope isBoundary sp rest))
+      pure ((p.name, d) :: (← resolveParams fp typeEnv brandScope secretScope isBoundary sp rest))
 
 private def projectExport {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
     {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
@@ -774,10 +842,10 @@ private def elabDecls {brands : List BrandMeta} {decls : BrandTable (projectPol 
   | [] => pure ⟨[], CTerm.lit .unit⟩
   | decl :: rest =>
       match decl with
-      | .typeAlias .. | .brandDecl .. => elabDecls env ctx rest
+      | .typeAlias .. | .brandDecl .. | .secretDecl .. => elabDecls env ctx rest
       | .valDecl exported name rawTy init sp => do
           checkValidIdent env.fp name sp
-          if ctx.contains name || (lookupAssoc env.brandScope name).isSome then
+          if ctx.contains name || env.isBoundDecl name then
             fail env.fp "E_SHADOWING" s!"Duplicate declaration '{name}'." sp
           else
             let d ← resolveRawType env.fp env.typeEnv sp rawTy
@@ -792,10 +860,10 @@ private def elabDecls {brands : List BrandMeta} {decls : BrandTable (projectPol 
               pure ⟨es, CTerm.letIn rhs tail⟩
       | .fnDecl exported isBoundary name rawParams rawRet body sp => do
           checkValidIdent env.fp name sp
-          if ctx.contains name || (lookupAssoc env.brandScope name).isSome then
+          if ctx.contains name || env.isBoundDecl name then
             fail env.fp "E_SHADOWING" s!"Duplicate declaration '{name}'." sp
           else
-            let ps ← resolveParams env.fp env.typeEnv env.brandScope isBoundary sp rawParams
+            let ps ← resolveParams env.fp env.typeEnv env.brandScope env.secretScope isBoundary sp rawParams
             let ret ← resolveRawType env.fp env.typeEnv sp rawRet
             let sig : FnSig := ⟨ps.map (·.2), ret, isBoundary⟩
             let fnT ← checkFnBody env ctx ret body sp ps
@@ -830,7 +898,7 @@ private def bindImports {brands : List BrandMeta} {decls : BrandTable (projectPo
                     let ⟨es, body⟩ ← bindImports env (.cons localName (.fn f) ctx) remDecls rest
                     pure ⟨es, CTerm.letIn rhs body⟩
           | none =>
-              if (lookupAssoc env.brandScope localName).isSome || (lookupAssoc env.typeEnv localName).isSome then
+              if env.isBoundDecl localName || (lookupAssoc env.typeEnv localName).isSome then
                 bindImports env ctx remDecls rest
               else
                 fail env.fp "E_UNKNOWN_IMPORT"
@@ -852,7 +920,7 @@ private def elabModule {brands : List BrandMeta} {decls : BrandTable (projectPol
     | none    => fail pm.file.filePath "E_UNKNOWN_MOD" s!"Dependency '{depMod}' not elaborated."
   let env : ElabEnv brands decls := {
     fp := pm.file.filePath, modName := pm.file.modName,
-    typeEnv := pm.typeEnv, brandScope := pm.brandScope
+    typeEnv := pm.typeEnv, brandScope := pm.brandScope, secretScope := pm.secretScope
   }
   let depCtx := buildDepCtx depPairs
   let valueImps : List (Mod × String × String × Span) :=
@@ -888,14 +956,21 @@ def checkProject (req : RawProject) : ElabM VerifiedProject := do
   let sorted ← match topoSortSoundFiles req.files with
     | .ok fs   => pure fs
     | .error e => fail "<project>" "E_IMPORT_CYCLE" e
-  -- Pass 1: resolve brands & types in topological order
+  -- Pass 1: resolve brands, secrets & types in topological order
   let mut p1Mods : List Pass1Mod := []
   let mut p1Brands : List Pass1Brand := []
+  let mut p1Secrets : List SecretInfo := []
   for f in sorted do
-    let (pm, bs) ← pass1File p1Mods f
+    let (pm, bs, ss) ← pass1File p1Mods f
     p1Mods := p1Mods ++ [pm]
     p1Brands := p1Brands ++ bs
+    p1Secrets := p1Secrets ++ ss
   let allBrands : List BrandMeta := p1Brands.map (·.info)
+  -- CRITICAL: enforce global tag uniqueness across ALL Sealed brands AND ALL Secrets so
+  -- every declared Secret tag is strictly disjoint from `allBrands` (`ownerOf tag = none`).
+  if hasDuplicateNames (allBrands.map (·.tag) ++ p1Secrets.map (·.tag)) then
+    fail "<project>" "E_DUPLICATE_BRAND_TAG"
+      "Duplicate Sealed brand or Secret tag in project (Sealed and Secret tags must be globally unique and disjoint)."
   if hUniq : hasDuplicateNames (allBrands.map (·.tag)) = false then
     -- Pass 2: compile all brand predicates & verify NoIntroGates via AllGates.decidable
     let ⟨decls, hSync⟩ ← pass2CompileAll allBrands p1Brands

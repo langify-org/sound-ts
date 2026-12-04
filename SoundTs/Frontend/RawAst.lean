@@ -36,6 +36,7 @@ inductive RawShape where
   | prim   (name : String)
   | opt    (inner : RawShape)
   | brand  (brandName : String)
+  | secret (secretName : String)
   | record (fields : List (String × RawShape))
   | bad    (reason : String)
   deriving Repr
@@ -71,14 +72,15 @@ structure RawParam where
   deriving Repr
 
 inductive RawDecl where
-  | typeAlias (exported : Bool) (name : String) (ty : RawType) (span : Span)
-  | brandDecl (exported : Bool) (name : String) (tag : String) (shape : RawShape)
-              (paramName : String) (paramTy? : Option RawType)
-              (predBody : List RawStmt) (span : Span)
-  | fnDecl    (exported : Bool) (isBoundary : Bool) (name : String) (params : List RawParam)
-              (retTy : RawType) (body : List RawStmt) (span : Span)
-  | valDecl   (exported : Bool) (name : String) (ty : RawType) (init : RawExpr) (span : Span)
-  | bad       (reason : String) (span : Span)
+  | typeAlias  (exported : Bool) (name : String) (ty : RawType) (span : Span)
+  | brandDecl  (exported : Bool) (name : String) (tag : String) (shape : RawShape)
+               (paramName : String) (paramTy? : Option RawType)
+               (predBody : List RawStmt) (span : Span)
+  | secretDecl (exported : Bool) (name : String) (tag : String) (shape : RawShape) (span : Span)
+  | fnDecl     (exported : Bool) (isBoundary : Bool) (name : String) (params : List RawParam)
+               (retTy : RawType) (body : List RawStmt) (span : Span)
+  | valDecl    (exported : Bool) (name : String) (ty : RawType) (init : RawExpr) (span : Span)
+  | bad        (reason : String) (span : Span)
   deriving Repr
 
 structure RawImportName where
@@ -166,6 +168,7 @@ def decodeRawShape : Nat → Json → Except String RawShape
     | "prim"   => return .prim (← getStr j "name")
     | "opt"    => return .opt (← decodeRawShape fuel (← j.getObjVal? "inner"))
     | "brand"  => return .brand (← getStr j "brandName")
+    | "secret" => return .secret (← getStr j "secretName")
     | "record" =>
         let fs ← getArr j "fields"
         return .record (← fs.mapM fun fj => do
@@ -240,6 +243,9 @@ def decodeRawDecl (fuel : Nat) (j : Json) : Except String RawDecl := do
         (← decodeRawShape fuel (← j.getObjVal? "shape"))
         (← getStr j "paramName") (← decodeOptRawType fuel j "paramTy")
         (← (← getArr j "predBody").mapM (decodeRawStmt fuel)) sp
+  | "secretDecl" =>
+      return .secretDecl (← getBool j "exported") (← getStr j "name") (← getStr j "tag")
+        (← decodeRawShape fuel (← j.getObjVal? "shape")) sp
   | "fnDecl" =>
       let isBoundary := (getBool j "isBoundary").toOption.getD false
       let ps ← (← getArr j "params").mapM fun pj => do
