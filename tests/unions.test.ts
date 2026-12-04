@@ -735,4 +735,301 @@ export const INITIAL: State = { kind: "a" };
       "E_MUTABLE_TOP_LEVEL",
     );
   });
+
+  it("6. Audit regressions: flat optional unions, dead-code callRequires [P], pure type value-import rejection, and E_UNKNOWN_VARIANT", () => {
+    // 6a. Flat inline optional discriminated union (A | B | undefined & OkVal | ErrVal | undefined)
+    const flatOpt = checkSources({
+      "flat_opt.sound.ts": `
+export type OkVal = { readonly kind: "ok"; readonly value: bigint };
+export type ErrVal = { readonly kind: "err"; readonly message: string };
+export type AliasOpt = OkVal | ErrVal | undefined;
+
+export function readInlineOpt(
+  r:
+    | { readonly kind: "ok"; readonly value: bigint }
+    | { readonly kind: "err"; readonly message: string }
+    | undefined,
+): bigint {
+  if (r === undefined) {
+    return 0n;
+  }
+  if (r.kind === "ok") {
+    return r.value;
+  }
+  return -1n;
+}
+
+export function mkInlineOpt(
+  x: bigint,
+):
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string }
+  | undefined {
+  if (x === 0n) {
+    return undefined;
+  }
+  if (x > 0n) {
+    return { kind: "ok", value: x };
+  }
+  return { kind: "err", message: "neg" };
+}
+
+export function readAliasOpt(r: AliasOpt): string {
+  if (r === undefined) {
+    return "NONE";
+  }
+  return r.kind === "ok" ? "OK" : r.message;
+}
+`,
+    });
+    assert.equal(flatOpt.ok, true, JSON.stringify(flatOpt));
+    assert.equal(flatOpt.modules[0]?.grade, "PROVED");
+    assert.equal(flatOpt.modules[0]?.stratum, "[P]");
+
+    // Double undefined on inline discriminated union -> E_NESTED_OPTIONAL
+    assertRejectedCode(
+      {
+        "bad_opt.sound.ts": `
+export type Bad =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string }
+  | undefined
+  | undefined;
+`,
+      },
+      "E_NESTED_OPTIONAL",
+    );
+
+    // 6b. Dead/unreachable callRequires in finite FSM stays PROVED [P] (NOT VACUOUS [E])
+    const deadFsm = checkSources({
+      "fsm_dead.sound.ts": `
+import { contract } from "sound-ts";
+
+export type OrderState =
+  | { readonly kind: "draft" }
+  | { readonly kind: "paid" }
+  | { readonly kind: "shipped" };
+
+export const shipOrder = contract(
+  {
+    requires: (s) => s.kind === "paid",
+    ensures: (_s, res) => res.kind === "shipped",
+  },
+  (_s: OrderState): OrderState => ({ kind: "shipped" }),
+);
+
+export const resetDraft = contract(
+  {
+    requires: (s) => s.kind === "draft",
+    ensures: (_s, res) => res.kind === "draft",
+  },
+  (s: OrderState): OrderState => {
+    if (s.kind === "paid") {
+      return shipOrder(s);
+    }
+    return { kind: "draft" };
+  },
+);
+`,
+    });
+    assert.equal(deadFsm.ok, true, JSON.stringify(deadFsm));
+    const deadFsmMod = deadFsm.modules.find((m) => m.modName === "fsm_dead")!;
+    assert.equal(deadFsmMod.grade, "PROVED", JSON.stringify(deadFsmMod));
+    assert.equal(deadFsmMod.stratum, "[P]");
+    const deadFsmCall = deadFsmMod.obligations.find(
+      (o) => o.kind === "callRequires" && o.fnName === "resetDraft" && o.calleeName === "shipOrder",
+    );
+    assert.ok(deadFsmCall, JSON.stringify(deadFsmMod.obligations));
+    assert.equal(deadFsmCall.verdict, "PROVED");
+    assert.equal(deadFsmCall.stratum, "[P]");
+    assert.equal(deadFsmCall.trials, 0);
+
+    // 6c. Exhaustive chained `if` on infinite Result + redundant check on 3-variant union -> dead fallback callRequires PROVED [P]
+    const deadInf = checkSources({
+      "inf_dead.sound.ts": `
+import { contract } from "sound-ts";
+
+export type ParseResult =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+
+export type Event =
+  | { readonly kind: "a"; readonly x: bigint }
+  | { readonly kind: "b"; readonly y: string }
+  | { readonly kind: "c"; readonly z: bigint };
+
+const needPos = contract(
+  {
+    requires: (x) => x > 0n,
+  },
+  (x: bigint): bigint => x,
+);
+
+export function exhaustiveFallback(r: ParseResult): bigint {
+  if (r.kind === "ok") {
+    return r.value;
+  }
+  if (r.kind === "err") {
+    return 0n;
+  }
+  return needPos(1n);
+}
+
+export function redundantSubCheck(e: Event): bigint {
+  if (e.kind === "a") {
+    return e.x;
+  }
+  if (e.kind === "a") {
+    return needPos(1n);
+  }
+  if (e.kind === "b") {
+    return 0n;
+  }
+  return e.z;
+}
+`,
+    });
+    assert.equal(deadInf.ok, true, JSON.stringify(deadInf));
+    const deadInfMod = deadInf.modules.find((m) => m.modName === "inf_dead")!;
+    assert.equal(deadInfMod.grade, "PROVED", JSON.stringify(deadInfMod));
+    assert.equal(deadInfMod.stratum, "[P]");
+    assert.equal(deadInfMod.obligations.length, 2, JSON.stringify(deadInfMod.obligations));
+    for (const obl of deadInfMod.obligations) {
+      assert.equal(obl.kind, "callRequires");
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
+      assert.equal(obl.trials, 0);
+    }
+
+    // 6d. Value-importing pure `export type Res` / `OkVal` without `type` keyword is REJECTED (prevents V8 SyntaxError)
+    const TYPES_MOD = `
+export type OkVal = { readonly kind: "ok"; readonly value: bigint };
+export type ErrVal = { readonly kind: "err"; readonly message: string };
+export type Res = OkVal | ErrVal;
+export function helper(x: bigint): bigint {
+  return x + 1n;
+}
+`;
+    assertRejectedCode(
+      {
+        "types.sound.ts": TYPES_MOD,
+        "bad_val_import_res.sound.ts": `
+import { helper, Res } from "./types.sound.ts";
+export function useRes(r: Res): bigint {
+  return r.kind === "ok" ? helper(r.value) : 0n;
+}
+`,
+      },
+      "E_UNKNOWN_IMPORT",
+    );
+
+    assertRejectedCode(
+      {
+        "types.sound.ts": TYPES_MOD,
+        "bad_val_import_ok.sound.ts": `
+import { helper, OkVal } from "./types.sound.ts";
+export function f(x: bigint): bigint {
+  return helper(x);
+}
+`,
+      },
+      "E_UNKNOWN_IMPORT",
+    );
+
+    assertRejectedCode(
+      {
+        "types.sound.ts": TYPES_MOD,
+        "bad_val_import_ok_used.sound.ts": `
+import { helper, OkVal } from "./types.sound.ts";
+export type MyRes = OkVal | { readonly kind: "err" };
+export function f(x: bigint): bigint {
+  return helper(x);
+}
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    // Inline `type` modifier on pure types still passes cleanly
+    const goodMixedImp = checkSources({
+      "types.sound.ts": TYPES_MOD,
+      "good_mixed_import.sound.ts": `
+import { helper, type OkVal, type Res } from "./types.sound.ts";
+export type CustomRes = OkVal | { readonly kind: "none" };
+export function useRes(r: Res): bigint {
+  return r.kind === "ok" ? helper(r.value) : 0n;
+}
+`,
+    });
+    assert.equal(goodMixedImp.ok, true, JSON.stringify(goodMixedImp));
+
+    // 6e. Unknown union discriminant tag comparisons rejected with E_UNKNOWN_VARIANT
+    assertRejectedCode(
+      {
+        "bad_tag.sound.ts": `
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+export function f(r: Res): bigint {
+  if (r.kind === "typo") {
+    return 1n;
+  }
+  return 0n;
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_tag_yoda.sound.ts": `
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+export function f(r: Res): boolean {
+  return "typo" !== r.kind;
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_tag_narrowed.sound.ts": `
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+export function f(r: Res): bigint {
+  if (r.kind === "ok") {
+    return r.value;
+  }
+  if (r.kind === "typo") {
+    return 1n;
+  }
+  return 0n;
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_tag_call.sound.ts": `
+export type Res =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+export function mk(x: bigint): Res {
+  return { kind: "ok", value: x };
+}
+export function f(x: bigint): boolean {
+  return mk(x).kind === "typo";
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+  });
 });

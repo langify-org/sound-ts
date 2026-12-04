@@ -19,11 +19,12 @@ import SoundTs.Verify.Witness
      input keys (distinct-input vacuity counting), and `SemEnv` counterexample pretty-printer.
   4. Per-obligation pipeline (for `ensures` `ModObl` and unified `callRequires` `CallObl`):
      - Trusted `Verify.Discharge.{dischargeEnsures, dischargeCall}` first (`[P]` exact
-       syntactic & exhaustive finite-domain `PROVED` / `REFUTED`, or instant `[E]` `VACUOUS`).
+       syntactic & exhaustive finite-domain `PROVED` / `REFUTED`, instant `[E]` `VACUOUS`
+       on `ensures`, or `[P]` `PROVED` on dead/unreachable `callRequires`).
      - Concrete PBT (16 distinct boundary + ≥16 distinct random valid samples) + trusted
        `Verify.Witness.{checkProjectWitness, checkCallWitness}` (`REFUTED` at `[P]` because
        it is a machine-checked mathematical disproof; or `VACUOUS` at `[E]` if fewer than
-       `minValid` distinct reaching inputs exist).
+       `minValid` distinct reaching inputs exist — `16` for `ensures`, `1` for `callRequires`).
      - Abstract Mode (Assume–Guarantee callee mutation within `callee.ens`, strictly respecting
        `[P]` parametricity by never forging unintroducible `Brand`/`Opaque`/`Secret` values) +
        trusted `Verify.Witness.{checkScopedWitness, checkScopedCallWitness}` (`ABSTRACT_FAIL`
@@ -929,7 +930,7 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
 
 def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+    (maxRandTrials : Nat := 256) (minValid : Nat := 1) : OblCheckResult :=
   match p.resolveCalleeDepEnv? i cobl with
   | none =>
       { kind := "callRequires", fnName := cobl.fnName,

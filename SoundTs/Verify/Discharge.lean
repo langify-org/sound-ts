@@ -12,8 +12,9 @@ import SoundTs.Model.Cert
   - `dischargeTool`: exact `[P]` `Residual.Tool` wrapping `Residual.fixedFiniteDischargeTool`
     (subsuming syntactic `.litBool true`, 0-arg, and finite-domain exhaustive checks while
     refusing to launder vacuous obligations into `[P]`).
-  - `DischargeOutcome` (`proved | refuted witness | vacuous | unknown`), `dischargeEnsures`,
-    and `dischargeCall` with exact soundness proofs (`_proved`, `_refuted`, `_vacuous`).
+  - `DischargeOutcome` (`proved | refuted witness | vacuous | unknown`), `dischargeEnsures`
+    (`ensures`: vacuity stays `.vacuous` `[E]`), and `dischargeCall` (`callRequires`:
+    unreachable/dead-code call sites discharge to `.proved` `[P]`) with exact soundness proofs.
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -235,14 +236,26 @@ theorem dischargeEnsures_vacuous (p : VerifiedProject) (i : Fin p.numMods)
   exact fun γ => dischargeWithEval_vacuous hCore (mobl.hParamΓ.symm ▸ γ)
 
 /-- Computable exact `[P]` discharger for a project-linked unified `CallObl` (`callRequires`,
-    covering both same-module and cross-module calls) in module `i`. -/
+    covering both same-module and cross-module calls) in module `i`.
+    Unlike `ensures` (where zero reaching inputs indicates a vacuous function `requires`),
+    a `callRequires` site that is statically unreachable (`cobl.path.isStaticallyUnreachable`)
+    or exhaustively unreachable over its finite parameter domain (`checkFiniteDomain = .vacuous`)
+    is dead code that can never violate the callee precondition, proving `p.callOblHolds i cobl`
+    directly at `[P]`. -/
 def dischargeCall (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     DischargeOutcome (cobl.paramTys.map DataTy.toRTy) :=
   match p.resolveCalleeDepEnv? i cobl with
   | none => .unknown
   | some calleeDepEnv =>
-      dischargeWithEval cobl.calleeReq (cobl.evalAt (p.evalDepEnv i) calleeDepEnv)
+      if cobl.path.isStaticallyUnreachable then
+        .proved
+      else
+        match dischargeWithEval cobl.calleeReq (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) with
+        | .proved    => .proved
+        | .vacuous   => .proved
+        | .refuted w => .refuted w
+        | .unknown   => .unknown
 
 theorem dischargeCall_proved (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
@@ -253,11 +266,28 @@ theorem dischargeCall_proved (p : VerifiedProject) (i : Fin p.numMods)
   | none => rw [hRes] at h; cases h
   | some calleeDepEnv =>
       rw [hRes] at h
-      exact (p.callOblHolds_of_resolve i cobl hRes).mpr
-        (dischargeWithEval_proved
-          (fun hl => (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mp
-            (fun _ _ _ => cobl.calleeReq.denote_of_isLitTrue hl _))
-          h)
+      cases hUnreach : cobl.path.isStaticallyUnreachable with
+      | true =>
+          refine (p.callOblHolds_of_resolve i cobl hRes).mpr (fun γ => ?_)
+          dsimp [CallObl.evalAt]
+          rw [PathFrame.evalPath_eq_none_of_unreachable cobl.path
+            (appendEnv γ (p.evalDepEnv i)) hUnreach]
+          trivial
+      | false =>
+          simp only [hUnreach, Bool.false_eq_true, ↓reduceIte] at h
+          cases hc : dischargeWithEval cobl.calleeReq (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) with
+          | proved =>
+              exact (p.callOblHolds_of_resolve i cobl hRes).mpr
+                (dischargeWithEval_proved
+                  (fun hl => (cobl.holdsAt_iff_eval (p.evalDepEnv i) calleeDepEnv).mp
+                    (fun _ _ _ => cobl.calleeReq.denote_of_isLitTrue hl _))
+                  hc)
+          | vacuous =>
+              refine (p.callOblHolds_of_resolve i cobl hRes).mpr (fun γ => ?_)
+              rw [dischargeWithEval_vacuous hc γ]
+              trivial
+          | refuted _ | unknown =>
+              rw [hc] at h; cases h
 
 theorem dischargeCall_refuted (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
@@ -269,25 +299,35 @@ theorem dischargeCall_refuted (p : VerifiedProject) (i : Fin p.numMods)
   | none => rw [hRes] at h; cases h
   | some calleeDepEnv =>
       rw [hRes] at h
-      rcases dischargeWithEval_refuted h with ⟨hFalse, hNotEval⟩
-      refine ⟨?_, fun hHolds => hNotEval ((p.callOblHolds_of_resolve i cobl hRes).mp hHolds)⟩
-      dsimp [VerifiedProject.callOblEval]
-      rw [hRes]
-      exact hFalse
+      cases hUnreach : cobl.path.isStaticallyUnreachable with
+      | true => simp [hUnreach] at h
+      | false =>
+          simp only [hUnreach, Bool.false_eq_true, ↓reduceIte] at h
+          cases hc : dischargeWithEval cobl.calleeReq (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) with
+          | proved | vacuous | unknown => rw [hc] at h; cases h
+          | refuted w0 =>
+              rw [hc] at h
+              cases DischargeOutcome.refuted.inj h
+              rcases dischargeWithEval_refuted hc with ⟨hFalse, hNotEval⟩
+              refine ⟨?_, fun hHolds => hNotEval ((p.callOblHolds_of_resolve i cobl hRes).mp hHolds)⟩
+              dsimp [VerifiedProject.callOblEval]
+              rw [hRes]
+              exact hFalse
 
-theorem dischargeCall_vacuous (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (h : dischargeCall p i cobl = .vacuous) :
-    ∀ γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy),
-      p.callOblEval i cobl γ = none := by
+theorem dischargeCall_ne_vacuous (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    dischargeCall p i cobl ≠ .vacuous := by
+  intro h
   dsimp [dischargeCall] at h
   cases hRes : p.resolveCalleeDepEnv? i cobl with
   | none => rw [hRes] at h; cases h
   | some calleeDepEnv =>
       rw [hRes] at h
-      intro γ
-      dsimp [VerifiedProject.callOblEval]
-      rw [hRes]
-      exact dischargeWithEval_vacuous h γ
+      cases hUnreach : cobl.path.isStaticallyUnreachable with
+      | true => simp [hUnreach] at h
+      | false =>
+          simp only [hUnreach, Bool.false_eq_true, ↓reduceIte] at h
+          cases hc : dischargeWithEval cobl.calleeReq (cobl.evalAt (p.evalDepEnv i) calleeDepEnv) <;>
+            rw [hc] at h <;> cases h
 
 end SoundTs

@@ -123,7 +123,7 @@ private def auditedDischargeDecls : List Name := [
   `SoundTs.dischargeCall,
   `SoundTs.dischargeCall_proved,
   `SoundTs.dischargeCall_refuted,
-  `SoundTs.dischargeCall_vacuous
+  `SoundTs.dischargeCall_ne_vacuous
 ]
 
 private def auditedWitnessDecls : List Name := [

@@ -1100,4 +1100,76 @@ export function badLocal(b: boolean): boolean {
     assert.equal(localRef.stratum, "[P]");
     assert.equal(localRef.counterexample, "b = true");
   });
+
+  it("16. Point-branch callRequires reports TESTED [T] (valid >= 1), while singleton-requires ensures stays VACUOUS [E]", () => {
+    const res = checkSources({
+      "math.sound.ts": MATH_CLAMP_OK,
+      "point_branch.sound.ts": `
+import { clamp } from "./math.sound.ts";
+
+export function clampSpecial(x: bigint): bigint {
+  if (x === 42n) {
+    return clamp(x, 0n, 100n);
+  }
+  return x;
+}
+`,
+      "singleton_ens.sound.ts": `
+import { contract } from "sound-ts";
+
+export const only42 = contract(
+  {
+    requires: (x) => x === 42n,
+    ensures: (_x, res) => res === 42n,
+  },
+  (x: bigint): bigint => x,
+);
+`,
+    });
+
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.deepEqual(res.refuted, []);
+    assert.deepEqual(res.abstractFailures, []);
+
+    const pointMod = res.modules.find((m) => m.modName === "point_branch")!;
+    assert.equal(pointMod.grade, "TESTED", JSON.stringify(pointMod));
+    assert.equal(pointMod.stratum, "[T]");
+    const callObl = pointMod.obligations.find(
+      (o) => o.kind === "callRequires" && o.fnName === "clampSpecial" && o.calleeName === "clamp",
+    );
+    assert.ok(callObl, JSON.stringify(pointMod.obligations));
+    assert.equal(callObl.verdict, "TESTED");
+    assert.equal(callObl.stratum, "[T]");
+    assert.equal(callObl.valid, 1);
+
+    const singleMod = res.modules.find((m) => m.modName === "singleton_ens")!;
+    assert.equal(singleMod.grade, "VACUOUS");
+    assert.equal(singleMod.stratum, "[E]");
+    assert.equal(singleMod.obligations[0]?.kind, "ensures");
+    assert.equal(singleMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(singleMod.obligations[0]?.valid, 1);
+
+    // A violating point-branch call is still REFUTED [P] with x = 42n
+    const badPoint = checkSources({
+      "math.sound.ts": MATH_CLAMP_OK,
+      "bad_point.sound.ts": `
+import { clamp } from "./math.sound.ts";
+
+export function badSpecial(x: bigint): bigint {
+  if (x === 42n) {
+    return clamp(x, 100n, 0n);
+  }
+  return x;
+}
+`,
+    });
+    assert.equal(badPoint.ok, false);
+    const badCall = badPoint.refuted?.find(
+      (o) => o.kind === "callRequires" && o.fnName === "badSpecial" && o.calleeName === "clamp",
+    );
+    assert.ok(badCall, JSON.stringify(badPoint));
+    assert.equal(badCall.verdict, "REFUTED");
+    assert.equal(badCall.stratum, "[P]");
+    assert.equal(badCall.counterexample, "x = 42n");
+  });
 });
