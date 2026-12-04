@@ -30,11 +30,11 @@ def ownerOfFromMeta (brands : List BrandMeta) (tag : Tag) : Option Mod :=
   (brands.find? (fun b => b.tag == tag)).map (·.owner)
 
 /-- Global project `BoundaryPolicy`:
-    - `canIntro tag m = true` iff `ownerOf tag = some m` (owner-only introduction).
-    - `canElim  tag m = true` always in Step 1 (generalized to ownership lookup in Step 2). -/
+    - Owned tags (`ownerOf tag = some owner`, Positive Seals): `canIntro` owner-only, `canElim` everywhere.
+    - Unowned tags (`ownerOf tag = none`, Reader-Free Negative Seals / Secrets): `canIntro = false` and `canElim = false` everywhere. -/
 def projectPol (brands : List BrandMeta) : BoundaryPolicy where
   canIntro tag m := ownerOfFromMeta brands tag == some m
-  canElim  _   _ := true
+  canElim  tag _ := (ownerOfFromMeta brands tag).isSome
 
 /-- Universal ownership theorem for every SoundTS project. -/
 theorem projectPol_intro_owner (brands : List BrandMeta) :
@@ -44,6 +44,14 @@ theorem projectPol_intro_owner (brands : List BrandMeta) :
   dsimp [projectPol] at hIntro
   rw [hOwn] at hIntro
   exact (Option.some.inj (beq_iff_eq.mp hIntro)).symm
+
+/-- Universal non-eliminability theorem for unowned (Secret) tags. -/
+theorem projectPol_elim_unowned (brands : List BrandMeta) (tag : Tag) (m : Mod)
+    (hUnowned : ownerOfFromMeta brands tag = none) :
+    (projectPol brands).canElim tag m = false := by
+  dsimp [projectPol]
+  rw [hUnowned]
+  rfl
 
 /-! ## 2. Brand Predicate Table, `NoIntroGates`, and `UsesDeclPreds` -/
 

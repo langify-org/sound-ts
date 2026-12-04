@@ -178,15 +178,18 @@ private structure ElabEnv (brands : List BrandMeta) (decls : BrandTable (project
   typeEnv    : List (String × DataTy)
   brandScope : List (String × BrandMeta)
 
-/-- Strip outer Positive-Seal brands to expose underlying carrier (`canElim` is always `true`). -/
+/-- Strip outer eliminable (Positive-Seal) brands to expose underlying carrier; stops at opaque/unowned tags. -/
 private def unwrapBrands {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
     {m : Mod} {Γ : List (RTy tsPrimSig)} :
     (b : BaseTy) → CTerm (ownerOfFromMeta brands) decls m Γ b.toRTy →
     (Σ b' : BaseTy, CTerm (ownerOfFromMeta brands) decls m Γ b'.toRTy)
-  | .brand tag inner, t => unwrapBrands inner (CTerm.unwrap tag rfl t)
-  | b, t                => ⟨b, t⟩
+  | .brand tag inner, t =>
+      if hElim : (projectPol brands).canElim tag m = true then
+        unwrapBrands inner (CTerm.unwrap tag hElim t)
+      else ⟨.brand tag inner, t⟩
+  | b, t => ⟨b, t⟩
 
-/-- Coerce `actual` to `expected` by stripping zero or more outer Positive-Seal brands (never introduces). -/
+/-- Coerce `actual` to `expected` by stripping zero or more outer eliminable brands (never introduces or unwraps opaque tags). -/
 private def coerceBase {brands : List BrandMeta} {decls : BrandTable (projectPol brands)}
     {m : Mod} {Γ : List (RTy tsPrimSig)} :
     (actual expected : BaseTy) → CTerm (ownerOfFromMeta brands) decls m Γ actual.toRTy →
@@ -194,7 +197,10 @@ private def coerceBase {brands : List BrandMeta} {decls : BrandTable (projectPol
   | actual, expected, t =>
       if h : actual = expected then some (h ▸ t)
       else match actual with
-        | .brand tag inner => coerceBase inner expected (CTerm.unwrap tag rfl t)
+        | .brand tag inner =>
+            if hElim : (projectPol brands).canElim tag m = true then
+              coerceBase inner expected (CTerm.unwrap tag hElim t)
+            else none
         | _ => none
 
 /-- Coerce `DataTy` allowing Positive-Seal unwrapping and `T → T | undefined` widening. -/
