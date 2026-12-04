@@ -4,19 +4,20 @@ import SoundTs.Model.Project
   SoundTs/Model/Cert.lean
   ========================
   Machine-checked soundness theorems (ZERO dependency on `Frontend`, `Json`, or `IO`):
-  `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`,
+  `Residual.evalDAG_of_dagSig`, `Residual.gateExtractor`, `Residual.collectMultiOwnerGates_wrapOnly_sound`,
   `Residual.graph_cert`, and `Residual.dag_negative_seal_set_rel`:
-  1. `verifiedProject_sound`: residual `Γ` soundness (`Residual.Cert`) for Positive Seals.
-  2. `verifiedProject_zero_residual_unconditional`: zero-gate projects hold unconditionally.
-  3. `verifiedProject_non_owner_zero_local_obls`: non-owner modules contribute `[]` to `Γ`.
-  4. `VerifiedProject.decl_tracked`: non-vacuity and exact predicate faithfulness.
-  5. `checkDataRel_iff_rel`: exact equivalence between executable `checkDataRel` (used in
+  1. `VerifiedProject.eval` & `VerifiedProject.evalDAG_eq_eval`: computable total DAG evaluation.
+  2. `verifiedProject_sound`, `verifiedProject_zero_residual_unconditional`, &
+     `verifiedProject_non_owner_zero_local_obls`: residual `Γ` soundness (`Residual.Cert`) for Positive Seals.
+  3. `VerifiedProject.decl_tracked`: non-vacuity and exact predicate faithfulness.
+  4. `checkDataRel_iff_rel`: exact equivalence between executable `checkDataRel` (used in
      Value-Seam differential testing against JS `validateAndFreeze` / `boundary`) and the
      upstream semantic relation `Rel ... (PosBoxRelFamily (trackedPreds ...))`.
-  6. `verifiedProject_noninterference` & `verifiedProject_export_fn_noninterference`: unconditional
-     project-level and per-export multi-argument non-interference for every unowned (reader-free
-     Negative Seal / `Secret`) tag, even when Positive Seals coexist in the return type
-     (`verifiedProject_rel_eq_of_no_secret`).
+  5. `verifiedProject_noninterference`, `verifiedProject_export_fn_rel`,
+     `verifiedProject_export_fn_sound`, & `verifiedProject_export_fn_noninterference`:
+     `Rbox`-parametric per-export soundness (Positive Seals) and unconditional project-level /
+     per-export multi-argument non-interference for every unowned (Secret) tag, even when Positive
+     Seals coexist in the return type (`verifiedProject_rel_eq_of_no_secret`).
 
   ZERO `sorry`, ZERO custom axioms.
 -/
@@ -47,28 +48,67 @@ def VerifiedProject.residualObls (p : VerifiedProject) (root : Fin p.numMods) :
     List (MultiOwnerGate tsPrimSig p.pol) :=
   transitiveObls p.extractor p.dag root
 
+/-- Total, computable evaluation of module `root` in a `VerifiedProject`, guaranteed to succeed
+    with exact export type `exportsToRTy (p.dag.impl root).surface.exports` via `evalDAG_of_dagSig`. -/
+def VerifiedProject.eval (p : VerifiedProject) (root : Fin p.numMods) :
+    SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports) :=
+  match h : evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root with
+  | some ⟨τ, val⟩ =>
+      have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
+        rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+          with ⟨_, hev⟩
+        exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
+      hEq ▸ val
+  | none =>
+      False.elim (by
+        rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+          with ⟨_, hev⟩
+        rw [hev] at h; cases h)
+
+theorem VerifiedProject.evalDAG_eq_eval (p : VerifiedProject) (root : Fin p.numMods) :
+    evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.eval root⟩ := by
+  dsimp only [VerifiedProject.eval]
+  split
+  · rename_i τ val h
+    have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
+      rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+        with ⟨_, hev⟩
+      exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
+    cases hEq
+    exact h
+  · rename_i h
+    rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+      with ⟨_, hev⟩
+    rw [hev] at h; cases h
+
+private theorem evalDAG_val_eq_eval {p : VerifiedProject} {root : Fin p.numMods}
+    {v : SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports)}
+    (hev : evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, v⟩) :
+    v = p.eval root :=
+  eq_of_heq (Sigma.mk.inj (Option.some.inj (hev.symm.trans (p.evalDAG_eq_eval root)))).2
+
 theorem verifiedProject_sound (p : VerifiedProject) (root : Fin p.numMods) :
     Cert (MultiOwnerGate.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit)
             p.ownerOf (declBrandPs p.decls))
          (p.residualObls root)
-         (∃ (v : SemTy (fun _ => Unit) (p.dag.impl root).base.expTy),
-           evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
-             some ⟨(p.dag.impl root).base.expTy, v⟩ ∧
-           Rel (fun _ x y => x = y)
-             (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-             (p.dag.impl root).base.expTy v v) := by
+         (Rel (fun _ x y => x = y)
+           (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
+           (exportsToRTy (p.dag.impl root).surface.exports)
+           (p.eval root) (p.eval root)) := by
   have hSpec : specOf p.extractor p.dag root = some (p.dag.impl root).base.expTy :=
     (specOf_gateExtractor_eq_dagSig _ _ _ _ _ _ p.dag root).trans (p.hWellLinked root)
-  exact ⟨fun hAll => (graph_cert p.extractor p.dag root).sound hAll _ hSpec⟩
+  refine ⟨fun hAll => ?_⟩
+  rcases (graph_cert p.extractor p.dag root).sound hAll _ hSpec with ⟨v, hev, hRel⟩
+  exact evalDAG_val_eq_eval hev ▸ hRel
 
 theorem verifiedProject_zero_residual_unconditional (p : VerifiedProject) (root : Fin p.numMods)
     (hEmpty : p.residualObls root = []) :
-    ∃ (v : SemTy (fun _ => Unit) (p.dag.impl root).base.expTy),
-      evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
-        some ⟨(p.dag.impl root).base.expTy, v⟩ ∧
-      Rel (fun _ x y => x = y)
-        (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
-        (p.dag.impl root).base.expTy v v :=
+    Rel (fun _ x y => x = y)
+      (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
+      (exportsToRTy (p.dag.impl root).surface.exports)
+      (p.eval root) (p.eval root) :=
   (verifiedProject_sound p root).sound (by rw [hEmpty]; intro _ h; cases h)
 
 theorem verifiedProject_non_owner_zero_local_obls (p : VerifiedProject) (i : Fin p.numMods)
@@ -267,24 +307,23 @@ theorem checkDataRel_iff_rel (p : VerifiedProject) (d : DataTy)
 
 /-- **Unconditional Project-Level Non-Interference (`verifiedProject_noninterference`)**:
     For EVERY `VerifiedProject` and EVERY module `root` — regardless of DAG topology, regardless
-    of residual gates `Γ`, and regardless of whether Positive Seals are also present — `evalDAG`
-    evaluates `root` to a value satisfying `Rel ... (NegBoxRelSet p.isSecretTag)`.
+    of residual gates `Γ`, and regardless of whether Positive Seals are also present — `p.eval root`
+    satisfies `Rel ... (NegBoxRelSet p.isSecretTag)`.
 
     Every exported function maps any two input tuples that agree outside unowned (Secret) tags
     to outputs that agree outside unowned (Secret) tags. -/
 theorem verifiedProject_noninterference (p : VerifiedProject) (root : Fin p.numMods) :
-    ∃ (v : SemTy (fun _ => Unit) (p.dag.impl root).base.expTy),
-      evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
-        some ⟨(p.dag.impl root).base.expTy, v⟩ ∧
-      Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag)
-        (p.dag.impl root).base.expTy v v :=
-  dag_negative_seal_set_rel (ρ := fun _ => Unit) p.isSecretTag
-    (p.dag.mapImpl (·.base)) root
-    (fun k _ tag hSec => by
-      dsimp [ModuleDAG.mapImpl, VerifiedProject.pol]
-      rw [projectPol_elim_unowned p.brands tag _ hSec]
-      decide)
-    (p.hWellLinked root)
+    Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag)
+      (exportsToRTy (p.dag.impl root).surface.exports)
+      (p.eval root) (p.eval root) := by
+  rcases dag_negative_seal_set_rel (ρ := fun _ => Unit) p.isSecretTag
+      (p.dag.mapImpl (·.base)) root
+      (fun k _ tag hSec => by
+        dsimp [ModuleDAG.mapImpl, VerifiedProject.pol]
+        rw [projectPol_elim_unowned p.brands tag _ hSec]
+        decide)
+      (p.hWellLinked root) with ⟨v, hev, hRel⟩
+  exact evalDAG_val_eq_eval hev ▸ hRel
 
 /-- On any first-order type containing NO unowned (Secret) tags — including types containing
     Positive Seals (`AdminUser`, `AuthorizedTask`, records, optionals) — `NegBoxRelSet p.isSecretTag`
@@ -304,27 +343,13 @@ theorem verifiedProject_rel_eq_of_no_secret (p : VerifiedProject) {τ : RTy tsPr
       | Or.inr hInner => hInner)
     hNoSec hRel
 
-/-- Typed argument tuple matching a `List DataTy` parameter list (for applying a curried `FnSig`). -/
-def ArgTuple : List DataTy → Type
-  | []            => Unit
-  | [p]           => SemTy (fun _ => Unit) p.toRTy
-  | p :: p2 :: ps => SemTy (fun _ => Unit) p.toRTy × ArgTuple (p2 :: ps)
-
-/-- Apply a curried semantic function of type `paramsToRTy ps ret` to an `ArgTuple ps`. -/
+/-- Apply a curried semantic function of type `paramsToRTy ps ret` to a right-nested argument tuple
+    of type `SemTy (fun _ => Unit) (paramsTupleRTy ps)`. -/
 def applyArgs {ret : RTy tsPrimSig} :
-    (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret) → ArgTuple ps →
-    SemTy (fun _ => Unit) ret
-  | [],            f, ()      => f ()
-  | [_],           f, a       => f a
-  | _ :: p2 :: ps, f, (a, rs) => applyArgs (p2 :: ps) (f a) rs
-
-/-- Elementwise `NegBoxRelSet S` relation on `ArgTuple ps`: two argument tuples agree everywhere
-    outside Secret tags `S` (and may hold arbitrary distinct payloads at every Secret tag). -/
-def ArgsNegRel (S : Tag → Prop) : (ps : List DataTy) → ArgTuple ps → ArgTuple ps → Prop
-  | [],            _,        _        => True
-  | [p],           a₁,       a₂       => Rel (fun _ x y => x = y) (NegBoxRelSet S) p.toRTy a₁ a₂
-  | p :: p2 :: ps, (a₁, r₁), (a₂, r₂) =>
-      Rel (fun _ x y => x = y) (NegBoxRelSet S) p.toRTy a₁ a₂ ∧ ArgsNegRel S (p2 :: ps) r₁ r₂
+    (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret) →
+    SemTy (fun _ => Unit) (paramsTupleRTy ps) → SemTy (fun _ => Unit) ret
+  | [],      v, ()      => v
+  | _ :: ps, f, (a, rs) => applyArgs ps (f a) rs
 
 /-- Project a named export's semantic value out of a module's evaluated export record. -/
 def projectExportSem (target : String) :
@@ -334,7 +359,7 @@ def projectExportSem (target : String) :
   | (k, s) :: rest, (v, r) =>
       if k == target then some ⟨s, v⟩ else projectExportSem target rest r
 
-private theorem projectExportSem_of_find? (target : String) :
+theorem projectExportSem_of_find? (target : String) :
     ∀ (es : List (String × ExportSig)) (recVal : SemTy (fun _ => Unit) (exportsToRTy es))
       (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
       (s : ExportSig),
@@ -358,21 +383,73 @@ private theorem projectExportSem_of_find? (target : String) :
         rw [ite_eq_left rfl]
         exact ⟨v', rfl, hRel.1⟩
 
-private theorem applyArgs_rel (S : Tag → Prop) {ret : RTy tsPrimSig} :
+theorem applyArgs_rel (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
+    {ret : RTy tsPrimSig} :
     ∀ (ps : List DataTy) {f₁ f₂ : SemTy (fun _ => Unit) (paramsToRTy ps ret)},
-      Rel (fun _ x y => x = y) (NegBoxRelSet S) (paramsToRTy ps ret) f₁ f₂ →
-      ∀ {args₁ args₂ : ArgTuple ps}, ArgsNegRel S ps args₁ args₂ →
-        Rel (fun _ x y => x = y) (NegBoxRelSet S) ret (applyArgs ps f₁ args₁) (applyArgs ps f₂ args₂)
-  | [],            _, _, hRel, (),        (),        _     => hRel () () rfl
-  | [_],           _, _, hRel, a₁,        a₂,        hArgs => hRel a₁ a₂ hArgs
-  | _ :: p2 :: ps, _, _, hRel, (a₁, _r₁), (a₂, _r₂), hArgs =>
-      applyArgs_rel S (p2 :: ps) (hRel a₁ a₂ hArgs.1) hArgs.2
+      Rel (fun _ x y => x = y) Rbox (paramsToRTy ps ret) f₁ f₂ →
+      ∀ {args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy ps)},
+        Rel (fun _ x y => x = y) Rbox (paramsTupleRTy ps) args₁ args₂ →
+        Rel (fun _ x y => x = y) Rbox ret (applyArgs ps f₁ args₁) (applyArgs ps f₂ args₂)
+  | [],      _, _, hRel, (),      (),      _     => hRel
+  | _ :: ps, _, _, hRel, (a₁, _), (a₂, _), hArgs => applyArgs_rel Rbox ps (hRel a₁ a₂ hArgs.1) hArgs.2
+
+/-- **Generic Per-Export Relational Theorem (`verifiedProject_export_fn_rel`)**:
+    For any box relation `Rbox`, whenever `p.eval root` is self-related under `Rbox`, any exported
+    function `exportName` of `root` (of any arity `0..N`) projects to a semantic function `f`
+    mapping `Rbox`-related argument tuples to `Rbox`-related outputs. -/
+theorem verifiedProject_export_fn_rel (p : VerifiedProject) (root : Fin p.numMods)
+    (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
+    (hModRel : Rel (fun _ x y => x = y) Rbox
+      (exportsToRTy (p.dag.impl root).surface.exports) (p.eval root) (p.eval root))
+    (exportName : String) (sig : FnSig)
+    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
+      some (exportName, .fn sig)) :
+    ∃ (f : SemTy (fun _ => Unit) sig.toRTy),
+      projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
+        some ⟨.fn sig, f⟩ ∧
+      ∀ (args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy sig.params)),
+        Rel (fun _ x y => x = y) Rbox (paramsTupleRTy sig.params) args₁ args₂ →
+        Rel (fun _ x y => x = y) Rbox sig.ret.toRTy
+          (applyArgs sig.params f args₁) (applyArgs sig.params f args₂) := by
+  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports (p.eval root)
+      Rbox (.fn sig) hExport hModRel with ⟨f, hProj, hfRel⟩
+  exact ⟨f, hProj, fun _ _ hArgs => applyArgs_rel Rbox sig.params hfRel hArgs⟩
+
+/-- **Per-Export Positive-Seal Soundness (`verifiedProject_export_fn_sound`)**:
+    Discharging `p.residualObls root` guarantees that any exported function `exportName` of `root`
+    preserves all tracked Positive Seal invariants (`PosBoxRelFamily` / `checkDataRel = true`)
+    from valid argument tuples to its return value. -/
+theorem verifiedProject_export_fn_sound (p : VerifiedProject) (root : Fin p.numMods)
+    (exportName : String) (sig : FnSig)
+    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
+      some (exportName, .fn sig)) :
+    Cert (MultiOwnerGate.holds (sig := tsPrimSig) (pol := p.pol) (ρ := fun _ => Unit)
+            p.ownerOf (declBrandPs p.decls))
+         (p.residualObls root)
+         (∃ (f : SemTy (fun _ => Unit) sig.toRTy),
+           projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
+             some ⟨.fn sig, f⟩ ∧
+           ∀ (args : SemTy (fun _ => Unit) (paramsTupleRTy sig.params)),
+             Rel (fun _ x y => x = y)
+               (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
+               (paramsTupleRTy sig.params) args args →
+             Rel (fun _ x y => x = y)
+               (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
+               sig.ret.toRTy (applyArgs sig.params f args) (applyArgs sig.params f args) ∧
+             checkDataRel p.decls sig.ret (applyArgs sig.params f args) = true) :=
+  ⟨fun hAll =>
+    let ⟨f, hProj, hfRel⟩ := verifiedProject_export_fn_rel p root
+      (PosBoxRelFamily (trackedPreds p.ownerOf (declBrandPs p.decls)))
+      ((verifiedProject_sound p root).sound hAll) exportName sig hExport
+    ⟨f, hProj, fun args hArgs =>
+      let hOut := hfRel args args hArgs
+      ⟨hOut, (checkDataRel_iff_rel p sig.ret _).mpr hOut⟩⟩⟩
 
 /-- **Per-Export Multi-Argument Non-Interference (`verifiedProject_export_fn_noninterference`)**:
     For EVERY `p : VerifiedProject`, EVERY module `root`, and EVERY exported function `exportName`
-    of `root` (of any arity `0..N`), `evalDAG` evaluates `root` and projects `exportName` to a
-    semantic function `f` such that for ANY two argument tuples `args₁, args₂` agreeing outside
-    unowned (Secret) tags (`ArgsNegRel p.isSecretTag sig.params args₁ args₂`):
+    of `root` (of any arity `0..N`), `projectExportSem` projects `exportName` from `p.eval root` to
+    a semantic function `f` such that for ANY two argument tuples `args₁, args₂` agreeing outside
+    unowned (Secret) tags (`Rel ... (NegBoxRelSet p.isSecretTag) (paramsTupleRTy sig.params)`):
     1. Outputs agree outside unowned (Secret) tags (`Rel ... (NegBoxRelSet p.isSecretTag)`).
     2. If `sig.ret` contains no unowned (Secret) tags (`sig.ret.toRTy.firstOrderBoxPred p.isOwnedTag = true`,
        Positive Seals like `AdminUser` allowed), outputs are strictly equal:
@@ -381,62 +458,19 @@ theorem verifiedProject_export_fn_noninterference (p : VerifiedProject) (root : 
     (exportName : String) (sig : FnSig)
     (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
       some (exportName, .fn sig)) :
-    ∃ (recVal : SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports))
-      (f : SemTy (fun _ => Unit) sig.toRTy),
-      evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
-        some ⟨exportsToRTy (p.dag.impl root).surface.exports, recVal⟩ ∧
-      projectExportSem exportName (p.dag.impl root).surface.exports recVal = some ⟨.fn sig, f⟩ ∧
-      (∀ args₁ args₂ : ArgTuple sig.params,
-        ArgsNegRel p.isSecretTag sig.params args₁ args₂ →
+    ∃ (f : SemTy (fun _ => Unit) sig.toRTy),
+      projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
+        some ⟨.fn sig, f⟩ ∧
+      (∀ args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy sig.params),
+        Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) (paramsTupleRTy sig.params) args₁ args₂ →
           Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) sig.ret.toRTy
             (applyArgs sig.params f args₁) (applyArgs sig.params f args₂)) ∧
       (sig.ret.toRTy.firstOrderBoxPred p.isOwnedTag = true →
-        ∀ args₁ args₂ : ArgTuple sig.params,
-          ArgsNegRel p.isSecretTag sig.params args₁ args₂ →
-            applyArgs sig.params f args₁ = applyArgs sig.params f args₂) := by
-  rcases verifiedProject_noninterference p root with ⟨v, hEval, hRel⟩
-  have hExpTy : (p.dag.impl root).base.expTy = exportsToRTy (p.dag.impl root).surface.exports :=
-    (p.dag.impl root).hExpTy
-  revert v hEval hRel
-  rw [hExpTy]
-  intro recVal hEval' hRel'
-  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports recVal
-      (NegBoxRelSet p.isSecretTag) (.fn sig) hExport hRel' with ⟨f, hProj, hfRel⟩
-  refine ⟨recVal, f, hEval', hProj, ?_, ?_⟩
-  · intro args₁ args₂ hArgs
-    exact applyArgs_rel p.isSecretTag sig.params hfRel hArgs
-  · intro hNoSec args₁ args₂ hArgs
-    exact verifiedProject_rel_eq_of_no_secret p hNoSec
-      (applyArgs_rel p.isSecretTag sig.params hfRel hArgs)
-
-mutual
-  /-- Every `BaseTy` value is self-related under `NegBoxRelSet` (equal public parts trivially relate). -/
-  theorem baseTy_negBox_refl (S : Tag → Prop) :
-      ∀ (b : BaseTy) (v : SemTy (fun _ => Unit) b.toRTy),
-        Rel (fun _ x y => x = y) (NegBoxRelSet S) b.toRTy v v
-    | .str,  _ => rfl
-    | .big,  _ => rfl
-    | .bool, _ => rfl
-    | .brand _ c, v => Or.inr (baseTy_negBox_refl S c v)
-    | .record fs, v => fields_negBox_refl S fs v
-
-  theorem fields_negBox_refl (S : Tag → Prop) :
-      ∀ (fs : List (String × Bool × BaseTy)) (v : SemTy (fun _ => Unit) (fieldsToRTy fs)),
-        Rel (fun _ x y => x = y) (NegBoxRelSet S) (fieldsToRTy fs) v v
-    | [], _ => rfl
-    | (_, opt, b) :: rest, (v, r) =>
-        ⟨optBase_negBox_refl S opt b v, fields_negBox_refl S rest r⟩
-
-  theorem optBase_negBox_refl (S : Tag → Prop) :
-      ∀ (opt : Bool) (b : BaseTy) (v : SemTy (fun _ => Unit) (optRTy opt b.toRTy)),
-        Rel (fun _ x y => x = y) (NegBoxRelSet S) (optRTy opt b.toRTy) v v
-    | false, b, v => baseTy_negBox_refl S b v
-    | true,  b, .inl x => baseTy_negBox_refl S b x
-    | true,  _, .inr _ => rfl
-end
-
-theorem dataTy_negBox_refl (S : Tag → Prop) (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
-    Rel (fun _ x y => x = y) (NegBoxRelSet S) d.toRTy v v :=
-  optBase_negBox_refl S d.opt d.base v
+        ∀ args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy sig.params),
+          Rel (fun _ x y => x = y) (NegBoxRelSet p.isSecretTag) (paramsTupleRTy sig.params) args₁ args₂ →
+            applyArgs sig.params f args₁ = applyArgs sig.params f args₂) :=
+  let ⟨f, hProj, hfRel⟩ := verifiedProject_export_fn_rel p root
+    (NegBoxRelSet p.isSecretTag) (verifiedProject_noninterference p root) exportName sig hExport
+  ⟨f, hProj, hfRel, fun hNoSec _ _ hArgs => verifiedProject_rel_eq_of_no_secret p hNoSec (hfRel _ _ hArgs)⟩
 
 end SoundTs

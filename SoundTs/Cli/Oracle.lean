@@ -5,7 +5,7 @@ import SoundTs.Model.Cert
   SoundTs/Cli/Oracle.lean
   ========================
   Differential test oracles (JS↔JSON test wire format):
-  - `evalProjectExport`: Term-seam oracle running `Residual.evalDAG` (uses `CheckedMod.hExpTy`).
+  - `evalProjectExport`: Term-seam oracle running `VerifiedProject.eval`.
   - `validateProjectBrand` / `validateProjectBoundary`: Value-seam oracles running `decodeDataVal`
     + `checkDataRel` (proved `↔ Rel` by `checkDataRel_iff_rel`).
 -/
@@ -102,21 +102,13 @@ end
 
 /-! ## 2. Term-Seam (`eval`) & Value-Seam (`validate`) Differential Oracles -/
 
-private def projectSemExport (target : String) :
-    (es : List (String × ExportSig)) → SemTy (fun _ => Unit) (exportsToRTy es) →
-    Except String (Σ s : ExportSig, SemTy (fun _ => Unit) s.toRTy)
-  | [], _ => .error s!"Export '{target}' not found."
-  | (k, s) :: rest, (v, r) =>
-      if k == target then .ok ⟨s, v⟩ else projectSemExport target rest r
-
 private def applySemFn (ret : DataTy) :
     (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret.toRTy) →
     List Json → Except String (SemTy (fun _ => Unit) ret.toRTy)
-  | [], f, [] => .ok (f ())
-  | [p], f, [argJ] => do return f (← decodeDataVal p argJ)
-  | p :: p2 :: ps, f, argJ :: rest => do
+  | [], v, [] => .ok v
+  | p :: ps, f, argJ :: rest => do
       let a ← decodeDataVal p argJ
-      applySemFn ret (p2 :: ps) (f a) rest
+      applySemFn ret ps (f a) rest
   | _, _, _ => .error "Argument count mismatch."
 
 def evalProjectExport (p : VerifiedProject) (rootMod exportName : String) (args : List Json) :
@@ -124,21 +116,15 @@ def evalProjectExport (p : VerifiedProject) (rootMod exportName : String) (args 
   let some i := (List.finRange p.numMods).find? (fun i => (p.dag.impl i).base.modName == rootMod)
     | .error s!"Sound module '{rootMod}' not found."
   let cm := p.dag.impl i
-  match evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) i with
-  | none => .error s!"DAG link evaluation failed at module '{rootMod}'."
-  | some ⟨τ, val⟩ =>
-      if hEq : τ = cm.base.expTy then
-        let recVal : SemTy (fun _ => Unit) (exportsToRTy cm.surface.exports) :=
-          (hEq.trans cm.hExpTy) ▸ val
-        let ⟨sig, expVal⟩ ← projectSemExport exportName cm.surface.exports recVal
-        match sig, expVal with
-        | .fn f, fnVal =>
-            let out ← applySemFn f.ret f.params fnVal args
-            .ok (encodeDataVal f.ret out)
-        | .val d, v =>
-            if args.isEmpty then .ok (encodeDataVal d v)
-            else .error s!"Export '{exportName}' is not a function."
-      else .error "Internal export type mismatch in evalDAG."
+  let some ⟨sig, expVal⟩ := projectExportSem exportName cm.surface.exports (p.eval i)
+    | .error s!"Export '{exportName}' not found."
+  match sig, expVal with
+  | .fn f, fnVal =>
+      let out ← applySemFn f.ret f.params fnVal args
+      .ok (encodeDataVal f.ret out)
+  | .val d, v =>
+      if args.isEmpty then .ok (encodeDataVal d v)
+      else .error s!"Export '{exportName}' is not a function."
 
 def validateProjectBrand (p : VerifiedProject) (brandTag : String) (valJ : Json) :
     Except String (Bool × String) := do

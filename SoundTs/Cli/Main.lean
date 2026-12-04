@@ -1,4 +1,6 @@
 import Lean.Data.Json
+import SoundTs.Ts.Cst
+import SoundTs.Frontend.Extract
 import SoundTs.Frontend.Elaborate
 import SoundTs.Cli.Manifest
 import SoundTs.Cli.Oracle
@@ -7,14 +9,25 @@ import SoundTs.Cli.Oracle
   SoundTs/Cli/Main.lean (`sound-ts-kernel` CLI Binary)
   =====================================================
   JSON-over-stdin/stdout kernel executing:
-  - `check`: `SoundTs.checkProject` + manifest report (`verifiedProject_sound`).
-  - `eval`: `SoundTs.evalProjectExport` (Term-seam oracle running `Residual.evalDAG`).
+  - `check`: `decodeTsProjectSnapshot` → `extractProject` → `checkProject` + manifest report (`verifiedProject_sound`).
+  - `eval`: `SoundTs.evalProjectExport` (Term-seam oracle running `VerifiedProject.eval`).
   - `validate`: `SoundTs.validateProjectBrand` (Value-seam oracle running `checkDataRel`).
   - `validateBoundary`: `SoundTs.validateProjectBoundary` (Value-seam oracle for `boundary` args).
 -/
 
-open Lean (Json toJson)
+open Lean (Json ToJson toJson)
 open SoundTs
+
+instance : ToJson Span where
+  toJson sp := Json.mkObj [("line", toJson sp.line), ("col", toJson sp.col)]
+
+instance : ToJson Diagnostic where
+  toJson d := Json.mkObj [
+    ("filePath", toJson d.filePath),
+    ("code",     toJson d.code),
+    ("message",  toJson d.message),
+    ("span",     toJson d.span)
+  ]
 
 private def getStrOpt (j : Json) (k : String) : String :=
   (j.getObjVal? k >>= Json.getStr?).toOption.getD ""
@@ -36,11 +49,11 @@ private def handleRequest (input : String) : Json :=
       | .error e =>
           Json.mkObj [("ok", Json.bool false), ("error", Json.str s!"Missing 'project': {e}")]
       | .ok projJ =>
-          match decodeRawProject projJ with
+          match decodeTsProjectSnapshot projJ with
           | .error e =>
-              Json.mkObj [("ok", Json.bool false), ("error", Json.str s!"RawProject decode error: {e}")]
-          | .ok proj =>
-              match checkProject proj with
+              Json.mkObj [("ok", Json.bool false), ("error", Json.str s!"TsProjectSnapshot decode error: {e}")]
+          | .ok snapshot =>
+              match extractProject snapshot >>= checkProject with
               | .error diags =>
                   Json.mkObj [("ok", Json.bool false), ("diagnostics", toJson diags)]
               | .ok verified =>

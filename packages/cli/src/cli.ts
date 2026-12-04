@@ -1,13 +1,23 @@
 #!/usr/bin/env node
 // SoundTS v0.1 CLI & Lean Kernel Bridge
-// Parses `*.sound.ts` files syntactically via `parser.ts` and delegates 100% of typechecking,
-// policy enforcement, residual gate extraction, eval, and value validation to `sound-ts-kernel`.
+// Snapshots `*.sound.ts` files syntactically via `snapshot.ts` and delegates 100% of CST extraction,
+// typechecking, policy enforcement, residual gate extraction, eval, and value validation to `sound-ts-kernel`.
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { collectSoundFiles, parseProjectFromFiles, parseSoundFile, type RawProject } from "./parser.ts";
+import {
+  snapshotFiles,
+  snapshotSource,
+  type TsCstNode,
+  type TsFileSnapshot,
+  type TsParseError,
+  type TsProjectSnapshot,
+  type TsSpan,
+} from "./snapshot.ts";
+
+export type { TsCstNode, TsFileSnapshot, TsParseError, TsProjectSnapshot, TsSpan };
 
 export interface Diagnostic {
   readonly filePath: string;
@@ -121,12 +131,12 @@ function invokeKernel<T>(payload: unknown, kernelBin?: string): T {
   return JSON.parse(res.stdout.trim()) as T;
 }
 
-export function runKernelCheck(project: RawProject, kernelBin?: string): KernelCheckResult {
+export function runKernelCheck(project: TsProjectSnapshot, kernelBin?: string): KernelCheckResult {
   return invokeKernel<KernelCheckResult>({ kind: "check", project }, kernelBin);
 }
 
 export function runKernelEval(
-  project: RawProject,
+  project: TsProjectSnapshot,
   rootMod: string,
   exportName: string,
   jsArgs: readonly unknown[] = [],
@@ -140,7 +150,7 @@ export function runKernelEval(
 }
 
 export function runKernelValidateBrand(
-  project: RawProject,
+  project: TsProjectSnapshot,
   brandTag: string,
   jsValue: unknown,
   kernelBin?: string,
@@ -152,7 +162,7 @@ export function runKernelValidateBrand(
 }
 
 export function runKernelValidateBoundary(
-  project: RawProject,
+  project: TsProjectSnapshot,
   rootMod: string,
   exportName: string,
   jsArgs: readonly unknown[],
@@ -164,20 +174,47 @@ export function runKernelValidateBoundary(
   );
 }
 
-export function parseSources(files: Readonly<Record<string, string>>): RawProject {
-  const rootDir = "/virtual-sound-ts";
-  const rawFiles = Object.entries(files)
+export function collectSoundFiles(targets: readonly string[]): string[] {
+  const out: string[] = [];
+  const walk = (p: string): void => {
+    const abs = path.resolve(p);
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith(".")) continue;
+        walk(path.join(abs, entry.name));
+      }
+    } else if (abs.endsWith(".sound.ts")) {
+      out.push(abs);
+    }
+  };
+  for (const t of targets) walk(t);
+  return out.sort();
+}
+
+export function snapshotProjectFromFiles(
+  rootDir: string,
+  absFiles: readonly string[],
+): TsProjectSnapshot {
+  return snapshotFiles(
+    rootDir,
+    absFiles.filter((f) => f.endsWith(".sound.ts")),
+  );
+}
+
+export function snapshotSources(files: Readonly<Record<string, string>>): TsProjectSnapshot {
+  const snapshots = Object.entries(files)
     .filter(([relPath]) => relPath.endsWith(".sound.ts"))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([relPath, code]) => parseSoundFile(rootDir, path.posix.join(rootDir, relPath), code));
-  return { files: rawFiles };
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([relPath, code]) => snapshotSource(relPath, code));
+  return { files: snapshots };
 }
 
 export function checkSources(
   files: Readonly<Record<string, string>>,
   kernelBin?: string,
 ): KernelCheckResult {
-  return runKernelCheck(parseSources(files), kernelBin);
+  return runKernelCheck(snapshotSources(files), kernelBin);
 }
 
 function main(argv: readonly string[]): number {
@@ -199,7 +236,7 @@ function main(argv: readonly string[]): number {
   }
   const firstTarget = path.resolve(targets[0]!);
   const rootDir = fs.statSync(firstTarget).isDirectory() ? firstTarget : path.dirname(firstTarget);
-  const res = runKernelCheck(parseProjectFromFiles(rootDir, collectSoundFiles(targets)));
+  const res = runKernelCheck(snapshotProjectFromFiles(rootDir, collectSoundFiles(targets)));
   if (asJson) {
     console.log(JSON.stringify(res, null, 2));
     return res.ok ? 0 : 1;

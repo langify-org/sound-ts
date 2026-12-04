@@ -1,0 +1,835 @@
+import SoundTs.Ts.Cst
+import SoundTs.Frontend.SafeIr
+
+/-!
+  SoundTs/Frontend/Extract.lean
+  ==============================
+  Pure, total, wildcard-free CST → `RawProject` extractor for SoundTS v0.1.
+
+  Imports ONLY `SoundTs.Ts.Cst` and `SoundTs.Frontend.SafeIr`.
+  ZERO `Residual.*`, ZERO `SoundTs.Model.*`, ZERO `Lean.Data.Json`, ZERO `IO`,
+  ZERO `partial def`, ZERO `sorry`.
+-/
+
+namespace SoundTs
+
+abbrev ExtractM (α : Type) := Except (List Diagnostic) α
+
+private def toSpan (sp : TsSpan) : Span :=
+  { line := sp.line, col := sp.col }
+
+private def fail {α : Type} (fp code msg : String) (sp : TsSpan := {}) : ExtractM α :=
+  .error [{ filePath := fp, code := code, message := msg, span := toSpan sp }]
+
+private def guardSyntax (cond : Bool) (fp msg : String) (sp : TsSpan := {}) : ExtractM Unit :=
+  if cond then pure () else fail fp "E_SYNTAX" msg sp
+
+/-! ### Pure POSIX Path Normalization & Import Resolution -/
+
+private def normalizeSegsAux (isAbs : Bool) : List String → List String → List String
+  | [], acc => acc.reverse
+  | "" :: rest, acc | "." :: rest, acc => normalizeSegsAux isAbs rest acc
+  | ".." :: rest, acc =>
+      match acc with
+      | top :: tl =>
+          if top != ".." then normalizeSegsAux isAbs rest tl
+          else normalizeSegsAux isAbs rest (".." :: acc)
+      | [] =>
+          if isAbs then normalizeSegsAux isAbs rest []
+          else normalizeSegsAux isAbs rest [".."]
+  | seg :: rest, acc => normalizeSegsAux isAbs rest (seg :: acc)
+
+def normalizePosixPath (p : String) : String :=
+  let s := p.map (fun c => if c == '\\' then '/' else c)
+  let isAbs := s.startsWith "/"
+  let joined := String.intercalate "/" (normalizeSegsAux isAbs (s.splitOn "/") [])
+  if isAbs then "/" ++ joined else joined
+
+private def stripSuffix (s suf : String) : String :=
+  if s.endsWith suf then
+    let cs := s.toList
+    String.ofList (cs.take (cs.length - suf.toList.length))
+  else s
+
+private def stripSoundExt (p : String) : String :=
+  if p.endsWith ".sound.ts" then stripSuffix p ".sound.ts"
+  else if p.endsWith ".ts" then stripSuffix p ".ts"
+  else p
+
+def normalizeModName (filePath : String) : String :=
+  stripSoundExt (normalizePosixPath filePath)
+
+private def dirnamePosix (p : String) : String :=
+  let norm := normalizePosixPath p
+  let isAbs := norm.startsWith "/"
+  let parent := ((norm.splitOn "/").filter (fun s => !s.isEmpty)).dropLast
+  if isAbs then
+    if parent.isEmpty then "/" else "/" ++ String.intercalate "/" parent
+  else
+    String.intercalate "/" parent
+
+def resolveImportTarget (fromFile spec : String) : String × String :=
+  if spec == "sound-ts" then
+    ("sound-ts", "sound-ts")
+  else if spec.startsWith "./" || spec.startsWith "../" then
+    let dir := dirnamePosix fromFile
+    let joined :=
+      if dir.isEmpty then spec
+      else if dir == "/" then "/" ++ spec
+      else dir ++ "/" ++ spec
+    let resolved := normalizePosixPath joined
+    if resolved.endsWith ".sound.ts" && !spec.endsWith "/" then
+      ("sound-file", stripSoundExt resolved)
+    else
+      ("other", spec)
+  else
+    ("other", spec)
+
+/-! ### Low-Level CST Helpers (Total with `sizeOf` Bounds) -/
+
+private def isTok (kind raw : String) : TsCstNode → Bool
+  | .leaf k _ r none false => k == kind && r == raw
+  | _ => false
+
+private def isIdentRaw (name : String) : TsCstNode → Bool
+  | .leaf "Identifier" _ r none false => r == name
+  | _ => false
+
+private def isReadonlyModList : TsCstNode → Bool
+  | .branch "SyntaxList" _ [m] => isTok "ReadonlyKeyword" "readonly" m
+  | _ => false
+
+private def unwrapParens : (n : TsCstNode) → { m : TsCstNode // sizeOf m ≤ sizeOf n }
+  | .branch k sp [l, inner, r] =>
+      if k == "ParenthesizedExpression" && isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r then
+        let ⟨m, hm⟩ := unwrapParens inner
+        ⟨m, by simp; omega⟩
+      else ⟨.branch k sp [l, inner, r], Nat.le_refl _⟩
+  | n => ⟨n, Nat.le_refl _⟩
+
+private def expectSyntaxList (fp : String) (n : TsCstNode) (ctx : String) :
+    ExtractM { cs : List TsCstNode // sizeOf cs ≤ sizeOf n } :=
+  match n with
+  | .branch k sp cs => do
+      guardSyntax (k == "SyntaxList") fp s!"{ctx}: expected SyntaxList, got '{k}'." sp
+      pure ⟨cs, by simp⟩
+  | .leaf k sp raw cooked? ill => do
+      guardSyntax (k == "SyntaxList" && raw.isEmpty && cooked?.isNone && !ill)
+        fp s!"{ctx}: expected SyntaxList, got '{k}'." sp
+      pure ⟨[], by simp⟩
+
+private def parseCommaItems (fp : String) (allowTrailing : Bool) :
+    (cs : List TsCstNode) → ExtractM { xs : List TsCstNode // sizeOf xs ≤ sizeOf cs }
+  | [] => pure ⟨[], Nat.le_refl _⟩
+  | [x] => do
+      guardSyntax (x.kind != "CommaToken") fp "Unexpected comma." x.span
+      pure ⟨[x], Nat.le_refl _⟩
+  | [x, sep] => do
+      guardSyntax (x.kind != "CommaToken") fp "Unexpected comma." x.span
+      guardSyntax (isTok "CommaToken" "," sep) fp s!"Expected ',' separator, got '{sep.kind}'." sep.span
+      guardSyntax allowTrailing fp "Trailing comma is not allowed here." sep.span
+      pure ⟨[x], by simp⟩
+  | x :: sep :: rest => do
+      guardSyntax (x.kind != "CommaToken") fp "Unexpected comma." x.span
+      guardSyntax (isTok "CommaToken" "," sep) fp s!"Expected ',' separator, got '{sep.kind}'." sep.span
+      let ⟨ys, hy⟩ ← parseCommaItems fp allowTrailing rest
+      pure ⟨x :: ys, by simp; omega⟩
+
+private def splitCommaList (fp : String) (allowTrailing : Bool) (n : TsCstNode) (ctx : String) :
+    ExtractM { xs : List TsCstNode // sizeOf xs ≤ sizeOf n } := do
+  let ⟨cs, hc⟩ ← expectSyntaxList fp n ctx
+  let ⟨xs, hx⟩ ← parseCommaItems fp allowTrailing cs
+  pure ⟨xs, Nat.le_trans hx hc⟩
+
+private def parseBarItems (fp : String) :
+    (cs : List TsCstNode) → ExtractM { xs : List TsCstNode // sizeOf xs ≤ sizeOf cs }
+  | [] => fail fp "E_SYNTAX" "Empty union type." {}
+  | [x] => do
+      guardSyntax (x.kind != "BarToken") fp "Unexpected '|' in union type." x.span
+      pure ⟨[x], Nat.le_refl _⟩
+  | x :: sep :: rest => do
+      guardSyntax (x.kind != "BarToken") fp "Unexpected '|' in union type." x.span
+      guardSyntax (isTok "BarToken" "|" sep) fp s!"Expected '|' in union type, got '{sep.kind}'." sep.span
+      let ⟨ys, hy⟩ ← parseBarItems fp rest
+      pure ⟨x :: ys, by simp; omega⟩
+
+private def stripOptSemi (cs : List TsCstNode) : List TsCstNode :=
+  match cs.reverse with
+  | tok :: revRest => if isTok "SemicolonToken" ";" tok then revRest.reverse else cs
+  | [] => []
+
+private def splitExportMod (fp : String) (cs : List TsCstNode) : ExtractM (Bool × List TsCstNode) :=
+  match cs with
+  | (.branch "SyntaxList" sp [m]) :: rest => do
+      guardSyntax (isTok "ExportKeyword" "export" m)
+        fp "Only a single 'export' modifier is allowed on top-level declarations." sp
+      pure (true, rest)
+  | (.branch "SyntaxList" sp _) :: _ =>
+      fail fp "E_SYNTAX" "Only a single 'export' modifier is allowed on top-level declarations." sp
+  | (.leaf "SyntaxList" sp _ _ _) :: _ =>
+      fail fp "E_SYNTAX" "Unexpected empty modifier list." sp
+  | rest => pure (false, rest)
+
+private def expectIdent (fp : String) (n : TsCstNode) (ctx : String) : ExtractM String :=
+  match n with
+  | .leaf "Identifier" sp raw none false => do
+      guardSyntax (!raw.isEmpty && !raw.contains '\\')
+        fp s!"{ctx}: unicode-escaped or empty identifier '{raw}' is not allowed." sp
+      pure raw
+  | other =>
+      fail fp "E_SYNTAX" s!"{ctx}: expected plain identifier, got '{other.kind}'." other.span
+
+private def expectStringLit (fp : String) (n : TsCstNode) (ctx : String) : ExtractM String :=
+  match n with
+  | .leaf "StringLiteral" _ _ (some cooked) false => pure cooked
+  | other =>
+      fail fp "E_SYNTAX" s!"{ctx}: expected well-formed string literal, got '{other.kind}'." other.span
+
+private def expectPropKey (fp : String) (n : TsCstNode) (ctx : String) : ExtractM String :=
+  match n with
+  | .leaf "Identifier" _ _ none false => expectIdent fp n ctx
+  | .leaf "StringLiteral" _ _ (some cooked) false => pure cooked
+  | .leaf "NoSubstitutionTemplateLiteral" _ _ (some cooked) false => pure cooked
+  | other =>
+      fail fp "E_SYNTAX" s!"{ctx}: expected static identifier or string key, got '{other.kind}'." other.span
+
+private def isAsciiDigit (c : Char) : Bool :=
+  '0' ≤ c && c ≤ '9'
+
+private def hasAdjacentUnderscore : List Char → Bool
+  | '_' :: '_' :: _ => true
+  | _ :: rest => hasAdjacentUnderscore rest
+  | [] => false
+
+private def parseDecimalBigInt (fp raw : String) (sp : TsSpan) : ExtractM Int := do
+  match raw.toList.reverse with
+  | 'n' :: revBody =>
+      let body := revBody.reverse
+      guardSyntax (!body.isEmpty) fp s!"Invalid bigint literal '{raw}'." sp
+      guardSyntax (body.head? != some '_' && body.getLast? != some '_' && !hasAdjacentUnderscore body)
+        fp s!"Invalid numeric separator in bigint literal '{raw}'." sp
+      guardSyntax (body.all fun c => isAsciiDigit c || c == '_')
+        fp s!"Non-decimal bigint literal '{raw}' is not supported in v0.1." sp
+      let digits := body.filter isAsciiDigit
+      guardSyntax (!digits.isEmpty && !(digits.length > 1 && digits.head? == some '0'))
+        fp s!"Invalid decimal bigint literal '{raw}'." sp
+      pure (Int.ofNat (digits.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0))
+  | _ => fail fp "E_SYNTAX" s!"Invalid bigint literal '{raw}'." sp
+
+/-! ### 1. Type Extraction (`TsCstNode → RawType`) -/
+
+mutual
+  private def extractType (fp : String) (n : TsCstNode) : ExtractM RawType :=
+    match n with
+    | .leaf k sp raw none false =>
+        match k, raw with
+        | "StringKeyword", "string"       => pure (.prim "string")
+        | "BigIntKeyword", "bigint"       => pure (.prim "bigint")
+        | "BooleanKeyword", "boolean"     => pure (.prim "boolean")
+        | "UndefinedKeyword", "undefined" => pure (.prim "undefined")
+        | _, _ => fail fp "E_SYNTAX" s!"Unsupported type syntax ({k})." sp
+    | .branch k sp cs =>
+        match k, cs with
+        | "ParenthesizedType", [l, inner, r] => do
+            guardSyntax (isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r)
+              fp "Malformed parenthesized type." sp
+            extractType fp inner
+        | "TypeReference", [ident] => do
+            pure (.ref (← expectIdent fp ident "Type reference"))
+        | "TypeReference", [fnIdent, lt, argsNode, gt] => do
+            guardSyntax (isIdentRaw "Infer" fnIdent && isTok "LessThanToken" "<" lt && isTok "GreaterThanToken" ">" gt)
+              fp "Generic type references are not supported in v0.1." sp
+            match argsNode with
+            | .branch "SyntaxList" _ [.branch "TypeQuery" _ [toKw, target]] => do
+                guardSyntax (isTok "TypeOfKeyword" "typeof" toKw)
+                  fp "Infer<...> requires 'Infer<typeof BrandName>'." sp
+                pure (.ref (← expectIdent fp target "Infer<typeof ...>"))
+            | _ => fail fp "E_SYNTAX" "Infer<...> requires 'Infer<typeof BrandName>'." sp
+        | "TypeLiteral", [l, membersNode, r] => do
+            guardSyntax (isTok "OpenBraceToken" "{" l && isTok "CloseBraceToken" "}" r)
+              fp "Malformed record type literal." sp
+            let ⟨members, _⟩ ← expectSyntaxList fp membersNode "TypeLiteral"
+            pure (.record (← extractTypeFields fp members))
+        | "UnionType", [unionListNode] => do
+            let ⟨ucs, _⟩ ← expectSyntaxList fp unionListNode "UnionType"
+            let ⟨body, _⟩ : { b : List TsCstNode // sizeOf b ≤ sizeOf ucs } :=
+              match ucs with
+              | bar :: rest => if isTok "BarToken" "|" bar then ⟨rest, by simp⟩ else ⟨bar :: rest, Nat.le_refl _⟩
+              | [] => ⟨[], Nat.le_refl _⟩
+            let ⟨members, _⟩ ← parseBarItems fp body
+            pure (.union (← extractTypeList fp members))
+        | _, _ => fail fp "E_SYNTAX" s!"Unsupported type syntax ({k})." sp
+    | other =>
+        fail fp "E_SYNTAX" s!"Unsupported type syntax ({other.kind})." other.span
+  termination_by sizeOf n
+
+  private def extractTypeList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawType)
+    | [] => pure []
+    | t :: rest => do pure ((← extractType fp t) :: (← extractTypeList fp rest))
+  termination_by ns => sizeOf ns
+
+  private def extractTypeFields (fp : String) :
+      (ns : List TsCstNode) → ExtractM (List (String × RawType))
+    | [] => pure []
+    | m :: rest => do
+        let field ← match m with
+          | .branch "PropertySignature" msp [mods, keyNode, col, tyNode] => do
+              guardSyntax (isReadonlyModList mods && isTok "ColonToken" ":" col)
+                fp "Record types only allow required 'readonly key: Type' property signatures." msp
+              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode)
+          | .branch "PropertySignature" msp [mods, keyNode, col, tyNode, term] => do
+              guardSyntax (isReadonlyModList mods && isTok "ColonToken" ":" col &&
+                (isTok "SemicolonToken" ";" term || isTok "CommaToken" "," term))
+                fp "Record types only allow required 'readonly key: Type' property signatures." msp
+              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode)
+          | other =>
+              fail fp "E_SYNTAX"
+                "Record types only allow required 'readonly key: Type' property signatures." other.span
+        pure (field :: (← extractTypeFields fp rest))
+  termination_by ns => sizeOf ns
+end
+
+/-! ### 2. Shape Extraction (`TsCstNode → RawShape`) -/
+
+private def matchShapeMember? : TsCstNode → Option String
+  | .branch "PropertyAccessExpression" _ [obj, dot, .leaf "Identifier" _ name none false] =>
+      if isIdentRaw "Shape" obj && isTok "DotToken" "." dot && !name.isEmpty && !name.contains '\\' then
+        some name
+      else none
+  | _ => none
+
+mutual
+  private def extractShape (fp : String) (n : TsCstNode) : ExtractM RawShape :=
+    match n with
+    | .branch k sp cs =>
+        match k, cs with
+        | "ParenthesizedExpression", [l, inner, r] => do
+            guardSyntax (isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r)
+              fp "Malformed parenthesized Shape expression." sp
+            extractShape fp inner
+        | "PropertyAccessExpression", _ =>
+            match matchShapeMember? (.branch k sp cs) with
+            | some "str"  => pure (.prim "string")
+            | some "big"  => pure (.prim "bigint")
+            | some "bool" => pure (.prim "boolean")
+            | some other  => fail fp "E_SYNTAX" s!"Unsupported Shape primitive 'Shape.{other}'." sp
+            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+        | "CallExpression", [callee, lp, argsNode, rp] => do
+            guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+            let some method := matchShapeMember? callee
+              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+            let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
+            match hArgs : args with
+            | [a] =>
+                have hlt : sizeOf a < sizeOf args := by rw [hArgs]; simp; omega
+                match method with
+                | "opt"    => pure (.opt (← extractShape fp a))
+                | "brand"  => pure (.brand (← expectIdent fp (unwrapParens a).1 "Shape.brand"))
+                | "secret" => pure (.secret (← expectIdent fp (unwrapParens a).1 "Shape.secret"))
+                | "record" =>
+                    let ⟨a', ha'⟩ := unwrapParens a
+                    match hA' : a' with
+                    | .branch "ObjectLiteralExpression" _ [lb, propsNode, rb] => do
+                        guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                          fp "Shape.record(...) requires an object literal." sp
+                        let ⟨props, hp⟩ ← splitCommaList fp true propsNode "Shape.record"
+                        have : sizeOf props < sizeOf argsNode := by
+                          have h1 : sizeOf propsNode < sizeOf a' := by rw [hA']; simp; omega
+                          omega
+                        pure (.record (← extractShapeFields fp props))
+                    | other => fail fp "E_SYNTAX" "Shape.record(...) requires an object literal." other.span
+                | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
+            | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
+        | _, _ =>
+            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." sp
+    | other =>
+        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/brand/secret/record)." other.span
+  termination_by sizeOf n
+
+  private def extractShapeFields (fp : String) :
+      (ns : List TsCstNode) → ExtractM (List (String × RawShape))
+    | [] => pure []
+    | prop :: rest => do
+        let field ← match prop with
+          | .branch "PropertyAssignment" psp [keyNode, col, valNode] => do
+              guardSyntax (isTok "ColonToken" ":" col)
+                fp "Shape.record(...) only allows plain 'key: shape' fields." psp
+              pure (← expectPropKey fp keyNode "Shape.record", ← extractShape fp valNode)
+          | other =>
+              fail fp "E_SYNTAX" "Shape.record(...) only allows plain 'key: shape' fields." other.span
+        pure (field :: (← extractShapeFields fp rest))
+  termination_by ns => sizeOf ns
+end
+
+/-! ### 3. Expression Extraction (`TsCstNode → RawExpr`) -/
+
+private def binOpOfToken : TsCstNode → Option String
+  | .leaf k _ r none false =>
+      match k, r with
+      | "AmpersandAmpersandToken", "&&"       => some "&&"
+      | "BarBarToken", "||"                   => some "||"
+      | "PlusToken", "+"                      => some "+"
+      | "MinusToken", "-"                     => some "-"
+      | "AsteriskToken", "*"                  => some "*"
+      | "LessThanToken", "<"                  => some "<"
+      | "LessThanEqualsToken", "<="           => some "<="
+      | "GreaterThanToken", ">"               => some ">"
+      | "GreaterThanEqualsToken", ">="        => some ">="
+      | "EqualsEqualsEqualsToken", "==="      => some "==="
+      | "ExclamationEqualsEqualsToken", "!==" => some "!=="
+      | _, _ => none
+  | _ => none
+
+mutual
+  private def extractExpr (fp : String) (n : TsCstNode) : ExtractM RawExpr :=
+    match n with
+    | .leaf k sp raw cooked? ill => do
+        guardSyntax (!ill) fp s!"Ill-formed token ({k})." sp
+        match k, cooked? with
+        | "StringLiteral", some s | "NoSubstitutionTemplateLiteral", some s =>
+            pure (.strLit s (toSpan sp))
+        | "BigIntLiteral", none =>
+            pure (.bigLit (← parseDecimalBigInt fp raw sp) (toSpan sp))
+        | "TrueKeyword", none => do
+            guardSyntax (raw == "true") fp "Malformed boolean literal." sp
+            pure (.boolLit true (toSpan sp))
+        | "FalseKeyword", none => do
+            guardSyntax (raw == "false") fp "Malformed boolean literal." sp
+            pure (.boolLit false (toSpan sp))
+        | "Identifier", none => do
+            let name ← expectIdent fp (.leaf k sp raw none false) "Expression"
+            pure (if name == "undefined" then .undefLit (toSpan sp) else .var name (toSpan sp))
+        | _, _ => fail fp "E_SYNTAX" s!"Unsupported expression ({k})." sp
+    | .branch k sp cs =>
+        match k, cs with
+        | "ParenthesizedExpression", [l, inner, r] => do
+            guardSyntax (isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r)
+              fp "Malformed parenthesized expression." sp
+            extractExpr fp inner
+        | "PrefixUnaryExpression", [opNode, operand] =>
+            if isTok "ExclamationToken" "!" opNode then do
+              pure (.un "!" (← extractExpr fp operand) (toSpan sp))
+            else if isTok "MinusToken" "-" opNode then do
+              pure (.un "-" (← extractExpr fp operand) (toSpan sp))
+            else fail fp "E_SYNTAX" s!"Unsupported unary operator ({opNode.kind})." sp
+        | "BinaryExpression", [lhs, opNode, rhs] =>
+            match binOpOfToken opNode with
+            | some op => do pure (.bin op (← extractExpr fp lhs) (← extractExpr fp rhs) (toSpan sp))
+            | none => fail fp "E_SYNTAX" s!"Unsupported binary operator ({opNode.kind})." sp
+        | "ObjectLiteralExpression", [lb, propsNode, rb] => do
+            guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+              fp "Malformed object literal." sp
+            let ⟨props, _⟩ ← splitCommaList fp true propsNode "ObjectLiteralExpression"
+            pure (.obj (← extractObjFields fp props) (toSpan sp))
+        | "PropertyAccessExpression", [target, dot, propNode] => do
+            guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
+            let field ← expectIdent fp propNode "Property access"
+            pure (.prop (← extractExpr fp target) field (toSpan sp))
+        | "ConditionalExpression", [cond, q, thn, col, els] => do
+            guardSyntax (isTok "QuestionToken" "?" q && isTok "ColonToken" ":" col)
+              fp "Malformed conditional expression." sp
+            pure (.ite (← extractExpr fp cond) (← extractExpr fp thn) (← extractExpr fp els) (toSpan sp))
+        | "CallExpression", [calleeRaw, lp, argsNode, rp] => do
+            guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+              fp "Optional or generic calls are not supported in v0.1." sp
+            let ⟨argsNodes, ha⟩ ← splitCommaList fp true argsNode "CallExpression"
+            let callee := (unwrapParens calleeRaw).1
+            match callee with
+            | .branch "PropertyAccessExpression" _ [objNode, dot, methNode] => do
+                guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
+                let bName ← expectIdent fp objNode "Method receiver"
+                let meth ← expectIdent fp methNode "Method name"
+                match hA : argsNodes with
+                | [argNode] =>
+                    have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                    have : sizeOf argNode < sizeOf argsNode := by omega
+                    if meth == "trySeal" then pure (.trySeal bName (← extractExpr fp argNode) (toSpan sp))
+                    else if meth == "seal" then pure (.seal bName (← extractExpr fp argNode) (toSpan sp))
+                    else fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+            | .leaf "Identifier" _ _ none false => do
+                let fnName ← expectIdent fp callee "Call target"
+                pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
+            | _ => fail fp "E_SYNTAX" "Only direct calls to named functions or Brand.trySeal/seal are supported." sp
+        | "CallExpression", _ =>
+            fail fp "E_SYNTAX" "Optional or generic calls are not supported in v0.1." sp
+        | _, _ => fail fp "E_SYNTAX" s!"Unsupported expression ({k})." sp
+  termination_by sizeOf n
+
+  private def extractExprList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawExpr)
+    | [] => pure []
+    | e :: rest => do pure ((← extractExpr fp e) :: (← extractExprList fp rest))
+  termination_by ns => sizeOf ns
+
+  private def extractObjFields (fp : String) :
+      (ns : List TsCstNode) → ExtractM (List (String × RawExpr))
+    | [] => pure []
+    | prop :: rest => do
+        let field ← match prop with
+          | .branch "PropertyAssignment" psp [keyNode, col, valNode] => do
+              guardSyntax (isTok "ColonToken" ":" col) fp "Malformed object property assignment." psp
+              pure (← expectPropKey fp keyNode "Object property", ← extractExpr fp valNode)
+          | .branch "ShorthandPropertyAssignment" psp [identNode] => do
+              let name ← expectIdent fp identNode "Shorthand property"
+              pure (name, .var name (toSpan psp))
+          | other =>
+              fail fp "E_SYNTAX"
+                "Object spreads, getters, methods, and computed keys are not supported." other.span
+        pure (field :: (← extractObjFields fp rest))
+  termination_by ns => sizeOf ns
+end
+
+/-! ### 4. Statements, Blocks, Parameters & Arrow Functions -/
+
+mutual
+  private def extractBlock (fp : String) (n : TsCstNode) : ExtractM (List RawStmt) :=
+    match n with
+    | .branch "Block" sp [lb, stmtsNode, rb] => do
+        guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+          fp "Malformed block statement." sp
+        let ⟨stmts, _⟩ ← expectSyntaxList fp stmtsNode "Block"
+        extractStmtList fp stmts
+    | other =>
+        fail fp "E_SYNTAX" ("Expected block '{ ... }', got '" ++ other.kind ++ "'.") other.span
+  termination_by sizeOf n
+
+  private def extractStmtList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawStmt)
+    | [] => pure []
+    | st :: rest => do pure ((← extractStmt fp st) :: (← extractStmtList fp rest))
+  termination_by ns => sizeOf ns
+
+  private def extractStmt (fp : String) (st : TsCstNode) : ExtractM RawStmt :=
+    match st with
+    | .branch k sp cs =>
+        match k, cs with
+        | "VariableStatement", _ =>
+            match stripOptSemi cs with
+            | [.branch "VariableDeclarationList" _
+                [kw, .branch "SyntaxList" _ [.branch "VariableDeclaration" _ dcs]]] => do
+                guardSyntax (isTok "ConstKeyword" "const" kw)
+                  fp "Only single unmodified 'const' bindings are supported." sp
+                match dcs with
+                | [nameNode, eq, initNode] => do
+                    guardSyntax (isTok "EqualsToken" "=" eq)
+                      fp "'const' requires a plain identifier and initializer." sp
+                    pure (.constDecl (← expectIdent fp nameNode "const declaration") none
+                      (← extractExpr fp initNode) (toSpan sp))
+                | [nameNode, col, tyNode, eq, initNode] => do
+                    guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
+                      fp "'const' requires a plain identifier and initializer." sp
+                    pure (.constDecl (← expectIdent fp nameNode "const declaration")
+                      (some (← extractType fp tyNode)) (← extractExpr fp initNode) (toSpan sp))
+                | _ => fail fp "E_SYNTAX" "'const' requires a plain identifier and initializer." sp
+            | _ => fail fp "E_SYNTAX" "Only single unmodified 'const' bindings are supported." sp
+        | "IfStatement", [ifKw, lp, condNode, rp, thnNode] => do
+            guardSyntax (isTok "IfKeyword" "if" ifKw && isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+              fp "Malformed 'if' statement." sp
+            pure (.ifStmt (← extractExpr fp condNode) (← extractBlock fp thnNode) [] (toSpan sp))
+        | "IfStatement", [ifKw, lp, condNode, rp, thnNode, elseKw, elsNode] => do
+            guardSyntax (isTok "IfKeyword" "if" ifKw && isTok "OpenParenToken" "(" lp &&
+              isTok "CloseParenToken" ")" rp && isTok "ElseKeyword" "else" elseKw)
+              fp "Malformed 'if/else' statement." sp
+            let cond ← extractExpr fp condNode
+            let thn ← extractBlock fp thnNode
+            let els ←
+              if elsNode.kind == "Block" then extractBlock fp elsNode
+              else if elsNode.kind == "IfStatement" then do pure [← extractStmt fp elsNode]
+              else fail fp "E_SYNTAX" "'else' body must be a block or 'else if'." elsNode.span
+            pure (.ifStmt cond thn els (toSpan sp))
+        | "ReturnStatement", _ =>
+            match stripOptSemi cs with
+            | [retKw, exprNode] => do
+                guardSyntax (isTok "ReturnKeyword" "return" retKw) fp "Malformed return statement." sp
+                pure (.ret (← extractExpr fp exprNode) (toSpan sp))
+            | [retKw] => do
+                guardSyntax (isTok "ReturnKeyword" "return" retKw) fp "Malformed return statement." sp
+                fail fp "E_SYNTAX" "Bare 'return;' is not allowed; return a value." sp
+            | _ => fail fp "E_SYNTAX" "Malformed return statement." sp
+        | _, _ => fail fp "E_SYNTAX" s!"Unsupported statement ({k})." sp
+    | other =>
+        fail fp "E_SYNTAX" s!"Unsupported statement ({other.kind})." other.span
+  termination_by sizeOf st
+end
+
+private def extractConciseBody (fp : String) (body : TsCstNode) : ExtractM (List RawStmt) :=
+  if body.kind == "Block" then extractBlock fp body
+  else do pure [.ret (← extractExpr fp body) (toSpan body.span)]
+
+private def extractParam (fp : String) (requireType : Bool) (label : String) (p : TsCstNode) :
+    ExtractM (String × Option RawType) :=
+  let badParamMsg := s!"{label}: parameters must be plain required non-'this' identifiers (no '?', '...', defaults, or modifiers)."
+  match p with
+  | .branch "Parameter" sp [identNode] => do
+      let name ← expectIdent fp identNode s!"{label} parameter"
+      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
+      guardSyntax (!requireType) fp s!"{label}: parameter '{name}' requires an explicit type annotation." sp
+      pure (name, none)
+  | .branch "Parameter" sp [identNode, col, tyNode] => do
+      guardSyntax (isTok "ColonToken" ":" col) fp badParamMsg sp
+      let name ← expectIdent fp identNode s!"{label} parameter"
+      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
+      pure (name, some (← extractType fp tyNode))
+  | other => fail fp "E_SYNTAX" badParamMsg other.span
+
+private def extractArrow (fp label : String) (n : TsCstNode) :
+    ExtractM (List (String × Option RawType) × Option RawType × List RawStmt) :=
+  match n with
+  | .branch "ArrowFunction" sp [paramsNode, arrow, bodyNode] => do
+      guardSyntax (isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
+      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+      pure (← pNodes.mapM (extractParam fp false label), none, ← extractConciseBody fp bodyNode)
+  | .branch "ArrowFunction" sp [lp, paramsNode, rp, arrow, bodyNode] => do
+      guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
+        isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
+      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+      pure (← pNodes.mapM (extractParam fp false label), none, ← extractConciseBody fp bodyNode)
+  | .branch "ArrowFunction" sp [lp, paramsNode, rp, col, retTyNode, arrow, bodyNode] => do
+      guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
+        isTok "ColonToken" ":" col && isTok "EqualsGreaterThanToken" "=>" arrow)
+        fp s!"{label}: malformed arrow function." sp
+      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+      pure (← pNodes.mapM (extractParam fp false label), some (← extractType fp retTyNode),
+        ← extractConciseBody fp bodyNode)
+  | other =>
+      fail fp "E_SYNTAX"
+        s!"{label}: expected non-async, non-generic arrow function, got '{other.kind}'." other.span
+
+/-! ### 5. Top-Level Imports & Declarations -/
+
+private def extractImportSpecifier (fp : String) (clauseTypeOnly : Bool) (n : TsCstNode) :
+    ExtractM (Bool × RawImportName) :=
+  match n with
+  | .branch "ImportSpecifier" _ [ident] => do
+      let name ← expectIdent fp ident "Import specifier"
+      pure (false, { imported := name, localName := name })
+  | .branch "ImportSpecifier" sp [impNode, asKw, locNode] => do
+      guardSyntax (isTok "AsKeyword" "as" asKw) fp "Malformed import specifier." sp
+      pure (false, { imported := ← expectIdent fp impNode "Import specifier",
+                     localName := ← expectIdent fp locNode "Import alias" })
+  | .branch "ImportSpecifier" sp [typeKw, ident] => do
+      guardSyntax (isTok "TypeKeyword" "type" typeKw) fp "Malformed import specifier." sp
+      guardSyntax (!clauseTypeOnly) fp "Redundant 'type' modifier inside 'import type'." sp
+      let name ← expectIdent fp ident "Type import specifier"
+      pure (true, { imported := name, localName := name })
+  | .branch "ImportSpecifier" sp [typeKw, impNode, asKw, locNode] => do
+      guardSyntax (isTok "TypeKeyword" "type" typeKw && isTok "AsKeyword" "as" asKw)
+        fp "Malformed import specifier." sp
+      guardSyntax (!clauseTypeOnly) fp "Redundant 'type' modifier inside 'import type'." sp
+      pure (true, { imported := ← expectIdent fp impNode "Type import specifier",
+                    localName := ← expectIdent fp locNode "Type import alias" })
+  | other => fail fp "E_SYNTAX" s!"Unsupported import specifier ({other.kind})." other.span
+
+private def extractNamedImports (fp spec resolvedMod kind : String) (sp : TsSpan)
+    (clauseTypeOnly : Bool) (specsNode : TsCstNode) : ExtractM (List RawImport) := do
+  let ⟨specNodes, _⟩ ← splitCommaList fp true specsNode "NamedImports"
+  guardSyntax (!specNodes.isEmpty) fp "Empty import specifier list 'import {}' is not allowed." sp
+  let items ← specNodes.mapM (extractImportSpecifier fp clauseTypeOnly)
+  if clauseTypeOnly then
+    pure [{ specifier := spec, resolvedMod, kind, names := items.map (·.2),
+            typeOnly := true, isNamespace := false, span := toSpan sp }]
+  else
+    let valueNames := (items.filter (fun p => !p.1)).map (·.2)
+    let typeNames := (items.filter (fun p => p.1)).map (·.2)
+    guardSyntax (!valueNames.isEmpty) fp
+      "All-type named import 'import { type ... }' is forbidden (leaves runtime side-effect import in Node); use 'import type { ... }' instead."
+      sp
+    let valImp : RawImport := {
+      specifier := spec, resolvedMod, kind, names := valueNames,
+      typeOnly := false, isNamespace := false, span := toSpan sp
+    }
+    if typeNames.isEmpty then pure [valImp]
+    else pure [valImp, {
+      specifier := spec, resolvedMod, kind, names := typeNames,
+      typeOnly := true, isNamespace := false, span := toSpan sp
+    }]
+
+private def extractImport (fp : String) (sp : TsSpan) (cs : List TsCstNode) :
+    ExtractM (List RawImport) :=
+  match stripOptSemi cs with
+  | [impKw, .branch "ImportClause" _ clauseKids, fromKw, specNode] => do
+      guardSyntax (isTok "ImportKeyword" "import" impKw && isTok "FromKeyword" "from" fromKw)
+        fp "Malformed import declaration." sp
+      let spec ← expectStringLit fp specNode "Import specifier"
+      let (kind, resolvedMod) := resolveImportTarget fp spec
+      let (clauseTypeOnly, binding) ← match clauseKids with
+        | [b] => pure (false, b)
+        | [typeKw, b] => do
+            guardSyntax (isTok "TypeKeyword" "type" typeKw) fp "Malformed import clause." sp
+            pure (true, b)
+        | _ => fail fp "E_SYNTAX" "Only named imports (`import { ... }` / `import type { ... }`) are supported in v0.1." sp
+      match binding with
+      | .branch "NamespaceImport" _ [star, asKw, locNode] => do
+          guardSyntax (isTok "AsteriskToken" "*" star && isTok "AsKeyword" "as" asKw)
+            fp "Malformed namespace import." sp
+          let _ ← expectIdent fp locNode "Namespace import"
+          pure [{ specifier := spec, resolvedMod, kind, names := [],
+                  typeOnly := clauseTypeOnly, isNamespace := true, span := toSpan sp }]
+      | .branch "NamedImports" _ [lb, specsNode, rb] => do
+          guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+            fp "Malformed named import." sp
+          extractNamedImports fp spec resolvedMod kind sp clauseTypeOnly specsNode
+      | _ => fail fp "E_SYNTAX" "Only named imports (`import { ... }` / `import type { ... }`) are supported in v0.1." sp
+  | _ =>
+      fail fp "E_SYNTAX"
+        "Unsupported import declaration (side-effect imports and import attributes 'with { ... }' are forbidden)." sp
+
+private def zipBoundaryParams (fp : String) (sp : TsSpan) :
+    List RawShape → List (String × Option RawType) → ExtractM (List RawParam)
+  | [], [] => pure []
+  | sh :: shs, (pName, pTy?) :: ps => do
+      pure ({ name := pName, ty? := pTy?, shape? := some sh } :: (← zipBoundaryParams fp sp shs ps))
+  | shs, ps =>
+      fail fp "E_SYNTAX" s!"boundary(...) has {shs.length} shape(s) but {ps.length} parameter(s)." sp
+
+private def isReservedBuilderCall (n : TsCstNode) : Bool :=
+  match (unwrapParens n).1 with
+  | .branch "CallExpression" _ (callee :: _) =>
+      let c := (unwrapParens callee).1
+      isIdentRaw "Sealed" c || isIdentRaw "Secret" c || isIdentRaw "boundary" c
+  | _ => false
+
+private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan)
+    (initNode : TsCstNode) : ExtractM RawDecl :=
+  match (unwrapParens initNode).1 with
+  | .branch "CallExpression" _ [callee, lp, argsNode, rp] => do
+      guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+        fp "Malformed Sealed/Secret/boundary declaration (generics and '?.' are forbidden)." sp
+      if isIdentRaw "Sealed" callee then
+        let ⟨args, _⟩ ← splitCommaList fp true argsNode "Sealed"
+        match args with
+        | [tagArg, shapeArg, predArg] => do
+            let tag ← expectStringLit fp (unwrapParens tagArg).1 "Sealed tag"
+            let shape ← extractShape fp shapeArg
+            let (params, retTy?, predBody) ← extractArrow fp "Sealed predicate" (unwrapParens predArg).1
+            match params with
+            | [(paramName, paramTy?)] => do
+                if let some rt := retTy? then
+                  match rt with
+                  | .prim "boolean" => pure ()
+                  | _ => fail fp "E_SYNTAX" "Sealed predicate return type annotation must be 'boolean'." sp
+                pure (.brandDecl exported name tag shape paramName paramTy? predBody (toSpan sp))
+            | _ => fail fp "E_SYNTAX" "Sealed predicate must be a 1-parameter arrow function." sp
+        | _ => fail fp "E_SYNTAX" "Sealed(...) requires exactly 3 arguments: (tag, shape, pred)." sp
+      else if isIdentRaw "Secret" callee then
+        let ⟨args, _⟩ ← splitCommaList fp true argsNode "Secret"
+        match args with
+        | [tagArg, shapeArg] => do
+            pure (.secretDecl exported name (← expectStringLit fp (unwrapParens tagArg).1 "Secret tag")
+              (← extractShape fp shapeArg) (toSpan sp))
+        | _ => fail fp "E_SYNTAX" "Secret(...) requires exactly 2 arguments: (tag, shape)." sp
+      else if isIdentRaw "boundary" callee then
+        let ⟨args, _⟩ ← splitCommaList fp true argsNode "boundary"
+        match args with
+        | [shapesArg, fnArg] => do
+            let shapes ← match (unwrapParens shapesArg).1 with
+              | .branch "ArrayLiteralExpression" asp [lb, elsNode, rb] => do
+                  guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+                    fp "boundary(...) first argument must be an array literal of Shapes." asp
+                  let ⟨els, _⟩ ← splitCommaList fp true elsNode "boundary shapes"
+                  els.mapM (extractShape fp)
+              | other => fail fp "E_SYNTAX" "boundary(...) first argument must be an array literal of Shapes." other.span
+            let (arrowParams, retTy?, body) ← extractArrow fp "boundary" (unwrapParens fnArg).1
+            let some retTy := retTy?
+              | fail fp "E_SYNTAX" "boundary(...) arrow function requires an explicit return type annotation." sp
+            pure (.fnDecl exported true name (← zipBoundaryParams fp sp shapes arrowParams) retTy body (toSpan sp))
+        | _ => fail fp "E_SYNTAX" "boundary(...) requires exactly 2 arguments: ([shapes...], fn)." sp
+      else
+        fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
+  | _ =>
+      if isReservedBuilderCall initNode then
+        fail fp "E_SYNTAX" "Malformed Sealed/Secret/boundary declaration (generics and '?.' are forbidden)." sp
+      else
+        fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
+
+private def extractTopConst (fp : String) (exported : Bool) (sp : TsSpan) (cs : List TsCstNode) :
+    ExtractM RawDecl :=
+  match cs with
+  | [.branch "VariableDeclarationList" _
+      [kw, .branch "SyntaxList" _ [.branch "VariableDeclaration" _ dcs]]] => do
+      guardSyntax (isTok "ConstKeyword" "const" kw)
+        fp "Top-level variables must be single 'const' declarations." sp
+      match dcs with
+      | [nameNode, eq, initNode] => do
+          guardSyntax (isTok "EqualsToken" "=" eq)
+            fp "Top-level 'const' requires a plain identifier and initializer." sp
+          extractBuilderDecl fp (← expectIdent fp nameNode "Top-level const") exported sp initNode
+      | [nameNode, col, tyNode, eq, initNode] => do
+          guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
+            fp "Top-level 'const' requires a plain identifier and initializer." sp
+          guardSyntax (!isReservedBuilderCall initNode)
+            fp "Sealed/Secret/boundary declarations cannot have a type annotation on the variable." sp
+          pure (.valDecl exported (← expectIdent fp nameNode "Top-level const")
+            (← extractType fp tyNode) (← extractExpr fp initNode) (toSpan sp))
+      | _ => fail fp "E_SYNTAX" "Top-level 'const' requires a plain identifier and initializer." sp
+  | _ => fail fp "E_SYNTAX" "Top-level variables must be single 'const' declarations." sp
+
+private def extractTopStmt (fp : String) (st : TsCstNode) :
+    ExtractM (List RawImport × List RawDecl) :=
+  match st with
+  | .branch "ImportDeclaration" sp cs => do
+      pure (← extractImport fp sp cs, [])
+  | .branch "TypeAliasDeclaration" sp cs => do
+      let (exported, rest) ← splitExportMod fp (stripOptSemi cs)
+      match rest with
+      | [typeKw, nameNode, eq, tyNode] => do
+          guardSyntax (isTok "TypeKeyword" "type" typeKw && isTok "EqualsToken" "=" eq)
+            fp "Generic or malformed type alias declarations are not supported in v0.1." sp
+          pure ([], [.typeAlias exported (← expectIdent fp nameNode "Type alias")
+            (← extractType fp tyNode) (toSpan sp)])
+      | _ => fail fp "E_SYNTAX" "Generic or malformed type alias declarations are not supported in v0.1." sp
+  | .branch "FunctionDeclaration" sp cs => do
+      let (exported, rest) ← splitExportMod fp cs
+      match rest with
+      | [fnKw, nameNode, lp, paramsNode, rp, col, retTyNode, bodyNode] => do
+          guardSyntax (isTok "FunctionKeyword" "function" fnKw && isTok "OpenParenToken" "(" lp &&
+            isTok "CloseParenToken" ")" rp && isTok "ColonToken" ":" col)
+            fp "Function declarations must be named, non-async, non-generic, non-generator, with explicit return type and block body." sp
+          let name ← expectIdent fp nameNode "Function declaration"
+          let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode "Function declaration"
+          let params := (← pNodes.mapM (extractParam fp true "Function")).map fun (n, ty?) =>
+            { name := n, ty? := ty?, shape? := none : RawParam }
+          pure ([], [.fnDecl exported false name params (← extractType fp retTyNode)
+            (← extractBlock fp bodyNode) (toSpan sp)])
+      | _ =>
+          fail fp "E_SYNTAX"
+            "Function declarations must be named, non-async, non-generic, non-generator, with explicit return type and block body." sp
+  | .branch "VariableStatement" sp cs => do
+      let (exported, rest) ← splitExportMod fp (stripOptSemi cs)
+      pure ([], [← extractTopConst fp exported sp rest])
+  | other => fail fp "E_SYNTAX" s!"Unsupported top-level declaration ({other.kind})." other.span
+
+private def extractTopStmts (fp : String) :
+    List TsCstNode → ExtractM (List RawImport × List RawDecl)
+  | [] => pure ([], [])
+  | st :: rest => do
+      let (i1, d1) ← extractTopStmt fp st
+      let (i2, d2) ← extractTopStmts fp rest
+      pure (i1 ++ i2, d1 ++ d2)
+
+def extractFile (f : TsFileSnapshot) : ExtractM RawFile := do
+  guardSyntax (!f.illFormedSource) f.filePath "Source file contains lone UTF-16 surrogate." {}
+  if !f.parseErrors.isEmpty then
+    .error (f.parseErrors.map fun e => {
+      filePath := f.filePath
+      code := "E_SYNTAX"
+      message := s!"TypeScript syntax error: {e.message}"
+      span := toSpan e.span
+    })
+  match verifyLeavesSpellSource f with
+  | .error msg => fail f.filePath "E_SYNTAX" msg {}
+  | .ok () => pure ()
+  match f.root? with
+  | some (.branch "SourceFile" _ [stmtsNode, eofNode]) => do
+      guardSyntax (isTok "EndOfFileToken" "" eofNode)
+        f.filePath s!"Expected EndOfFileToken at end of SourceFile, got '{eofNode.kind}'." eofNode.span
+      let ⟨stmts, _⟩ ← expectSyntaxList f.filePath stmtsNode "SourceFile"
+      let (imports, decls) ← extractTopStmts f.filePath stmts
+      pure { modName := normalizeModName f.filePath, filePath := f.filePath, imports, decls }
+  | some other => fail f.filePath "E_SYNTAX" s!"Expected SourceFile CST root, got '{other.kind}'." other.span
+  | none => fail f.filePath "E_SYNTAX" "Missing CST root in file snapshot." {}
+
+def extractProject (proj : TsProjectSnapshot) : ExtractM RawProject := do
+  pure { files := ← proj.files.mapM extractFile }
+
+end SoundTs

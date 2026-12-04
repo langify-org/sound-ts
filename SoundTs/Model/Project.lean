@@ -8,7 +8,7 @@ import SoundTs.Model.Types
   - Brand metadata (`BrandMeta`), ownership policy (`projectPol`, `projectPol_intro_owner`).
   - Compiled brand predicate tables (`CompiledBrand`, `declBrandPs`, `UsesDeclPreds`, `NoIntroGates`).
   - Proof-carrying term constructors (`CTerm`, `mkTrySeal`).
-  - Proof-carrying checked modules (`CheckedMod` with `hExpTy`) and `VerifiedProject.assemble`.
+  - Proof-carrying checked modules (`CheckedMod`) and `VerifiedProject.assemble`.
 
   ZERO `partial def`, ZERO `sorry`, ZERO custom axioms.
 -/
@@ -219,10 +219,17 @@ structure ModSurfaceMeta where
   depNames : List Mod
 
 structure CheckedMod {pol : BoundaryPolicy} (ownerOf : Tag → Option Mod) (decls : BrandTable pol) where
-  base    : BoundaryMod tsPrimSig pol
-  hDecl   : UsesDeclPreds ownerOf decls base.body
   surface : ModSurfaceMeta
-  hExpTy  : base.expTy = exportsToRTy surface.exports
+  impTys  : List (RTy tsPrimSig)
+  body    : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)
+  hDecl   : UsesDeclPreds ownerOf decls body
+
+@[reducible] def CheckedMod.base {pol : BoundaryPolicy} {ownerOf : Tag → Option Mod}
+    {decls : BrandTable pol} (cm : CheckedMod ownerOf decls) : BoundaryMod tsPrimSig pol where
+  modName := cm.surface.modName
+  impTys  := cm.impTys
+  expTy   := exportsToRTy cm.surface.exports
+  body    := cm.body
 
 structure VerifiedProject where
   brands      : List BrandMeta

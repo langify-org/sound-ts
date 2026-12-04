@@ -144,9 +144,12 @@ end
   optRTy d.opt d.base.toRTy
 
 def paramsToRTy : List DataTy → RTy tsPrimSig → RTy tsPrimSig
-  | [],            ret => .arr (.base .unit) ret
-  | [p],           ret => .arr p.toRTy ret
-  | p :: p2 :: ps, ret => .arr p.toRTy (paramsToRTy (p2 :: ps) ret)
+  | [],      ret => ret
+  | p :: ps, ret => .arr p.toRTy (paramsToRTy ps ret)
+
+def paramsTupleRTy : List DataTy → RTy tsPrimSig
+  | []      => .base .unit
+  | p :: ps => .pair p.toRTy (paramsTupleRTy ps)
 
 @[reducible] def FnSig.toRTy (f : FnSig) : RTy tsPrimSig :=
   paramsToRTy f.params f.ret.toRTy

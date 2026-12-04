@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,8 +9,9 @@ import {
   runKernelEval,
   runKernelValidateBoundary,
   runKernelValidateBrand,
+  snapshotProjectFromFiles,
 } from "@sound-ts/cli";
-import { parseProjectFromFiles, type RawProject } from "@sound-ts/cli/parser";
+import type { TsProjectSnapshot } from "@sound-ts/cli/snapshot";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
@@ -134,7 +136,7 @@ export const hasApiKey = boundary(
 };
 
 describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", () => {
-  let rawProject: RawProject;
+  let project: TsProjectSnapshot;
   let authMod: Record<string, unknown>;
   let taskMod: Record<string, unknown>;
   let apiMod: Record<string, unknown>;
@@ -147,8 +149,8 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
       fs.writeFileSync(abs, code, "utf8");
       absFiles.push(abs);
     }
-    rawProject = parseProjectFromFiles(TMP_DIR, absFiles);
-    const checkRes = runKernelCheck(rawProject);
+    project = snapshotProjectFromFiles(TMP_DIR, absFiles);
+    const checkRes = runKernelCheck(project);
     assert.equal(checkRes.ok, true, JSON.stringify(checkRes));
     assert.equal(checkRes.totalResidual, 0);
 
@@ -162,7 +164,15 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  it("Term Seam: Residual.evalDAG matches Node 26 V8 across modules, brands, bigints, optionals, and C2", () => {
+  it("Erasable Syntax: every accepted *.sound.ts fixture strips cleanly under Node 26 stripTypeScriptTypes", () => {
+    for (const [rel, code] of Object.entries(DIFF_FILES)) {
+      const stripped = stripTypeScriptTypes(code, { mode: "strip" });
+      assert.equal(typeof stripped, "string", `Expected stripped JS for ${rel}`);
+      assert.ok(stripped.length > 0, `Expected non-empty stripped JS for ${rel}`);
+    }
+  });
+
+  it("Term Seam: VerifiedProject.eval matches Node 26 V8 across modules, brands, bigints, optionals, and C2", () => {
     const cases: readonly {
       readonly mod: string;
       readonly v8Mod: () => Record<string, unknown>;
@@ -197,7 +207,7 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     ];
 
     for (const c of cases) {
-      const leanRes = runKernelEval(rawProject, c.mod, c.fn, c.args);
+      const leanRes = runKernelEval(project, c.mod, c.fn, c.args);
       if (!leanRes.ok) {
         assert.fail(`Lean eval failed for ${c.mod}.${c.fn}: ${JSON.stringify(leanRes)}`);
       }
@@ -229,8 +239,8 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     const k2 = ApiKey.conceal("sk-live-totally-different-999");
 
     // 1. Secret-free return type (still containing Positive Seal AdminUser): outputs strictly equal across k1 != k2!
-    const leanLog1 = runKernelEval(rawProject, "api", "formatAuditLog", [{ user: admin, apiKey: k1 }]);
-    const leanLog2 = runKernelEval(rawProject, "api", "formatAuditLog", [{ user: admin, apiKey: k2 }]);
+    const leanLog1 = runKernelEval(project, "api", "formatAuditLog", [{ user: admin, apiKey: k1 }]);
+    const leanLog2 = runKernelEval(project, "api", "formatAuditLog", [{ user: admin, apiKey: k2 }]);
     assert.equal(leanLog1.ok, true, JSON.stringify(leanLog1));
     assert.equal(leanLog2.ok, true, JSON.stringify(leanLog2));
     const v8Log1 = formatAuditLog({ user: admin, apiKey: k1 });
@@ -241,8 +251,8 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     assert.deepEqual(leanLog1.value, leanLog2.value);
 
     // 2. Mixed return type: public fields (actor, targetUrl) strictly invariant, Secret authKey passes through intact!
-    const leanPlan1 = runKernelEval(rawProject, "api", "buildRequestPlan", [admin, k1]);
-    const leanPlan2 = runKernelEval(rawProject, "api", "buildRequestPlan", [admin, k2]);
+    const leanPlan1 = runKernelEval(project, "api", "buildRequestPlan", [admin, k1]);
+    const leanPlan2 = runKernelEval(project, "api", "buildRequestPlan", [admin, k2]);
     assert.equal(leanPlan1.ok, true, JSON.stringify(leanPlan1));
     assert.equal(leanPlan2.ok, true, JSON.stringify(leanPlan2));
     const v8Plan1 = buildRequestPlan(admin, k1);
@@ -260,7 +270,7 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
       [k2, true],
       [undefined, false],
     ] as const) {
-      const leanHas = runKernelEval(rawProject, "api", "hasApiKey", [arg]);
+      const leanHas = runKernelEval(project, "api", "hasApiKey", [arg]);
       assert.equal(leanHas.ok, true, JSON.stringify(leanHas));
       assert.equal(leanHas.value, expected);
       assert.equal(hasApiKey(arg), expected);
@@ -314,7 +324,7 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     ];
 
     for (const tc of brandInputs) {
-      const leanRes = runKernelValidateBrand(rawProject, tc.tag, tc.input);
+      const leanRes = runKernelValidateBrand(project, tc.tag, tc.input);
       assert.equal(leanRes.ok, true, `Lean validate failed (${tc.label}): ${JSON.stringify(leanRes)}`);
       const v8Accepted = tc.brand.trySeal(tc.input) !== undefined;
       assert.equal(
@@ -385,7 +395,7 @@ describe("SoundTS v0.1 Dual-Seam Differential Oracle (Term Seam + Value Seam)", 
     ];
 
     for (const tc of boundaryCases) {
-      const leanRes = runKernelValidateBoundary(rawProject, "api", tc.exportName, tc.args);
+      const leanRes = runKernelValidateBoundary(project, "api", tc.exportName, tc.args);
       assert.equal(leanRes.ok, true, `Lean validateBoundary failed (${tc.label}): ${JSON.stringify(leanRes)}`);
       let v8Accepted = true;
       try {

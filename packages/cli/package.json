@@ -4,7 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/cli.ts",
-    "./parser": "./src/parser.ts"
+    "./snapshot": "./src/snapshot.ts"
   },
   "bin": {
     "sound-ts": "./src/cli.ts"

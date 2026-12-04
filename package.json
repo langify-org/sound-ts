@@ -8,7 +8,7 @@
   "scripts": {
     "build:model": "lake build SoundTs.Model.Cert",
     "build:kernel": "lake build sound-ts-kernel",
-    "test:formal": "lake build SoundTs.Model.Cert && lake build",
+    "test:formal": "lake build SoundTs.Model.Cert && lake build && lake env lean --run scripts/audit_model.lean",
     "test:ts": "pnpm -r run typecheck && pnpm --filter sound-ts-tests test",
     "test": "pnpm run test:formal && pnpm run test:ts"
   }
