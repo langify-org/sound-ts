@@ -53,6 +53,13 @@ mutual
             else
               decodeFieldsVal fs j
         | _ => .error "expected JSON object for record"
+    | .union disc vs, j =>
+        match j with
+        | .obj kvs =>
+            match j.getObjVal? disc with
+            | .ok (.str tag) => decodeVariantsVal disc tag kvs.toList.length vs j
+            | _ => .error s!"expected string discriminant '{disc}' in union JSON object"
+        | _ => .error "expected JSON object for union"
 
   def decodeFieldsVal : (fs : List (String × Bool × BaseTy)) → Json →
       Except String (SemTy (fun _ => Unit) (fieldsToRTy fs))
@@ -61,6 +68,27 @@ mutual
         let v ← decodeOptBaseVal opt b (← j.getObjVal? k)
         let r ← decodeFieldsVal rest j
         return (v, r)
+
+  def decodeVariantsVal (disc tag : String) (keyCount : Nat) :
+      (vs : List (String × List (String × Bool × BaseTy))) → Json →
+      Except String (SemTy (fun _ => Unit) (variantsToRTy vs))
+    | [], _ => .error s!"unknown union variant '{tag}' for discriminant '{disc}'"
+    | [(t, fs)], j =>
+        if t == tag then
+          if keyCount != fs.length + 1 then
+            .error s!"union variant '{tag}' key count mismatch: expected {fs.length + 1}, got {keyCount}"
+          else
+            decodeFieldsVal fs j
+        else
+          .error s!"unknown union variant '{tag}' for discriminant '{disc}'"
+    | (t, fs) :: v :: rest, j =>
+        if t == tag then
+          if keyCount != fs.length + 1 then
+            .error s!"union variant '{tag}' key count mismatch: expected {fs.length + 1}, got {keyCount}"
+          else do
+            return .inl (← decodeFieldsVal fs j)
+        else do
+          return .inr (← decodeVariantsVal disc tag keyCount (v :: rest) j)
 
   def decodeOptBaseVal : (opt : Bool) → (b : BaseTy) → Json →
       Except String (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
@@ -81,12 +109,21 @@ mutual
     | .bool, b => Json.bool b
     | .brand _ c, v => encodeBaseVal c v
     | .record fs, v => Json.mkObj (encodeFieldsVal fs v)
+    | .union disc vs, v => Json.mkObj (encodeVariantsVal disc vs v)
 
   def encodeFieldsVal : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List (String × Json)
     | [], _ => []
     | (k, opt, b) :: rest, (v, r) =>
         (k, encodeOptBaseVal opt b v) :: encodeFieldsVal rest r
+
+  def encodeVariantsVal (disc : String) :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → List (String × Json)
+    | [], () => []
+    | [(t, fs)], v => (disc, Json.str t) :: encodeFieldsVal fs v
+    | (t, fs) :: _ :: _, .inl v => (disc, Json.str t) :: encodeFieldsVal fs v
+    | _ :: v :: rest, .inr r => encodeVariantsVal disc (v :: rest) r
 
   def encodeOptBaseVal : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → Json

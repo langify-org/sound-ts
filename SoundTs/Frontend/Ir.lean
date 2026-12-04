@@ -24,6 +24,7 @@ structure Diagnostic where
 
 inductive RawType where
   | prim   (name : String)
+  | strLit (val : String)
   | ref    (name : String)
   | record (fields : List (String × RawType))
   | union  (members : List RawType)
@@ -34,6 +35,7 @@ inductive RawShape where
   | opt    (inner : RawShape)
   | secret (secretName : String)
   | record (fields : List (String × RawShape))
+  | union  (disc : String) (variants : List (String × RawShape))
   deriving Repr
 
 inductive RawExpr where

@@ -3,7 +3,7 @@
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
 // All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries, zero pred execution):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `opt`, `record`, `secret`).
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `opt`, `record`, `union`, `secret`).
 // - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
 // - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
@@ -49,6 +49,13 @@ export interface Shape<out T> {
 
 export type InferShape<S> = S extends Shape<infer T> ? T : never;
 
+export type UnionFromVariants<
+  Disc extends string,
+  V extends Record<string, Shape<Record<string, unknown>>>,
+> = {
+  [K in keyof V & string]: { readonly [D in Disc]: K } & InferShape<V[K]>;
+}[keyof V & string];
+
 export interface TransparentBrand<Name extends string, T> {
   readonly name: Name;
   readonly shape: Shape<T>;
@@ -85,7 +92,12 @@ type ShapeNode =
   | { readonly kind: "big" }
   | { readonly kind: "bool" }
   | { readonly kind: "opt"; readonly inner: ShapeNode }
-  | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] };
+  | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] }
+  | {
+      readonly kind: "union";
+      readonly disc: string;
+      readonly variants: ReadonlyMap<string, readonly (readonly [string, ShapeNode])[]>;
+    };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
 const secretVault = new WeakMap<object, ShapeNode>();
@@ -140,6 +152,33 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       try {
         const out: Record<string, unknown> = {};
         for (const [key, fieldNode] of node.fields) {
+          const desc = Object.getOwnPropertyDescriptor(input, key);
+          if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
+          const v = validateAndFreeze(fieldNode, desc.value, active);
+          if (v === FAIL) return FAIL;
+          defineFrozenProp(out, key, v);
+        }
+        return Object.freeze(out);
+      } finally {
+        active.delete(input);
+      }
+    }
+    case "union": {
+      if (!isPlainObject(input) || active.has(input)) return FAIL;
+      if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
+      const discDesc = Object.getOwnPropertyDescriptor(input, node.disc);
+      if (!discDesc || !("value" in discDesc) || !discDesc.enumerable) return FAIL;
+      const tag = discDesc.value;
+      if (typeof tag !== "string" || !tag.isWellFormed()) return FAIL;
+      const variantFields = node.variants.get(tag);
+      if (!variantFields) return FAIL;
+      const ownNames = Object.getOwnPropertyNames(input);
+      if (ownNames.length !== variantFields.length + 1) return FAIL;
+      active.add(input);
+      try {
+        const out: Record<string, unknown> = {};
+        defineFrozenProp(out, node.disc, tag);
+        for (const [key, fieldNode] of variantFields) {
           const desc = Object.getOwnPropertyDescriptor(input, key);
           if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
           const v = validateAndFreeze(fieldNode, desc.value, active);
@@ -225,6 +264,59 @@ export const Shape = Object.freeze({
       entries.push([key, getShapeNode(desc.value, `Shape.record.${key}`)]);
     }
     return registerShape({ kind: "record", fields: Object.freeze(entries) });
+  },
+
+  union<
+    const Disc extends string,
+    const V extends Record<string, Shape<Record<string, unknown>>>,
+  >(discriminant: Disc, variants: V): Shape<UnionFromVariants<Disc, V>> {
+    if (
+      typeof discriminant !== "string" ||
+      discriminant.length === 0 ||
+      !discriminant.isWellFormed() ||
+      discriminant === "__proto__"
+    ) {
+      throw new TypeError(
+        "Shape.union: discriminant must be a non-empty well-formed string (and not '__proto__').",
+      );
+    }
+    if (!isPlainObject(variants) || Object.getOwnPropertySymbols(variants).length > 0) {
+      throw new TypeError("Shape.union: variants must be a plain object.");
+    }
+    const ownNames = Object.getOwnPropertyNames(variants);
+    if (ownNames.length < 2) {
+      throw new TypeError("Shape.union: requires at least 2 variants.");
+    }
+    const variantMap = new Map<string, readonly (readonly [string, ShapeNode])[]>();
+    for (const tag of ownNames) {
+      if (tag === "__proto__") {
+        throw new TypeError("Shape.union: '__proto__' variant tag is forbidden.");
+      }
+      if (!tag.isWellFormed()) {
+        throw new TypeError("Shape.union: variant tags must be well-formed strings.");
+      }
+      const desc = Object.getOwnPropertyDescriptor(variants, tag);
+      if (!desc || !("value" in desc) || !desc.enumerable) {
+        throw new TypeError(`Shape.union: variant '${tag}' must be an enumerable data property.`);
+      }
+      const vNode = getShapeNode(desc.value, `Shape.union.${tag}`);
+      if (vNode.kind !== "record") {
+        throw new TypeError(`Shape.union: variant '${tag}' must be a Shape.record descriptor.`);
+      }
+      for (const [fieldKey] of vNode.fields) {
+        if (fieldKey === discriminant) {
+          throw new TypeError(
+            `Shape.union: variant '${tag}' payload cannot shadow discriminant '${discriminant}'.`,
+          );
+        }
+      }
+      variantMap.set(tag, vNode.fields);
+    }
+    return registerShape<UnionFromVariants<Disc, V>>({
+      kind: "union",
+      disc: discriminant,
+      variants: variantMap,
+    });
   },
 
   secret<Name extends string, T extends string | bigint | boolean>(

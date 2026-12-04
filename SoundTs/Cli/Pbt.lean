@@ -193,19 +193,30 @@ private def buildGenPools (scraped : ScrapedPools) : GenPools :=
 
 mutual
   def prettyBaseVal : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → String
-    | .str,       (s : String) => s!"\"{s}\""
-    | .big,       (n : Int)    => s!"{n}n"
-    | .bool,      (b : Bool)   => if b then "true" else "false"
-    | .brand _ c, v            => prettyBaseVal c v
-    | .record fs, v            =>
+    | .str,        (s : String) => s!"\"{s}\""
+    | .big,        (n : Int)    => s!"{n}n"
+    | .bool,       (b : Bool)   => if b then "true" else "false"
+    | .brand _ c,  v            => prettyBaseVal c v
+    | .record fs,  v            =>
         if fs.isEmpty then "{}"
         else "{ " ++ String.intercalate ", " (prettyFieldsVal fs v) ++ " }"
+    | .union d vs, v            => prettyVariantsVal d vs v
 
   def prettyFieldsVal : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List String
     | [], _ => []
     | (k, opt, b) :: rest, (v, r) =>
         s!"{k}: {prettyOptBaseVal opt b v}" :: prettyFieldsVal rest r
+
+  def prettyVariantsVal (disc : String) :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → String
+    | [], () => "{}"
+    | [(t, fs)], v =>
+        "{ " ++ String.intercalate ", " (s!"{disc}: \"{t}\"" :: prettyFieldsVal fs v) ++ " }"
+    | (t, fs) :: _ :: _, .inl v =>
+        "{ " ++ String.intercalate ", " (s!"{disc}: \"{t}\"" :: prettyFieldsVal fs v) ++ " }"
+    | _ :: v :: rest, .inr r => prettyVariantsVal disc (v :: rest) r
 
   def prettyOptBaseVal : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → String
@@ -229,42 +240,27 @@ where
     | [],      t :: ts, (v, env), idx => s!"arg{idx} = {prettyDataVal t v}" :: go [] ts env (idx + 1)
 
 mutual
-  private def baseValEq : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → SemTy (fun _ => Unit) b.toRTy → Bool
-    | .str,       (a : String), (b : String) => a == b
-    | .big,       (a : Int),    (b : Int)    => a == b
-    | .bool,      (a : Bool),   (b : Bool)   => a == b
-    | .brand _ c, a,            b            => baseValEq c a b
-    | .record fs, a,            b            => fieldsValEq fs a b
-
-  private def fieldsValEq : (fs : List (String × Bool × BaseTy)) →
-      SemTy (fun _ => Unit) (fieldsToRTy fs) → SemTy (fun _ => Unit) (fieldsToRTy fs) → Bool
-    | [], (), () => true
-    | (_, opt, b) :: rest, (v₁, r₁), (v₂, r₂) =>
-        optBaseValEq opt b v₁ v₂ && fieldsValEq rest r₁ r₂
-
-  private def optBaseValEq : (opt : Bool) → (b : BaseTy) →
-      SemTy (fun _ => Unit) (optRTy opt b.toRTy) → SemTy (fun _ => Unit) (optRTy opt b.toRTy) → Bool
-    | false, b, a,      c      => baseValEq b a c
-    | true,  b, .inl a, .inl c => baseValEq b a c
-    | true,  _, .inr _, .inr _ => true
-    | true,  _, _,      _      => false
-end
-
-private def dataValEq (d : DataTy) (a b : SemTy (fun _ => Unit) d.toRTy) : Bool :=
-  optBaseValEq d.opt d.base a b
-
-mutual
   private def baseValKey : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → String
-    | .str,       (s : String) => s!"S{s.length}:{s}"
-    | .big,       (n : Int)    => s!"B{n}"
-    | .bool,      (b : Bool)   => if b then "T" else "F"
-    | .brand _ c, v            => baseValKey c v
-    | .record fs, v            => "R(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
+    | .str,        (s : String) => s!"S{s.length}:{s}"
+    | .big,        (n : Int)    => s!"B{n}"
+    | .bool,       (b : Bool)   => if b then "T" else "F"
+    | .brand _ c,  v            => baseValKey c v
+    | .record fs,  v            => "R(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
+    | .union _ vs, v            => variantsValKey vs v
 
   private def fieldsValKey : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List String
     | [], () => []
     | (_, opt, b) :: rest, (v, r) => optBaseValKey opt b v :: fieldsValKey rest r
+
+  private def variantsValKey :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → String
+    | [], () => "V0:()"
+    | [(t, fs)], v => s!"V{t.length}:{t}(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
+    | (t, fs) :: _ :: _, .inl v =>
+        s!"V{t.length}:{t}(" ++ String.intercalate "," (fieldsValKey fs v) ++ ")"
+    | _ :: v :: rest, .inr r => variantsValKey (v :: rest) r
 
   private def optBaseValKey : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → String
@@ -273,6 +269,9 @@ mutual
     | true,  _, .inr _ => "U"
 end
 
+private def dataValEq (d : DataTy) (a b : SemTy (fun _ => Unit) d.toRTy) : Bool :=
+  optBaseValKey d.opt d.base a == optBaseValKey d.opt d.base b
+
 private def paramEnvKey : (tys : List DataTy) →
     SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → String
   | [],      ()       => "()"
@@ -280,17 +279,26 @@ private def paramEnvKey : (tys : List DataTy) →
 
 mutual
   private def extractBasePools : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → ScrapedPools
-    | .str,       s => { strs := [s] }
-    | .big,       n => { bigs := [n] }
-    | .bool,      _ => {}
-    | .brand _ c, v => extractBasePools c v
-    | .record fs, v => extractFieldsPools fs v
+    | .str,        s => { strs := [s] }
+    | .big,        n => { bigs := [n] }
+    | .bool,       _ => {}
+    | .brand _ c,  v => extractBasePools c v
+    | .record fs,  v => extractFieldsPools fs v
+    | .union _ vs, v => extractVariantsPools vs v
 
   private def extractFieldsPools : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → ScrapedPools
     | [], () => {}
     | (_, opt, b) :: rest, (v, r) =>
         (extractOptPools opt b v).append (extractFieldsPools rest r)
+
+  private def extractVariantsPools :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → ScrapedPools
+    | [], () => {}
+    | [(_, fs)], v => extractFieldsPools fs v
+    | (_, fs) :: _ :: _, .inl v => extractFieldsPools fs v
+    | _ :: v :: rest, .inr r => extractVariantsPools (v :: rest) r
 
   private def extractOptPools : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → ScrapedPools
@@ -304,7 +312,14 @@ private def extractParamPools : (tys : List DataTy) →
   | [],      ()       => {}
   | t :: ts, (v, env) => (extractOptPools t.opt t.base v).append (extractParamPools ts env)
 
-/-! ## 4. Typed Value Generators (Boundary + Seeded Random) -/
+/-! ## 4. Typed Value Generators (Unified Concrete & Policy-Aware Boundary + Seeded Random) -/
+
+private abbrev ArgBrandPool := List (Σ b : BaseTy, SemTy (fun _ => Unit) b.toRTy)
+
+private def lookupArgBrands (pool : ArgBrandPool) (target : BaseTy) :
+    List (SemTy (fun _ => Unit) target.toRTy) :=
+  pool.filterMap fun ⟨b, v⟩ =>
+    if h : b = target then some (h ▸ v) else none
 
 /-- Round-robin / diagonal-strided Cartesian product capped at `cap` items:
     bijectively enumerates all `xs × ys` pairs without duplicates when `xs.length * ys.length ≤ cap`,
@@ -325,41 +340,92 @@ private def cartesianCap {α β γ : Type} (cap : Nat) (f : α → β → γ) (x
       | some x, some y => some (f x y)
       | _, _ => none
 
-mutual
-  private def boundaryBaseVals (pools : GenPools) (cap : Nat) :
-      (b : BaseTy) → List (SemTy (fun _ => Unit) b.toRTy)
-    | .str       => pools.strs.toList.take cap
-    | .big       => pools.bigs.toList.take cap
-    | .bool      => [false, true].take cap
-    | .brand _ c => boundaryBaseVals pools cap c
-    | .record fs => boundaryFieldsVals pools cap fs
+/-- Round-robin interleaving across variant buckets capped at `cap` items so every union variant
+    receives fair boundary representation (never starved by an earlier variant's larger payload). -/
+private def interleaveCapAux {α : Type} : Nat → List (List α) → List α
+  | 0, _ => []
+  | _ + 1, [] => []
+  | fuel + 1, buckets =>
+      let heads := buckets.filterMap (·.head?)
+      let tails := buckets.filterMap fun
+        | _ :: tl => if tl.isEmpty then none else some tl
+        | [] => none
+      heads ++ interleaveCapAux fuel tails
 
-  private def boundaryFieldsVals (pools : GenPools) (cap : Nat) :
+private def interleaveCap {α : Type} (cap : Nat) (buckets : List (List α)) : List α :=
+  (interleaveCapAux cap buckets).take cap
+
+mutual
+  /-- Unified boundary value generator for both Concrete PBT (`brandPolicy? = none`) and
+      policy-aware Abstract Mode (`brandPolicy? = some (pol, calleeMod, argBrands)`).
+      In Abstract Mode, whenever `pol.canIntro tag calleeMod == false` (non-owner `Brand`,
+      non-owner `Opaque`, or `Secret`), NEVER synthesizes a fresh carrier value — only selects
+      values of that exact `.brand tag c` type already present in `argBrands` (respecting `[P]`
+      parametricity, including inside union variants). -/
+  private def boundaryBaseVals (brandPolicy? : Option (BoundaryPolicy × Mod × ArgBrandPool))
+      (pools : GenPools) (cap : Nat) :
+      (b : BaseTy) → List (SemTy (fun _ => Unit) b.toRTy)
+    | .str        => pools.strs.toList.take cap
+    | .big        => pools.bigs.toList.take cap
+    | .bool       => [false, true].take cap
+    | .brand tag c =>
+        match brandPolicy? with
+        | none => boundaryBaseVals none pools cap c
+        | some (pol, calleeMod, argBrands) =>
+            if pol.canIntro tag calleeMod then
+              boundaryBaseVals brandPolicy? pools cap c
+            else
+              (lookupArgBrands argBrands (.brand tag c)).take cap
+    | .record fs  => boundaryFieldsVals brandPolicy? pools cap fs
+    | .union _ vs =>
+        let nVars := max 1 vs.length
+        let perVar := max 2 ((cap + nVars - 1) / nVars)
+        interleaveCap cap (boundaryVariantsBuckets brandPolicy? pools perVar vs)
+  termination_by b => (sizeOf b, 0)
+
+  private def boundaryFieldsVals (brandPolicy? : Option (BoundaryPolicy × Mod × ArgBrandPool))
+      (pools : GenPools) (cap : Nat) :
       (fs : List (String × Bool × BaseTy)) → List (SemTy (fun _ => Unit) (fieldsToRTy fs))
     | [] => [()]
-    | [(_, opt, b)] => (boundaryOptVals pools cap opt b).map fun v => (v, ())
+    | [(_, opt, b)] => (boundaryOptVals brandPolicy? pools cap opt b).map fun v => (v, ())
     | (_, opt, b) :: rest =>
         let fieldCap := min 4 cap
-        let vs := boundaryOptVals pools fieldCap opt b
-        let rs := boundaryFieldsVals pools cap rest
+        let vs := boundaryOptVals brandPolicy? pools fieldCap opt b
+        let rs := boundaryFieldsVals brandPolicy? pools cap rest
         cartesianCap cap Prod.mk vs rs
+  termination_by fs => (sizeOf fs, 0)
 
-  private def boundaryOptVals (pools : GenPools) (cap : Nat) :
+  private def boundaryVariantsBuckets (brandPolicy? : Option (BoundaryPolicy × Mod × ArgBrandPool))
+      (pools : GenPools) (perVar : Nat) :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      List (List (SemTy (fun _ => Unit) (variantsToRTy vs)))
+    | [] => [[()]]
+    | [(_, fs)] => [boundaryFieldsVals brandPolicy? pools perVar fs]
+    | (_, fs) :: v :: rest =>
+        let headBucket := (boundaryFieldsVals brandPolicy? pools perVar fs).map Sum.inl
+        let tailBuckets := (boundaryVariantsBuckets brandPolicy? pools perVar (v :: rest)).map (·.map Sum.inr)
+        headBucket :: tailBuckets
+  termination_by vs => (sizeOf vs, 0)
+
+  private def boundaryOptVals (brandPolicy? : Option (BoundaryPolicy × Mod × ArgBrandPool))
+      (pools : GenPools) (cap : Nat) :
       (opt : Bool) → (b : BaseTy) → List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
-    | false, b => boundaryBaseVals pools cap b
-    | true,  b => (.inr false :: (boundaryBaseVals pools cap b).map .inl).take cap
+    | false, b => boundaryBaseVals brandPolicy? pools cap b
+    | true,  b => (.inr false :: (boundaryBaseVals brandPolicy? pools cap b).map .inl).take cap
+  termination_by _ b => (sizeOf b, 1)
 end
 
-private def boundaryDataVals (pools : GenPools) (cap : Nat) (d : DataTy) :
+private def boundaryDataVals (brandPolicy? : Option (BoundaryPolicy × Mod × ArgBrandPool))
+    (pools : GenPools) (cap : Nat) (d : DataTy) :
     List (SemTy (fun _ => Unit) d.toRTy) :=
-  boundaryOptVals pools cap d.opt d.base
+  boundaryOptVals brandPolicy? pools cap d.opt d.base
 
 private def boundaryParamEnvsAux (pools : GenPools) (perParam maxCombos : Nat) :
     (tys : List DataTy) → List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))
   | []      => [()]
-  | [t]     => (boundaryDataVals pools (min perParam maxCombos) t).map fun v => (v, ())
+  | [t]     => (boundaryDataVals none pools (min perParam maxCombos) t).map fun v => (v, ())
   | t :: ts =>
-      let vs := boundaryDataVals pools perParam t
+      let vs := boundaryDataVals none pools perParam t
       let rs := boundaryParamEnvsAux pools perParam maxCombos ts
       cartesianCap maxCombos Prod.mk vs rs
 
@@ -411,6 +477,9 @@ mutual
     | .bool, r => r.nextBool
     | .brand _ c, r => genRandBaseVal pools c r
     | .record fs, r => genRandFieldsVal pools fs r
+    | .union _ vs, r =>
+        let (idx, r1) := r.nextNat vs.length
+        genRandVariantAt pools vs idx r1
 
   private def genRandFieldsVal (pools : GenPools) :
       (fs : List (String × Bool × BaseTy)) → Rng →
@@ -420,6 +489,18 @@ mutual
         let (v, r1) := genRandOptVal pools opt b r
         let (rs, r2) := genRandFieldsVal pools rest r1
         ((v, rs), r2)
+
+  private def genRandVariantAt (pools : GenPools) :
+      (vs : List (String × List (String × Bool × BaseTy))) → Nat → Rng →
+      SemTy (fun _ => Unit) (variantsToRTy vs) × Rng
+    | [], _, r => ((), r)
+    | [(_, fs)], _, r => genRandFieldsVal pools fs r
+    | (_, fs) :: _ :: _, 0, r =>
+        let (v, r') := genRandFieldsVal pools fs r
+        (.inl v, r')
+    | _ :: v :: rest, idx + 1, r =>
+        let (v', r') := genRandVariantAt pools (v :: rest) idx r
+        (.inr v', r')
 
   private def genRandOptVal (pools : GenPools) :
       (opt : Bool) → (b : BaseTy) → Rng → SemTy (fun _ => Unit) (optRTy opt b.toRTy) × Rng
@@ -507,24 +588,24 @@ private def buildAbstractPools (samplePools oblPools : ScrapedPools) : GenPools 
     (samplePools.strs.map (· ++ "!") ++ samplePools.strs ++ oblPools.strs ++ ["", "a", "__mutated__"])
   { bigs := bigList.toArray, strs := strList.toArray }
 
-private abbrev ArgBrandPool := List (Σ b : BaseTy, SemTy (fun _ => Unit) b.toRTy)
-
-private def lookupArgBrands (pool : ArgBrandPool) (target : BaseTy) :
-    List (SemTy (fun _ => Unit) target.toRTy) :=
-  pool.filterMap fun ⟨b, v⟩ =>
-    if h : b = target then some (h ▸ v) else none
-
 mutual
   private def hasUnintroducibleBrandBase (pol : BoundaryPolicy) (calleeMod : Mod) : BaseTy → Bool
     | .str | .big | .bool => false
     | .brand tag c => (!pol.canIntro tag calleeMod) || hasUnintroducibleBrandBase pol calleeMod c
     | .record fs   => hasUnintroducibleBrandFields pol calleeMod fs
+    | .union _ vs  => hasUnintroducibleBrandVariants pol calleeMod vs
 
   private def hasUnintroducibleBrandFields (pol : BoundaryPolicy) (calleeMod : Mod) :
       List (String × Bool × BaseTy) → Bool
     | [] => false
     | (_, _, b) :: rest =>
         hasUnintroducibleBrandBase pol calleeMod b || hasUnintroducibleBrandFields pol calleeMod rest
+
+  private def hasUnintroducibleBrandVariants (pol : BoundaryPolicy) (calleeMod : Mod) :
+      List (String × List (String × Bool × BaseTy)) → Bool
+    | [] => false
+    | (_, fs) :: rest =>
+        hasUnintroducibleBrandFields pol calleeMod fs || hasUnintroducibleBrandVariants pol calleeMod rest
 end
 
 mutual
@@ -537,13 +618,22 @@ mutual
           self ++ collectArgBrandsBase pol calleeMod c v
         else
           self
-    | .record fs, v => collectArgBrandsFields pol calleeMod fs v
+    | .record fs, v   => collectArgBrandsFields pol calleeMod fs v
+    | .union _ vs, v  => collectArgBrandsVariants pol calleeMod vs v
 
   private def collectArgBrandsFields (pol : BoundaryPolicy) (calleeMod : Mod) :
       (fs : List (String × Bool × BaseTy)) → SemTy (fun _ => Unit) (fieldsToRTy fs) → ArgBrandPool
     | [], () => []
     | (_, opt, b) :: rest, (v, r) =>
         collectArgBrandsOpt pol calleeMod opt b v ++ collectArgBrandsFields pol calleeMod rest r
+
+  private def collectArgBrandsVariants (pol : BoundaryPolicy) (calleeMod : Mod) :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → ArgBrandPool
+    | [], () => []
+    | [(_, fs)], v => collectArgBrandsFields pol calleeMod fs v
+    | (_, fs) :: _ :: _, .inl v => collectArgBrandsFields pol calleeMod fs v
+    | _ :: v :: rest, .inr r => collectArgBrandsVariants pol calleeMod (v :: rest) r
 
   private def collectArgBrandsOpt (pol : BoundaryPolicy) (calleeMod : Mod) :
       (opt : Bool) → (b : BaseTy) → SemTy (fun _ => Unit) (optRTy opt b.toRTy) → ArgBrandPool
@@ -557,47 +647,6 @@ private def collectArgBrandsEnv (pol : BoundaryPolicy) (calleeMod : Mod) :
   | [],      ()       => []
   | t :: ts, (v, env) =>
       collectArgBrandsOpt pol calleeMod t.opt t.base v ++ collectArgBrandsEnv pol calleeMod ts env
-
-mutual
-  /-- Policy-aware boundary value generator for Abstract Mode callee return mutations:
-      whenever `pol.canIntro tag calleeMod == false` (non-owner `Brand`, non-owner `Opaque`,
-      or `Secret`), NEVER synthesizes a fresh carrier value — only selects values of that exact
-      `.brand tag c` type already present in `argBrands` (respecting `[P]` parametricity). -/
-  private def abstractBoundaryBaseVals (pol : BoundaryPolicy) (calleeMod : Mod)
-      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
-      (b : BaseTy) → List (SemTy (fun _ => Unit) b.toRTy)
-    | .str       => pools.strs.toList.take cap
-    | .big       => pools.bigs.toList.take cap
-    | .bool      => [false, true].take cap
-    | .brand tag c =>
-        if pol.canIntro tag calleeMod then
-          abstractBoundaryBaseVals pol calleeMod argBrands pools cap c
-        else
-          (lookupArgBrands argBrands (.brand tag c)).take cap
-    | .record fs => abstractBoundaryFieldsVals pol calleeMod argBrands pools cap fs
-
-  private def abstractBoundaryFieldsVals (pol : BoundaryPolicy) (calleeMod : Mod)
-      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
-      (fs : List (String × Bool × BaseTy)) → List (SemTy (fun _ => Unit) (fieldsToRTy fs))
-    | [] => [()]
-    | [(_, opt, b)] => (abstractBoundaryOptVals pol calleeMod argBrands pools cap opt b).map fun v => (v, ())
-    | (_, opt, b) :: rest =>
-        let fieldCap := min 4 cap
-        let vs := abstractBoundaryOptVals pol calleeMod argBrands pools fieldCap opt b
-        let rs := abstractBoundaryFieldsVals pol calleeMod argBrands pools cap rest
-        cartesianCap cap Prod.mk vs rs
-
-  private def abstractBoundaryOptVals (pol : BoundaryPolicy) (calleeMod : Mod)
-      (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) :
-      (opt : Bool) → (b : BaseTy) → List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
-    | false, b => abstractBoundaryBaseVals pol calleeMod argBrands pools cap b
-    | true,  b => (.inr false :: (abstractBoundaryBaseVals pol calleeMod argBrands pools cap b).map .inl).take cap
-end
-
-private def abstractBoundaryDataVals (pol : BoundaryPolicy) (calleeMod : Mod)
-    (argBrands : ArgBrandPool) (pools : GenPools) (cap : Nat) (d : DataTy) :
-    List (SemTy (fun _ => Unit) d.toRTy) :=
-  abstractBoundaryOptVals pol calleeMod argBrands pools cap d.opt d.base
 
 mutual
   /-- Policy-aware value perturbation for Abstract Mode callee return mutations:
@@ -616,6 +665,7 @@ mutual
         else
           lookupArgBrands argBrands (.brand tag c)
     | .record fs, v            => abstractPerturbFieldsVal pol calleeMod argBrands pools fs v
+    | .union _ vs, v           => abstractPerturbVariantsVal pol calleeMod argBrands pools vs v
 
   private def abstractPerturbFieldsVal (pol : BoundaryPolicy) (calleeMod : Mod)
       (argBrands : ArgBrandPool) (pools : GenPools) :
@@ -627,13 +677,24 @@ mutual
         let tailAlts := (abstractPerturbFieldsVal pol calleeMod argBrands pools rest r).take 4 |>.map fun r' => (v, r')
         headAlts ++ tailAlts
 
+  private def abstractPerturbVariantsVal (pol : BoundaryPolicy) (calleeMod : Mod)
+      (argBrands : ArgBrandPool) (pools : GenPools) :
+      (vs : List (String × List (String × Bool × BaseTy))) →
+      SemTy (fun _ => Unit) (variantsToRTy vs) → List (SemTy (fun _ => Unit) (variantsToRTy vs))
+    | [], () => []
+    | [(_, fs)], v => abstractPerturbFieldsVal pol calleeMod argBrands pools fs v
+    | (_, fs) :: _ :: _, .inl v =>
+        (abstractPerturbFieldsVal pol calleeMod argBrands pools fs v).map Sum.inl
+    | _ :: v :: rest, .inr r =>
+        (abstractPerturbVariantsVal pol calleeMod argBrands pools (v :: rest) r).map Sum.inr
+
   private def abstractPerturbOptVal (pol : BoundaryPolicy) (calleeMod : Mod)
       (argBrands : ArgBrandPool) (pools : GenPools) :
       (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → List (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
     | false, b, v      => abstractPerturbBaseVal pol calleeMod argBrands pools b v
     | true,  b, .inl x => .inr false :: (abstractPerturbBaseVal pol calleeMod argBrands pools b x).map .inl
-    | true,  b, .inr _ => (abstractBoundaryBaseVals pol calleeMod argBrands pools 6 b).map .inl
+    | true,  b, .inr _ => (boundaryBaseVals (some (pol, calleeMod, argBrands)) pools 6 b).map .inl
 end
 
 private def abstractPerturbDataVal (pol : BoundaryPolicy) (calleeMod : Mod)
@@ -663,7 +724,7 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
     else
       validSamples.findSome? fun γ =>
         let sPools := buildAbstractPools (extractParamPools paramTys γ) baseOblPools
-        let cands := abstractBoundaryDataVals p.pol depModName [] sPools 24 calleeSig.ret
+        let cands := boundaryDataVals (some (p.pol, depModName, [])) sPools 24 calleeSig.ret
         cands.findSome? fun c =>
           let mutExpVal := replaceExportFn calleeName calleeSig
             (fun origFn => wrapContractedFn calleeEc depEnv origFn (fun _ _ => [c]))
@@ -690,7 +751,7 @@ private def runAbstractCheckForCallee (p : VerifiedProject) (i depIdx : Fin p.nu
             let argPools := buildAbstractPools (extractParamPools calleeSig.params args) baseOblPools
             let rawAlts :=
               (abstractPerturbDataVal p.pol depModName argBrands pPools calleeSig.ret res) ++
-              (abstractBoundaryDataVals p.pol depModName argBrands argPools 8 calleeSig.ret)
+              (boundaryDataVals (some (p.pol, depModName, argBrands)) argPools 8 calleeSig.ret)
             let diffAlts := rawAlts.filter (fun alt => !dataValEq calleeSig.ret alt res)
             let validAlts := diffAlts.filter (fun alt =>
               denote (ρ := fun _ => Unit) calleeEc.ens (alt, appendEnv args depEnv))

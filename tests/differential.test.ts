@@ -220,6 +220,62 @@ export const hasApiKey = boundary(
   [Shape.opt(Shape.secret(ApiKey))],
   (maybeKey): boolean => maybeKey !== undefined,
 );
+
+export type ParseResult =
+  | { readonly kind: "ok"; readonly value: bigint }
+  | { readonly kind: "err"; readonly message: string };
+
+export type OrderState =
+  | { readonly kind: "draft" }
+  | { readonly kind: "paid" }
+  | { readonly kind: "shipped" };
+
+export type AuthCtx =
+  | { readonly kind: "authed"; readonly key: ApiKey }
+  | { readonly kind: "anon" };
+
+export const parsePositive = boundary(
+  [Shape.big],
+  (x): ParseResult => {
+    if (x > 0n) {
+      return { kind: "ok", value: x };
+    }
+    return { kind: "err", message: "non-positive" };
+  },
+);
+
+export const describeResult = boundary(
+  [Shape.union("kind", { ok: Shape.record({ value: Shape.big }), err: Shape.record({ message: Shape.str }) })],
+  (r: ParseResult): string => (r.kind === "ok" ? "OK" : "ERR:" + r.message),
+);
+
+export const advanceOrder = boundary(
+  [Shape.union("kind", { draft: Shape.record({}), paid: Shape.record({}), shipped: Shape.record({}) })],
+  (s: OrderState): OrderState => {
+    if (s.kind === "paid") {
+      return { kind: "shipped" };
+    } else if (s.kind === "draft") {
+      return { kind: "paid" };
+    } else {
+      return s;
+    }
+  },
+);
+
+export const describeAuth = boundary(
+  [Shape.union("kind", { authed: Shape.record({ key: Shape.secret(ApiKey) }), anon: Shape.record({}) })],
+  (ctx: AuthCtx): string => (ctx.kind === "authed" ? "AUTHED" : "ANON"),
+);
+
+export const relayAuth = boundary(
+  [Shape.union("kind", { authed: Shape.record({ key: Shape.secret(ApiKey) }), anon: Shape.record({}) })],
+  (ctx: AuthCtx): AuthCtx => {
+    if (ctx.kind === "authed") {
+      return { kind: "authed", key: ctx.key };
+    }
+    return { kind: "anon" };
+  },
+);
 `,
 };
 
@@ -289,6 +345,14 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       { mod: "api", v8Mod: () => apiMod, fn: "boolLogic", args: [false, false] },
       { mod: "api", v8Mod: () => apiMod, fn: "c2UndefName", args: [undefined, "FALLBACK"] },
       { mod: "api", v8Mod: () => apiMod, fn: "c2UndefName", args: ["OK", "FALLBACK"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "parsePositive", args: [42n] },
+      { mod: "api", v8Mod: () => apiMod, fn: "parsePositive", args: [0n] },
+      { mod: "api", v8Mod: () => apiMod, fn: "parsePositive", args: [-7n] },
+      { mod: "api", v8Mod: () => apiMod, fn: "describeResult", args: [{ kind: "ok", value: 99n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "describeResult", args: [{ kind: "err", message: "bad" }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "draft" }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "paid" }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "advanceOrder", args: [{ kind: "shipped" }] },
     ];
 
     for (const c of cases) {
@@ -360,6 +424,42 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       assert.equal(leanHas.value, expected);
       assert.equal(hasApiKey(arg), expected);
     }
+
+    // 4. Secret inside a union variant: public result may depend on .kind while invariant across k1 != k2!
+    const describeAuth = apiMod["describeAuth"] as (ctx: unknown) => string;
+    const relayAuth = apiMod["relayAuth"] as (ctx: unknown) => { readonly kind: string; readonly key?: unknown };
+
+    const auth1 = { kind: "authed", key: k1 };
+    const auth2 = { kind: "authed", key: k2 };
+    const anon = { kind: "anon" };
+
+    const leanDesc1 = runKernelEval(project, "api", "describeAuth", [auth1]);
+    const leanDesc2 = runKernelEval(project, "api", "describeAuth", [auth2]);
+    const leanDescAnon = runKernelEval(project, "api", "describeAuth", [anon]);
+    assert.equal(leanDesc1.ok, true, JSON.stringify(leanDesc1));
+    assert.equal(leanDesc2.ok, true, JSON.stringify(leanDesc2));
+    assert.equal(leanDescAnon.ok, true, JSON.stringify(leanDescAnon));
+    assert.equal(describeAuth(auth1), "AUTHED");
+    assert.equal(describeAuth(auth2), "AUTHED");
+    assert.equal(describeAuth(anon), "ANON");
+    assert.equal(leanDesc1.value, "AUTHED");
+    assert.equal(leanDesc2.value, "AUTHED");
+    assert.equal(leanDescAnon.value, "ANON");
+
+    const leanRelay1 = runKernelEval(project, "api", "relayAuth", [auth1]);
+    const leanRelay2 = runKernelEval(project, "api", "relayAuth", [auth2]);
+    const leanRelayAnon = runKernelEval(project, "api", "relayAuth", [anon]);
+    assert.equal(leanRelay1.ok, true, JSON.stringify(leanRelay1));
+    assert.equal(leanRelay2.ok, true, JSON.stringify(leanRelay2));
+    assert.equal(leanRelayAnon.ok, true, JSON.stringify(leanRelayAnon));
+    const v8Relay1 = relayAuth(auth1);
+    const v8Relay2 = relayAuth(auth2);
+    const v8RelayAnon = relayAuth(anon);
+    assert.deepEqual(v8Relay1, leanRelay1.value);
+    assert.deepEqual(v8Relay2, leanRelay2.value);
+    assert.deepEqual(v8RelayAnon, leanRelayAnon.value);
+    assert.equal(ApiKey.reveal(v8Relay1.key), "sk-live-secret-alpha-001");
+    assert.equal(ApiKey.reveal(v8Relay2.key), "sk-live-totally-different-999");
   });
 
   it("Opaque Non-Owner Non-Interference Differential: routing module matches across Lean evalDAG and V8", () => {

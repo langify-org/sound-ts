@@ -245,6 +245,8 @@ mutual
                   fp "Infer<...> requires 'Infer<typeof BrandName>'." sp
                 pure (.ref (← expectIdent fp target "Infer<typeof ...>"))
             | _ => fail fp "E_SYNTAX" "Infer<...> requires 'Infer<typeof BrandName>'." sp
+        | "LiteralType", [litNode] => do
+            pure (.strLit (← expectStringLit fp litNode "Literal type"))
         | "TypeLiteral", [l, membersNode, r] => do
             guardSyntax (isTok "OpenBraceToken" "{" l && isTok "CloseBraceToken" "}" r)
               fp "Malformed record type literal." sp
@@ -313,12 +315,12 @@ mutual
             | some "big"  => pure (.prim "bigint")
             | some "bool" => pure (.prim "boolean")
             | some other  => fail fp "E_SYNTAX" s!"Unsupported Shape primitive 'Shape.{other}'." sp
-            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
+            | none => fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
         | "CallExpression", [callee, lp, argsNode, rp] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
-              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
+              fp "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
             let some method := matchShapeMember? callee
-              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
+              | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
             let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
             match hArgs : args with
             | [a] =>
@@ -336,28 +338,45 @@ mutual
                         have : sizeOf props < sizeOf argsNode := by
                           have h1 : sizeOf propsNode < sizeOf a' := by rw [hA']; simp; omega
                           omega
-                        pure (.record (← extractShapeFields fp props))
+                        pure (.record (← extractShapeFields fp "Shape.record" props))
                     | other => fail fp "E_SYNTAX" "Shape.record(...) requires an object literal." other.span
+                | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
+            | [discArg, variantsArg] =>
+                have hlt : sizeOf variantsArg < sizeOf args := by rw [hArgs]; simp; omega
+                match method with
+                | "union" =>
+                    let disc ← expectStringLit fp (unwrapParens discArg).1 "Shape.union discriminant"
+                    let ⟨v', hv'⟩ := unwrapParens variantsArg
+                    match hV' : v' with
+                    | .branch "ObjectLiteralExpression" _ [lb, propsNode, rb] => do
+                        guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                          fp "Shape.union(...) requires an object literal of variant shapes." sp
+                        let ⟨props, hp⟩ ← splitCommaList fp true propsNode "Shape.union"
+                        have : sizeOf props < sizeOf argsNode := by
+                          have h1 : sizeOf propsNode < sizeOf v' := by rw [hV']; simp; omega
+                          omega
+                        pure (.union disc (← extractShapeFields fp "Shape.union" props))
+                    | other => fail fp "E_SYNTAX" "Shape.union(...) requires an object literal of variant shapes." other.span
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
         | _, _ =>
-            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." sp
+            fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." sp
     | other =>
-        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record)." other.span
+        fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/opt/secret/record/union)." other.span
   termination_by sizeOf n
 
-  private def extractShapeFields (fp : String) :
+  private def extractShapeFields (fp ctx : String) :
       (ns : List TsCstNode) → ExtractM (List (String × RawShape))
     | [] => pure []
     | prop :: rest => do
         let field ← match prop with
           | .branch "PropertyAssignment" psp [keyNode, col, valNode] => do
               guardSyntax (isTok "ColonToken" ":" col)
-                fp "Shape.record(...) only allows plain 'key: shape' fields." psp
-              pure (← expectPropKey fp keyNode "Shape.record", ← extractShape fp valNode)
+                fp s!"{ctx}(...) only allows plain 'key: shape' fields." psp
+              pure (← expectPropKey fp keyNode ctx, ← extractShape fp valNode)
           | other =>
-              fail fp "E_SYNTAX" "Shape.record(...) only allows plain 'key: shape' fields." other.span
-        pure (field :: (← extractShapeFields fp rest))
+              fail fp "E_SYNTAX" s!"{ctx}(...) only allows plain 'key: shape' fields." other.span
+        pure (field :: (← extractShapeFields fp ctx rest))
   termination_by ns => sizeOf ns
 end
 

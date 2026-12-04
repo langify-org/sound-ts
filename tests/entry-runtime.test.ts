@@ -239,4 +239,131 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     );
     void _badSpec;
   });
+
+  it("supports Shape.union validation, deep-freezing, Brand/Opaque union carriers, and host-hazard rejection", () => {
+    const ResultShape = Shape.union("kind", {
+      ok: Shape.record({ value: Shape.big }),
+      err: Shape.record({ message: Shape.str }),
+    });
+    const CheckedResult = Brand("CheckedResult", ResultShape);
+    type CheckedResult = Infer<typeof CheckedResult>;
+
+    const StateToken = Opaque(
+      "StateToken",
+      Shape.union("kind", {
+        draft: Shape.record({}),
+        paid: Shape.record({ cents: Shape.big }),
+        shipped: Shape.record({}),
+      }),
+    );
+    type StateToken = Infer<typeof StateToken>;
+
+    // Brand x union: transparent narrowing + nominal spread protection
+    const okBranded = CheckedResult.wrap({ kind: "ok", value: 42n });
+    if (okBranded.kind === "ok") {
+      assert.equal(okBranded.value, 42n);
+      const kept: CheckedResult = okBranded;
+      assert.equal(kept.kind, "ok");
+    } else {
+      assert.fail("Expected ok variant");
+    }
+    const spreadUnion = { ...okBranded };
+    // @ts-expect-error Spread strips BrandNominalMarker and must NOT satisfy CheckedResult
+    const _forgedUnion: CheckedResult = spreadUnion;
+    // @ts-expect-error Raw union literal must NOT satisfy CheckedResult
+    const _rawUnion: CheckedResult = { kind: "ok", value: 42n };
+    void _forgedUnion;
+    void _rawUnion;
+
+    // Opaque x union: completely opaque until .unwrap
+    const tok = StateToken.wrap({ kind: "paid", cents: 250n });
+    const unwrapped = StateToken.unwrap(tok);
+    assert.equal(unwrapped.kind, "paid");
+    if (unwrapped.kind === "paid") {
+      assert.equal(unwrapped.cents, 250n);
+    }
+    // @ts-expect-error Direct discriminant read on Opaque union requires .unwrap
+    const _badKind = tok.kind;
+    void _badKind;
+
+    // Secret rejects Shape.union at runtime
+    assert.throws(
+      () => Secret("BadUnionSecret", ResultShape as unknown as Shape<string>),
+      TypeError,
+    );
+
+    // boundary + Shape.union validates & deep-freezes incoming and outgoing variants
+    const inspectResult = boundary([ResultShape], (r) => {
+      assert.ok(Object.isFrozen(r));
+      return r.kind === "ok"
+        ? { kind: "ok" as const, value: r.value + 1n }
+        : { kind: "err" as const, message: r.message + "!" };
+    });
+
+    const outOk = inspectResult({ kind: "ok", value: 9n });
+    assert.deepEqual(outOk, { kind: "ok", value: 10n });
+    assert.ok(Object.isFrozen(outOk));
+    assert.throws(() => {
+      (outOk as { kind: string }).kind = "err";
+    }, TypeError);
+
+    const outErr = inspectResult({ kind: "err", message: "boom" });
+    assert.deepEqual(outErr, { kind: "err", message: "boom!" });
+    assert.ok(Object.isFrozen(outErr));
+
+    // Rejects bad discriminant, prototype keys, missing/extra fields, wrong payload types, getters, symbols, cycles, classes
+    const rawInspect = inspectResult as (...a: unknown[]) => unknown;
+    assert.throws(() => rawInspect(null), TypeError);
+    assert.throws(() => rawInspect({}), TypeError);
+    assert.throws(() => rawInspect({ kind: "unknown", value: 1n }), TypeError);
+    assert.throws(() => rawInspect({ kind: "toString" }), TypeError);
+    assert.throws(() => rawInspect({ kind: "__proto__" }), TypeError);
+    assert.throws(() => rawInspect({ kind: 123 }), TypeError);
+    assert.throws(() => rawInspect({ kind: "\uD800" }), TypeError);
+    assert.throws(() => rawInspect({ kind: "ok" }), TypeError);
+    assert.throws(() => rawInspect({ kind: "ok", value: 1n, extra: true }), TypeError);
+    assert.throws(() => rawInspect({ kind: "ok", value: "not-a-bigint" }), TypeError);
+    assert.throws(() => rawInspect({ kind: "err", message: "\uD800" }), TypeError);
+    assert.throws(() => rawInspect({ kind: "ok", value: 1n, [Symbol("s")]: 1 }), TypeError);
+
+    const getterDisc = {
+      get kind(): string {
+        return "ok";
+      },
+      value: 1n,
+    };
+    assert.throws(() => rawInspect(getterDisc), TypeError);
+
+    class FakeVariant {
+      kind = "ok";
+      value = 1n;
+    }
+    assert.throws(() => rawInspect(new FakeVariant()), TypeError);
+
+    // Descriptor construction guards for Shape.union
+    assert.throws(() => Shape.union("", { a: Shape.record({}), b: Shape.record({}) }), TypeError);
+    assert.throws(() => Shape.union("__proto__", { a: Shape.record({}), b: Shape.record({}) }), TypeError);
+    assert.throws(() => Shape.union("\uD800", { a: Shape.record({}), b: Shape.record({}) }), TypeError);
+    assert.throws(() => Shape.union("kind", { only: Shape.record({}) }), TypeError);
+    assert.throws(
+      () => Shape.union("kind", { a: Shape.str as unknown as Shape<Record<string, unknown>>, b: Shape.record({}) }),
+      TypeError,
+    );
+    assert.throws(
+      () => Shape.union("kind", { a: Shape.record({ kind: Shape.str }), b: Shape.record({}) }),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        Shape.union(
+          "kind",
+          Object.defineProperty(
+            { a: Shape.record({}) },
+            "__proto__",
+            { value: Shape.record({}), enumerable: true },
+          ),
+        ),
+      TypeError,
+    );
+  });
 });

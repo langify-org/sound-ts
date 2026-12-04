@@ -32,14 +32,20 @@ open Residual
 /-! ## 1. Error Monad, Context, Topological Sort & Identifier Hygiene -/
 
 inductive CtxEntry where
-  | val    (ty : DataTy)
-  | fn     (sig : FnSig)
-  | modRec (exports : List (String × ExportSig))
+  | val            (ty : DataTy)
+  | narrowedSingle (disc : String) (tag : String) (fields : List (String × Bool × BaseTy))
+                   (origBase : BaseTy)
+  | narrowedSub    (disc : String) (remVariants : List (String × List (String × Bool × BaseTy)))
+                   (origBase : BaseTy)
+  | fn             (sig : FnSig)
+  | modRec         (exports : List (String × ExportSig))
 
 @[reducible] def CtxEntry.toRTy : CtxEntry → RTy tsPrimSig
-  | .val d     => d.toRTy
-  | .fn f      => f.toRTy
-  | .modRec es => exportsToRTy es
+  | .val d                   => d.toRTy
+  | .narrowedSingle _ _ fs _ => fieldsToRTy fs
+  | .narrowedSub _ vs _      => variantsToRTy vs
+  | .fn f                    => f.toRTy
+  | .modRec es               => exportsToRTy es
 
 inductive Ctx : List (RTy tsPrimSig) → Type where
   | nil  : Ctx []
@@ -55,6 +61,16 @@ def Ctx.lookup : ∀ {Γ}, Ctx Γ → String → Option (CtxHit Γ)
   | _, .cons n e rest, target =>
       if n == target then some ⟨e, .here⟩
       else (rest.lookup target).map (fun ⟨e', m⟩ => ⟨e', .there m⟩)
+
+def Ctx.lookupOrigBase : ∀ {Γ}, Ctx Γ → String → (target : BaseTy) → Option (Mem target.toRTy Γ)
+  | _, .nil, _, _ => none
+  | _, .cons n (.val ⟨false, b⟩) rest, name, target =>
+      if n == name then
+        if h : b = target then some (h ▸ .here)
+        else (rest.lookupOrigBase name target).map .there
+      else (rest.lookupOrigBase name target).map .there
+  | _, .cons _ _ rest, name, target =>
+      (rest.lookupOrigBase name target).map .there
 
 def Ctx.contains {Γ} (ctx : Ctx Γ) (name : String) : Bool :=
   (ctx.lookup name).isSome
@@ -113,8 +129,62 @@ private structure TagInfo where
   kind    : TagKind
   deriving DecidableEq
 
+private inductive VariantFieldTy where
+  | data   (ty : DataTy)
+  | strLit (val : String)
+  deriving DecidableEq
+
+private def hasStrLitField (fs : List (String × RawType)) : Bool :=
+  fs.any fun (_, t) => match t with | .strLit _ => true | _ => false
+
+private def extractVariantPayload (fp disc : String) (sp : Span) :
+    List (String × VariantFieldTy) → ElabM (List (String × Bool × BaseTy))
+  | [] => pure []
+  | (k, vt) :: rest =>
+      if k == disc then extractVariantPayload fp disc sp rest
+      else match vt with
+        | .data ⟨opt, b⟩ => do
+            let rs ← extractVariantPayload fp disc sp rest
+            pure ((k, (opt, b)) :: rs)
+        | .strLit _ =>
+            fail fp "E_STRLIT_OUTSIDE_UNION"
+              s!"String literal type on non-discriminant field '{k}' is not supported." sp
+
+private def buildDiscUnion (fp : String) (sp : Span)
+    (members : List (List (String × VariantFieldTy))) : ElabM BaseTy := do
+  let firstStrLitKeys : List String := match members with
+    | []     => []
+    | m :: _ => m.filterMap fun (k, vt) => match vt with | .strLit _ => some k | .data _ => none
+  let commonDiscKeys := firstStrLitKeys.filter fun k =>
+    members.all fun m => match lookupAssoc m k with | some (.strLit _) => true | _ => false
+  match commonDiscKeys with
+  | [] =>
+      fail fp "E_NO_DISCRIMINANT"
+        "Discriminated union members have no common string-literal discriminant field." sp
+  | [disc] =>
+      if disc.isEmpty || disc == "__proto__" then
+        fail fp "E_INVALID_DISCRIMINANT"
+          "Discriminated union discriminant field must be a non-empty valid field name." sp
+      let variants ← members.mapM fun (m : List (String × VariantFieldTy)) => do
+        match lookupAssoc m disc with
+        | some (.strLit tag) =>
+            checkValidFieldName fp tag sp
+            let payload ← extractVariantPayload fp disc sp m
+            pure (tag, sortFields payload)
+        | _ =>
+            fail fp "E_NO_DISCRIMINANT"
+              s!"Union member is missing string-literal discriminant '{disc}'." sp
+      if hasDuplicateNames (variants.map (·.1)) then
+        fail fp "E_DUPLICATE_VARIANT_TAG"
+          s!"Duplicate variant tag for discriminant '{disc}' in union type." sp
+      pure (.union disc (sortFields variants))
+  | _ :: _ :: _ =>
+      fail fp "E_AMBIGUOUS_DISCRIMINANT"
+        s!"Discriminated union has ambiguous discriminant fields: [{String.intercalate ", " commonDiscKeys}]." sp
+
 mutual
-  private def resolveRawType (fp : String) (typeEnv : List (String × DataTy)) (sp : Span) :
+  private def resolveRawType (fp : String) (typeEnv : List (String × DataTy))
+      (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span) :
       RawType → ElabM DataTy
     | .prim "string"    => pure (.plain .str)
     | .prim "bigint"    => pure (.plain .big)
@@ -123,35 +193,90 @@ mutual
         fail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
     | .prim other =>
         fail fp "E_UNSUPPORTED_TYPE" s!"Unsupported primitive type '{other}' in v0.1." sp
+    | .strLit _ =>
+        fail fp "E_STRLIT_OUTSIDE_UNION"
+          "String literal types are only allowed as discriminant fields in discriminated union variants." sp
     | .ref name =>
         match lookupAssoc typeEnv name with
         | some d => pure d
-        | none   => fail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+        | none   =>
+            if (lookupAssoc varEnv name).isSome then
+              fail fp "E_STRLIT_OUTSIDE_UNION"
+                s!"Variant record alias '{name}' with string-literal field(s) can only be used inside a discriminated union." sp
+            else
+              fail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           fail fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
-        let resolved ← resolveRawTypeFields fp typeEnv sp fs
+        let resolved ← resolveRawTypeFields fp typeEnv varEnv sp fs
         pure (.plain (.record (sortFields resolved)))
-    | .union [a, b] => do
-        match a, b with
-        | .prim "undefined", other | other, .prim "undefined" =>
-            let d ← resolveRawType fp typeEnv sp other
-            if d.opt then
-              fail fp "E_NESTED_OPTIONAL" "Nested optional '(T | undefined) | undefined' is not allowed." sp
-            else pure (.optional d.base)
-        | _, _ =>
-            fail fp "E_UNSUPPORTED_UNION" "Only 'T | undefined' unions are supported in v0.1." sp
-    | .union _ =>
-        fail fp "E_UNSUPPORTED_UNION" "Only 'T | undefined' unions are supported in v0.1." sp
+    | .union [.prim "undefined", .prim "undefined"] =>
+        fail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
+    | .union [.prim "undefined", other] | .union [other, .prim "undefined"] => do
+        let d ← resolveRawType fp typeEnv varEnv sp other
+        if d.opt then
+          fail fp "E_NESTED_OPTIONAL" "Nested optional '(T | undefined) | undefined' is not allowed." sp
+        else pure (.optional d.base)
+    | .union members =>
+        if members.length < 2 then
+          fail fp "E_UNSUPPORTED_UNION" "Union type requires at least 2 members." sp
+        else do
+          let resolvedMembers ← resolveRawUnionMembers fp typeEnv varEnv sp members
+          pure (.plain (← buildDiscUnion fp sp resolvedMembers))
+  termination_by t => sizeOf t
 
-  private def resolveRawTypeFields (fp : String) (typeEnv : List (String × DataTy)) (sp : Span) :
+  private def resolveRawTypeFields (fp : String) (typeEnv : List (String × DataTy))
+      (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span) :
       List (String × RawType) → ElabM (List (String × Bool × BaseTy))
     | [] => pure []
     | (k, t) :: rest => do
         checkValidFieldName fp k sp
-        let d ← resolveRawType fp typeEnv sp t
-        let rs ← resolveRawTypeFields fp typeEnv sp rest
+        let d ← resolveRawType fp typeEnv varEnv sp t
+        let rs ← resolveRawTypeFields fp typeEnv varEnv sp rest
         pure ((k, (d.opt, d.base)) :: rs)
+  termination_by fs => sizeOf fs
+
+  private def resolveRawVariantFields (fp : String) (typeEnv : List (String × DataTy))
+      (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span) :
+      List (String × RawType) → ElabM (List (String × VariantFieldTy))
+    | [] => pure []
+    | (k, t) :: rest => do
+        checkValidFieldName fp k sp
+        let vt ← match t with
+          | .strLit val => pure (.strLit val)
+          | other       => pure (.data (← resolveRawType fp typeEnv varEnv sp other))
+        let rs ← resolveRawVariantFields fp typeEnv varEnv sp rest
+        pure ((k, vt) :: rs)
+  termination_by fs => sizeOf fs
+
+  private def resolveRawUnionMembers (fp : String) (typeEnv : List (String × DataTy))
+      (varEnv : List (String × List (String × VariantFieldTy))) (sp : Span) :
+      List RawType → ElabM (List (List (String × VariantFieldTy)))
+    | [] => pure []
+    | m :: rest => do
+        let mFs ← match m with
+          | .record fs =>
+              if hasDuplicateNames (fs.map (·.1)) then
+                fail fp "E_DUPLICATE_FIELD" "Duplicate field name in union variant record." sp
+              resolveRawVariantFields fp typeEnv varEnv sp fs
+          | .ref name =>
+              match lookupAssoc varEnv name with
+              | some vfs => pure vfs
+              | none =>
+                  match lookupAssoc typeEnv name with
+                  | some ⟨false, .record fs⟩ =>
+                      pure (fs.map fun (k, o, b) => (k, .data ⟨o, b⟩))
+                  | some d =>
+                      fail fp "E_UNSUPPORTED_UNION"
+                        s!"Discriminated union member '{name}' has non-record type '{d.pretty}' (nested unions without 'undefined' are not allowed)." sp
+                  | none =>
+                      fail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+          | _ =>
+              fail fp "E_UNSUPPORTED_UNION"
+                "Discriminated union members must be record types (or 'T | undefined' for optional types)." sp
+        let rs ← resolveRawUnionMembers fp typeEnv varEnv sp rest
+        pure (mFs :: rs)
+  termination_by ms => sizeOf ms
 end
 
 mutual
@@ -177,6 +302,16 @@ mutual
           fail fp "E_DUPLICATE_FIELD" "Duplicate field name in Shape.record." sp
         let resolved ← resolveRawShapeFields fp tagScope sp fs
         pure (.plain (.record (sortFields resolved)))
+    | .union disc rawVs => do
+        if disc.isEmpty || disc == "__proto__" then
+          fail fp "E_INVALID_DISCRIMINANT"
+            "Shape.union discriminant must be a non-empty string (and not '__proto__')." sp
+        if rawVs.length < 2 then
+          fail fp "E_UNSUPPORTED_UNION" "Shape.union requires at least 2 variants." sp
+        if hasDuplicateNames (rawVs.map (·.1)) then
+          fail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate variant tag in Shape.union." sp
+        let resolved ← resolveRawShapeVariants fp tagScope disc sp rawVs
+        pure (.plain (.union disc (sortFields resolved)))
 
   private def resolveRawShapeFields (fp : String) (tagScope : List (String × TagInfo)) (sp : Span) :
       List (String × RawShape) → ElabM (List (String × Bool × BaseTy))
@@ -186,6 +321,26 @@ mutual
         let d ← resolveRawShape fp tagScope sp s
         let rs ← resolveRawShapeFields fp tagScope sp rest
         pure ((k, (d.opt, d.base)) :: rs)
+
+  private def resolveRawShapeVariants (fp : String) (tagScope : List (String × TagInfo))
+      (disc : String) (sp : Span) :
+      List (String × RawShape) → ElabM (List (String × List (String × Bool × BaseTy)))
+    | [] => pure []
+    | (tag, vShape) :: rest => do
+        checkValidFieldName fp tag sp
+        match vShape with
+        | .record fs =>
+            if hasDuplicateNames (fs.map (·.1)) then
+              fail fp "E_DUPLICATE_FIELD" s!"Duplicate field name in Shape.union variant '{tag}'." sp
+            if (fs.map (·.1)).contains disc then
+              fail fp "E_DUPLICATE_FIELD"
+                s!"Shape.union variant '{tag}' payload cannot shadow discriminant field '{disc}'." sp
+            let resolvedFs ← resolveRawShapeFields fp tagScope sp fs
+            let rs ← resolveRawShapeVariants fp tagScope disc sp rest
+            pure ((tag, sortFields resolvedFs) :: rs)
+        | _ =>
+            fail fp "E_UNSUPPORTED_SHAPE"
+              s!"Shape.union variant '{tag}' must be a Shape.record(...)." sp
 end
 
 /-! ## 3. Context Renamings, `LetChain`, & Currying (`mkLams`) -/
@@ -647,6 +802,7 @@ private structure ElabEnv (brands : List BrandMeta) where
   fp       : String
   modName  : Mod
   typeEnv  : List (String × DataTy)
+  varEnv   : List (String × List (String × VariantFieldTy))
   tagScope : List (String × TagInfo)
 
 private def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
@@ -721,9 +877,72 @@ private def projectField {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrim
       if k == target then some ⟨⟨opt, b⟩, .fst e⟩
       else projectField target rest (.snd e)
 
+private def injectVariantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (targetTag : String) :
+    (vs : List (String × List (String × Bool × BaseTy))) →
+    (targetFs : List (String × Bool × BaseTy)) →
+    Term tsPrimSig pol m Γ (fieldsToRTy targetFs) →
+    Option (Term tsPrimSig pol m Γ (variantsToRTy vs))
+  | [], _, _ => none
+  | [(t, fs)], targetFs, payload =>
+      if t == targetTag then
+        if h : fs = targetFs then some (h ▸ payload) else none
+      else none
+  | (t, fs) :: v :: rest, targetFs, payload =>
+      if t == targetTag then
+        if h : fs = targetFs then some (.inl (h ▸ payload)) else none
+      else
+        (injectVariantTerm targetTag (v :: rest) targetFs payload).map .inr
+
+private def readDiscriminantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (vs : List (String × List (String × Bool × BaseTy))) →
+    Term tsPrimSig pol m Γ (variantsToRTy vs) →
+    Term tsPrimSig pol m Γ (.base .str)
+  | [], _ => .lit (.str "")
+  | [(tag, _)], _ => .lit (.str tag)
+  | (tag, _) :: v :: rest, scrut =>
+      .caseSum scrut (.lit (.str tag)) (readDiscriminantTerm (v :: rest) (.var .here))
+
+private structure SplitVariantRes (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  targetFs     : List (String × Bool × BaseTy)
+  remVs        : List (String × List (String × Bool × BaseTy))
+  hRemNonEmpty : remVs ≠ []
+  term         : Term tsPrimSig pol m Γ (.sum (fieldsToRTy targetFs) (variantsToRTy remVs))
+
+private def splitVariantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (targetTag : String) :
+    (vs : List (String × List (String × Bool × BaseTy))) →
+    Term tsPrimSig pol m Γ (variantsToRTy vs) →
+    Option (SplitVariantRes pol m Γ)
+  | [], _ | [_], _ => none
+  | [(t₁, fs₁), (t₂, fs₂)], scrut =>
+      if t₁ == targetTag then
+        some ⟨fs₁, [(t₂, fs₂)], by simp, scrut⟩
+      else if t₂ == targetTag then
+        some ⟨fs₂, [(t₁, fs₁)], by simp,
+          .caseSum scrut (.inr (.var .here)) (.inl (.var .here))⟩
+      else none
+  | (t, fs) :: v₁ :: v₂ :: rest, scrut =>
+      if t == targetTag then
+        some ⟨fs, v₁ :: v₂ :: rest, by simp, scrut⟩
+      else
+        match splitVariantTerm targetTag (v₁ :: v₂ :: rest) (.var .here) with
+        | none => none
+        | some ⟨tFs, remTail, hNe, subSplit⟩ =>
+            match remTail, hNe, subSplit with
+            | [], hNe, _ => False.elim (hNe rfl)
+            | rHead :: rRest, _, subSplit' =>
+                some ⟨tFs, (t, fs) :: rHead :: rRest, by simp,
+                  .caseSum scrut
+                    (.inr (.inl (.var .here)))
+                    (.caseSum subSplit'
+                      (.inl (.var .here))
+                      (.inr (.inr (.var .here))))⟩
+
 private def extractUndefTest : RawExpr → Option (String × Bool)
   | .bin "===" (.var n _) (.undefLit _) _ | .bin "===" (.undefLit _) (.var n _) _ => some (n, true)
   | .bin "!==" (.var n _) (.undefLit _) _ | .bin "!==" (.undefLit _) (.var n _) _ => some (n, false)
+  | .un "!" inner _ => (extractUndefTest inner).map fun (n, eq) => (n, !eq)
   | _ => none
 
 private structure UndefNarrow (Γ : List (RTy tsPrimSig)) where
@@ -739,21 +958,60 @@ private def findUndefNarrow {Γ : List (RTy tsPrimSig)} (ctx : Ctx Γ) (cond : R
   | some ⟨.val ⟨true, base⟩, mem⟩ => some ⟨vName, base, isEqUndef, mem⟩
   | _ => none
 
-private def elabNarrowBranch {pol : BoundaryPolicy} {m : Mod}
+private def extractDiscTest : RawExpr → Option (String × String × String × Bool)
+  | .bin "===" (.prop (.var vName _) field _) (.strLit tag _) _
+  | .bin "===" (.strLit tag _) (.prop (.var vName _) field _) _ => some (vName, field, tag, true)
+  | .bin "!==" (.prop (.var vName _) field _) (.strLit tag _) _
+  | .bin "!==" (.strLit tag _) (.prop (.var vName _) field _) _ => some (vName, field, tag, false)
+  | .un "!" inner _ => (extractDiscTest inner).map fun (v, f, t, eq) => (v, f, t, !eq)
+  | _ => none
+
+private structure DiscNarrow (brands : List BrandMeta) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  name     : String
+  disc     : String
+  tag      : String
+  isEq     : Bool
+  origBase : BaseTy
+  split    : SplitVariantRes (projectPol brands) m Γ
+
+private def findDiscNarrow {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (ctx : Ctx Γ) (cond : RawExpr) : Option (DiscNarrow brands m Γ) := do
+  let (vName, field, tag, isEq) ← extractDiscTest cond
+  match ctx.lookup vName with
+  | some ⟨.val ⟨false, origBase⟩, mem⟩ =>
+      match unwrapTransparent (brands := brands) (m := m) origBase (.var mem) with
+      | ⟨.union disc vs, scrut⟩ =>
+          if field == disc then
+            (splitVariantTerm tag vs scrut).map fun sp =>
+              ⟨vName, disc, tag, isEq, origBase, sp⟩
+          else none
+      | _ => none
+  | some ⟨.narrowedSub disc remVs origBase, mem⟩ =>
+      if field == disc then
+        (splitVariantTerm tag remVs (.var mem)).map fun sp =>
+          ⟨vName, disc, tag, isEq, origBase, sp⟩
+      else none
+  | _ => none
+
+private def elabNarrowBranch {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)} {τ : RTy tsPrimSig}
-    (octx : OblCtx pol m impTys Γ_mod)
-    (pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     (ctx : Ctx (extra ++ Γ_mod)) (cond : RawExpr)
-    (elabCond : ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) .bool × List (CallObl pol impTys)))
+    (elabCond : ElabM (Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) .bool ×
+      List (CallObl (projectPol brands) impTys)))
     (elabThn : ∀ {extra'},
-      PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (extra' ++ Γ_mod) →
-      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × List (CallObl pol impTys)))
+      ElabM (Term tsPrimSig (projectPol brands) m (extra' ++ Γ_mod) τ ×
+        List (CallObl (projectPol brands) impTys)))
     (elabEls : ∀ {extra'},
-      PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (extra' ++ Γ_mod) →
-      ElabM (Term tsPrimSig pol m (extra' ++ Γ_mod) τ × List (CallObl pol impTys))) :
-    ElabM (Term tsPrimSig pol m (extra ++ Γ_mod) τ × List (CallObl pol impTys)) := do
+      ElabM (Term tsPrimSig (projectPol brands) m (extra' ++ Γ_mod) τ ×
+        List (CallObl (projectPol brands) impTys))) :
+    ElabM (Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) τ ×
+      List (CallObl (projectPol brands) impTys)) := do
   match findUndefNarrow ctx cond with
   | some ⟨vName, base, isEqUndef, mem⟩ =>
       let scrutC := octx.lc.closeSmart extra (.var mem)
@@ -770,11 +1028,34 @@ private def elabNarrowBranch {pol : BoundaryPolicy} {m : Mod}
         let (elsT, elsObs) ← elabEls pfUndef ctxUndef
         pure (.caseSum (.var mem) thnT elsT, thnObs ++ elsObs)
   | none =>
-      let (condT, condObs) ← elabCond
-      let condC := octx.lc.closeSmart extra condT
-      let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
-      let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
-      pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
+      match findDiscNarrow (brands := brands) (m := m) ctx cond with
+      | some ⟨vName, disc, tag, isEq, origBase, ⟨targetFs, remVs, hRemNe, splitTerm⟩⟩ =>
+          let splitC := octx.lc.closeSmart extra splitTerm
+          let pfHit := pf.append (.assumeInl splitC .nil)
+          let pfMiss := pf.append (.assumeInr splitC .nil)
+          let ctxHit : Ctx ((fieldsToRTy targetFs :: extra) ++ Γ_mod) :=
+            Ctx.cons vName (.narrowedSingle disc tag targetFs origBase) ctx
+          let ctxMiss : Ctx ((variantsToRTy remVs :: extra) ++ Γ_mod) :=
+            match remVs, hRemNe with
+            | [], hNe => False.elim (hNe rfl)
+            | [(otherTag, otherFs)], _ =>
+                Ctx.cons vName (.narrowedSingle disc otherTag otherFs origBase) ctx
+            | v₁ :: v₂ :: rest, _ =>
+                Ctx.cons vName (.narrowedSub disc (v₁ :: v₂ :: rest) origBase) ctx
+          if isEq then
+            let (thnT, thnObs) ← elabThn pfHit ctxHit
+            let (elsT, elsObs) ← elabEls pfMiss ctxMiss
+            pure (.caseSum splitTerm thnT elsT, thnObs ++ elsObs)
+          else
+            let (thnT, thnObs) ← elabThn pfMiss ctxMiss
+            let (elsT, elsObs) ← elabEls pfHit ctxHit
+            pure (.caseSum splitTerm elsT thnT, elsObs ++ thnObs)
+      | none =>
+          let (condT, condObs) ← elabCond
+          let condC := octx.lc.closeSmart extra condT
+          let (thnT, thnObs) ← elabThn (pf.append (.assumeTrue condC .nil)) ctx
+          let (elsT, elsObs) ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
+          pure (.ite condT thnT elsT, condObs ++ thnObs ++ elsObs)
 
 private def bigArithOp? : String → Option (TsOp2 .big .big .big)
   | "-" => some .bigSub
@@ -790,6 +1071,14 @@ private def bigCmpOp? : String → Option (TsPred2 .big .big × Bool)
 
 private theorem rawExpr_sizeOf_pos (r : RawExpr) : 0 < sizeOf r := by
   cases r <;> simp <;> omega
+
+private theorem sizeOf_filter_le {α : Type} [SizeOf α] (p : α → Bool) :
+    ∀ (xs : List α), sizeOf (xs.filter p) ≤ sizeOf xs
+  | [] => Nat.le_refl _
+  | x :: xs => by
+      have ih := sizeOf_filter_le p xs
+      simp only [List.filter]
+      cases p x <;> simp <;> omega
 
 private def checkValidRawFields (fp : String) (fs : List (String × RawExpr)) (sp : Span) :
     ElabM { sorted : List (String × RawExpr) // sizeOf sorted = sizeOf fs } := do
@@ -818,6 +1107,11 @@ mutual
     | .var name sp  =>
         match ctx.lookup name with
         | some ⟨.val d, mem⟩ => pure (⟨d, .var mem⟩, [])
+        | some ⟨.narrowedSingle _ _ _ origBase, _⟩
+        | some ⟨.narrowedSub _ _ origBase, _⟩ =>
+            match ctx.lookupOrigBase name origBase with
+            | some origMem => pure (⟨.plain origBase, .var origMem⟩, [])
+            | none => fail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
         | some ⟨.fn _, _⟩ =>
             fail env.fp "E_FIRST_ORDER" s!"Function '{name}' is first-order and cannot be used as a value." sp
         | _ => fail env.fp "E_UNKNOWN_VAR" s!"Unknown identifier '{name}'." sp
@@ -880,19 +1174,51 @@ mutual
         let (⟨fields, t⟩, obs) ← synthRecordFields env octx pf ctx sorted
         pure (⟨.plain (.record fields), t⟩, obs)
     | .prop target field sp => do
-        let (⟨d, t⟩, obs) ← synthExpr env octx pf ctx target
-        match d, t with
-        | ⟨true, b⟩, _ =>
-            fail env.fp "E_NULLABLE_DEREF"
-              s!"Cannot read property '.{field}' on optional '{b.pretty} | undefined' before narrowing." sp
-        | ⟨false, b⟩, t =>
-            match unwrapTransparent b t with
-            | ⟨.record fs, rt⟩ =>
-                match projectField field fs rt with
-                | some hit => pure (hit, obs)
-                | none => fail env.fp "E_UNKNOWN_FIELD" s!"Record has no field '.{field}'." sp
-            | ⟨other, _⟩ =>
-                fail env.fp "E_NOT_RECORD" s!"Cannot read property '.{field}' on '{other.pretty}'." sp
+        let narrowedHit? : Option (ElabM ((Σ d : DataTy, Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) d.toRTy) ×
+            List (CallObl (projectPol brands) impTys))) :=
+          match target with
+          | .var vName _ =>
+              match ctx.lookup vName with
+              | some ⟨.narrowedSingle disc tag fs _, mem⟩ =>
+                  some (
+                    if field == disc then
+                      pure (⟨.plain .str, .lit (.str tag)⟩, [])
+                    else
+                      match projectField field fs (.var mem) with
+                      | some hit => pure (hit, [])
+                      | none => fail env.fp "E_UNKNOWN_FIELD"
+                          s!"Variant '{tag}' has no field '.{field}'." sp)
+              | some ⟨.narrowedSub disc remVs _, mem⟩ =>
+                  some (
+                    if field == disc then
+                      pure (⟨.plain .str, readDiscriminantTerm remVs (.var mem)⟩, [])
+                    else
+                      fail env.fp "E_UNKNOWN_FIELD"
+                        s!"Cannot read property '.{field}' on union before narrowing on '.{disc}'." sp)
+              | _ => none
+          | _ => none
+        if let some res := narrowedHit? then
+          res
+        else
+          let (⟨d, t⟩, obs) ← synthExpr env octx pf ctx target
+          match d, t with
+          | ⟨true, b⟩, _ =>
+              fail env.fp "E_NULLABLE_DEREF"
+                s!"Cannot read property '.{field}' on optional '{b.pretty} | undefined' before narrowing." sp
+          | ⟨false, b⟩, t =>
+              match unwrapTransparent b t with
+              | ⟨.record fs, rt⟩ =>
+                  match projectField field fs rt with
+                  | some hit => pure (hit, obs)
+                  | none => fail env.fp "E_UNKNOWN_FIELD" s!"Record has no field '.{field}'." sp
+              | ⟨.union disc vs, ut⟩ =>
+                  if field == disc then
+                    pure (⟨.plain .str, readDiscriminantTerm vs ut⟩, obs)
+                  else
+                    fail env.fp "E_UNKNOWN_FIELD"
+                      s!"Cannot read property '.{field}' on union before narrowing on '.{disc}'." sp
+              | ⟨other, _⟩ =>
+                  fail env.fp "E_NOT_RECORD" s!"Cannot read property '.{field}' on '{other.pretty}'." sp
     | .ite _ _ _ sp =>
         fail env.fp "E_ITE_NEEDS_TYPE"
           "Ternary expression requires an expected type (return, typed const, argument, or typed field)." sp
@@ -1083,7 +1409,81 @@ mutual
             | false, t => t
             | true,  t => .inl t
           pure (wrapOpt opt inner, obs)
+    | ⟨opt, .union disc variants⟩, .obj rawFs sp => do
+        let ⟨sorted, hSz⟩ ← checkValidRawFields env.fp rawFs sp
+        let some discExpr := lookupAssoc sorted disc
+          | fail env.fp "E_FIELD_MISMATCH"
+              s!"Union object literal is missing discriminant field '{disc}'." sp
+        let tag ← match discExpr with
+          | .strLit s _ => pure s
+          | _ =>
+              fail env.fp "E_INVALID_DISCRIMINANT"
+                s!"Discriminant field '{disc}' in union literal must be a string literal." sp
+        let some expFs := lookupAssoc variants tag
+          | fail env.fp "E_UNKNOWN_VARIANT"
+              s!"Unknown variant tag '{tag}' for union discriminant '{disc}'." sp
+        let payloadRawFs := sorted.filter (fun p => p.1 != disc)
+        if payloadRawFs.map (·.1) != expFs.map (·.1) then
+          fail env.fp "E_FIELD_MISMATCH"
+            s!"Union variant '{tag}' keys [{String.intercalate ", " (payloadRawFs.map (·.1))}] do not match expected [{String.intercalate ", " (expFs.map (·.1))}]." sp
+        else
+          have hFilt : sizeOf payloadRawFs ≤ sizeOf sorted := sizeOf_filter_le _ sorted
+          have : sizeOf payloadRawFs < 1 + sizeOf rawFs + sizeOf sp := by rw [hSz] at hFilt; omega
+          let (payloadT, obs) ← checkRecordFields env octx pf ctx expFs payloadRawFs sp
+          let some unionT := injectVariantTerm tag variants expFs payloadT
+            | fail env.fp "E_UNKNOWN_VARIANT"
+                s!"Internal variant injection failure for '{tag}'." sp
+          let wrapOpt : (o : Bool) → Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (variantsToRTy variants) →
+              Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) (optRTy o (variantsToRTy variants))
+            | false, t => t
+            | true,  t => .inl t
+          pure (wrapOpt opt unionT, obs)
     | expected, .ite c t e _ => checkIte env octx pf ctx expected c t e
+    | expected, .var name sp => do
+        match ctx.lookup name with
+        | some ⟨.narrowedSub disc remVs _, mem⟩ =>
+            match coerceData (.plain (.union disc remVs)) expected (.var mem) with
+            | some coerced => pure (coerced, [])
+            | none =>
+                let (⟨actual, t⟩, obs) ← synthExpr env octx pf ctx (.var name sp)
+                match coerceData actual expected t with
+                | some coerced => pure (coerced, obs)
+                | none =>
+                    fail env.fp "E_TYPE_MISMATCH"
+                      s!"Expected '{expected.pretty}', got '{actual.pretty}'." sp
+        | some ⟨.narrowedSingle disc tag fs origBase, mem⟩ =>
+            let origHit? := do
+              let origMem ← ctx.lookupOrigBase name origBase
+              coerceData (.plain origBase) expected (.var origMem)
+            match origHit? with
+            | some coerced => pure (coerced, [])
+            | none =>
+                match expected with
+                | ⟨_, .union disc2 vs2⟩ =>
+                    if disc2 == disc then
+                      match injectVariantTerm tag vs2 fs (.var mem) with
+                      | some inj =>
+                          match coerceData (.plain (.union disc2 vs2)) expected inj with
+                          | some coerced => pure (coerced, [])
+                          | none =>
+                              fail env.fp "E_TYPE_MISMATCH"
+                                s!"Expected '{expected.pretty}', got variant '{tag}' of '{origBase.pretty}'." sp
+                      | none =>
+                          fail env.fp "E_TYPE_MISMATCH"
+                            s!"Expected '{expected.pretty}', got variant '{tag}' of '{origBase.pretty}'." sp
+                    else
+                      fail env.fp "E_TYPE_MISMATCH"
+                        s!"Expected '{expected.pretty}', got '{origBase.pretty}'." sp
+                | _ =>
+                    fail env.fp "E_TYPE_MISMATCH"
+                      s!"Expected '{expected.pretty}', got '{origBase.pretty}'." sp
+        | _ =>
+            let (⟨actual, t⟩, obs) ← synthExpr env octx pf ctx (.var name sp)
+            match coerceData actual expected t with
+            | some coerced => pure (coerced, obs)
+            | none =>
+                fail env.fp "E_TYPE_MISMATCH"
+                  s!"Expected '{expected.pretty}', got '{actual.pretty}'." sp
     | expected, raw => do
         let (⟨actual, t⟩, obs) ← synthExpr env octx pf ctx raw
         match coerceData actual expected t with
@@ -1154,7 +1554,7 @@ private def checkStmts {brands : List BrandMeta}
       checkFreshBind env ctx name sp
       let (⟨d, rhs⟩, initObs) ← match ty? with
         | some rawTy => do
-            let d ← resolveRawType env.fp env.typeEnv sp rawTy
+            let d ← resolveRawType env.fp env.typeEnv env.varEnv sp rawTy
             let (t, obs) ← checkExpr env octx pf ctx d init
             pure (⟨d, t⟩, obs)
         | none => synthExpr env octx pf ctx init
@@ -1190,17 +1590,18 @@ private def pushParamsForward {brands : List BrandMeta} {Γ : List (RTy tsPrimSi
       pure (.cons pName (.val pTy) inner)
 
 private def checkContractClauseParams (fp fnName clauseLabel : String)
-    (typeEnv : List (String × DataTy)) (sp : Span) :
+    (typeEnv : List (String × DataTy)) (varEnv : List (String × List (String × VariantFieldTy)))
+    (sp : Span) :
     List (String × Option RawType) → (expTys : List DataTy) →
     ElabM { pairs : List (String × DataTy) // pairs.map (·.2) = expTys }
   | [], [] => pure ⟨[], rfl⟩
   | (pName, pTy?) :: rs, expTy :: es => do
       if let some rawAnn := pTy? then
-        let ann ← resolveRawType fp typeEnv sp rawAnn
+        let ann ← resolveRawType fp typeEnv varEnv sp rawAnn
         if ann != expTy then
           fail fp "E_CONTRACT_TYPE_MISMATCH"
             s!"contract.{clauseLabel} for '{fnName}': parameter '{pName}' has type '{ann.pretty}', expected '{expTy.pretty}'." sp
-      let ⟨rest, hRest⟩ ← checkContractClauseParams fp fnName clauseLabel typeEnv sp rs es
+      let ⟨rest, hRest⟩ ← checkContractClauseParams fp fnName clauseLabel typeEnv varEnv sp rs es
       pure ⟨(pName, expTy) :: rest, by simp [hRest]⟩
   | rs, es =>
       fail fp "E_CONTRACT_ARITY"
@@ -1217,12 +1618,12 @@ private def elabRequiresClause {brands : List BrandMeta} {impTys Γ_mod : List (
   | none => pure (.litBool true, [])
   | some reqClause => do
       if let some rawRet := reqClause.retTy? then
-        let rTy ← resolveRawType env.fp env.typeEnv reqClause.span rawRet
+        let rTy ← resolveRawType env.fp env.typeEnv env.varEnv reqClause.span rawRet
         if rTy != .plain .bool then
           fail env.fp "E_CONTRACT_TYPE_MISMATCH"
             s!"contract.requires for '{fnName}' must return 'boolean', got '{rTy.pretty}'." reqClause.span
-      let ⟨reqPairs, hTys⟩ ← checkContractClauseParams env.fp fnName "requires" env.typeEnv reqClause.span
-        reqClause.params sig.params
+      let ⟨reqPairs, hTys⟩ ← checkContractClauseParams env.fp fnName "requires" env.typeEnv env.varEnv
+        reqClause.span reqClause.params sig.params
       let reqCtxRaw ← pushParamsForward env ctx reqClause.span reqPairs
       let reqCtx : Ctx (sig.params.map DataTy.toRTy ++ Γ_mod) := hTys ▸ reqCtxRaw
       let reqOctx : OblCtx (projectPol brands) env.modName impTys Γ_mod := {
@@ -1246,7 +1647,7 @@ private def elabEnsuresClause {brands : List BrandMeta} {impTys Γ_mod : List (R
   | none => pure (.litBool true, [])
   | some ensClause => do
       if let some rawRet := ensClause.retTy? then
-        let rTy ← resolveRawType env.fp env.typeEnv ensClause.span rawRet
+        let rTy ← resolveRawType env.fp env.typeEnv env.varEnv ensClause.span rawRet
         if rTy != .plain .bool then
           fail env.fp "E_CONTRACT_TYPE_MISMATCH"
             s!"contract.ensures for '{fnName}' must return 'boolean', got '{rTy.pretty}'." ensClause.span
@@ -1257,12 +1658,12 @@ private def elabEnsuresClause {brands : List BrandMeta} {impTys Γ_mod : List (R
       let some (retPName, retPTy?) := ensClause.params.getLast?
         | fail env.fp "E_CONTRACT_ARITY" s!"contract.ensures for '{fnName}' requires a return value parameter." ensClause.span
       if let some rawRetP := retPTy? then
-        let ann ← resolveRawType env.fp env.typeEnv ensClause.span rawRetP
+        let ann ← resolveRawType env.fp env.typeEnv env.varEnv ensClause.span rawRetP
         if ann != sig.ret then
           fail env.fp "E_CONTRACT_TYPE_MISMATCH"
             s!"contract.ensures for '{fnName}': return parameter '{retPName}' has type '{ann.pretty}', expected '{sig.ret.pretty}'." ensClause.span
-      let ⟨argPairs, hTys⟩ ← checkContractClauseParams env.fp fnName "ensures" env.typeEnv ensClause.span
-        argRaw sig.params
+      let ⟨argPairs, hTys⟩ ← checkContractClauseParams env.fp fnName "ensures" env.typeEnv env.varEnv
+        ensClause.span argRaw sig.params
       let argCtxRaw ← pushParamsForward env ctx ensClause.span argPairs
       checkFreshBind env argCtxRaw retPName ensClause.span
       let ensCtx : Ctx ((sig.ret.toRTy :: sig.params.map DataTy.toRTy) ++ Γ_mod) :=
@@ -1286,22 +1687,25 @@ private def elabEnsuresClause {brands : List BrandMeta} {impTys Γ_mod : List (R
 /-! ## 5. Two-Pass Project Elaboration & Machine-Checked `ModContractInfo.SoundFor` -/
 
 private structure Pass1Mod where
-  file          : RawFile
-  depNames      : List Mod
-  typeEnv       : List (String × DataTy)
-  tagScope      : List (String × TagInfo)
-  exportedTypes : List (String × DataTy)
-  exportedTags  : List (String × TagInfo)
+  file            : RawFile
+  depNames        : List Mod
+  typeEnv         : List (String × DataTy)
+  varEnv          : List (String × List (String × VariantFieldTy))
+  tagScope        : List (String × TagInfo)
+  exportedTypes   : List (String × DataTy)
+  exportedVarEnv  : List (String × List (String × VariantFieldTy))
+  exportedTags    : List (String × TagInfo)
 
 private def soundTsRuntimeImports : List String :=
   ["Brand", "Opaque", "Secret", "Shape", "boundary", "contract"]
 
 private def soundTsTypeImports : List String :=
-  ["Infer", "InferShape", "BrandValue", "OpaqueValue", "SecretValue", "ContractSpec"]
+  ["Infer", "InferShape", "UnionFromVariants", "BrandValue", "OpaqueValue", "SecretValue", "ContractSpec"]
 
 private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     ElabM (Pass1Mod × List BrandMeta × List Tag) := do
   let mut typeEnv : List (String × DataTy) := []
+  let mut varEnv : List (String × List (String × VariantFieldTy)) := []
   let mut tagScope : List (String × TagInfo) := []
   let mut seenTop : List String := []
   let mut pendingCompanions : List String := []
@@ -1340,6 +1744,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
               seenTop := n.localName :: seenTop
               if let some ty := lookupAssoc pm.exportedTypes n.imported then
                 typeEnv := (n.localName, ty) :: typeEnv
+              else if let some vfs := lookupAssoc pm.exportedVarEnv n.imported then
+                varEnv := (n.localName, vfs) :: varEnv
               else if imp.typeOnly then
                 fail f.filePath "E_UNKNOWN_TYPE_IMPORT"
                   s!"Module '{imp.resolvedMod}' does not export type '{n.imported}'." imp.span
@@ -1350,6 +1756,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
         fail f.filePath "E_EXTERNAL_IMPORT"
           s!"Cannot import non-sound module '{imp.specifier}' inside '*.sound.ts'." imp.span
   let mut exportedTypes : List (String × DataTy) := []
+  let mut exportedVarEnv : List (String × List (String × VariantFieldTy)) := []
   let mut exportedTags : List (String × TagInfo) := []
   let mut p1Brands : List BrandMeta := []
   let mut p1SecretTags : List Tag := []
@@ -1370,9 +1777,22 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           if seenTop.contains name then
             fail f.filePath "E_SHADOWING" s!"Duplicate declaration or type alias '{name}'." sp
           seenTop := name :: seenTop
-          let resolved ← resolveRawType f.filePath typeEnv sp rawTy
-          typeEnv := (name, resolved) :: typeEnv
-          if exported then exportedTypes := (name, resolved) :: exportedTypes
+          match rawTy with
+          | .record fs =>
+              if hasStrLitField fs then
+                if hasDuplicateNames (fs.map (·.1)) then
+                  fail f.filePath "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
+                let vfs ← resolveRawVariantFields f.filePath typeEnv varEnv sp fs
+                varEnv := (name, vfs) :: varEnv
+                if exported then exportedVarEnv := (name, vfs) :: exportedVarEnv
+              else
+                let resolved ← resolveRawType f.filePath typeEnv varEnv sp (.record fs)
+                typeEnv := (name, resolved) :: typeEnv
+                if exported then exportedTypes := (name, resolved) :: exportedTypes
+          | _ =>
+              let resolved ← resolveRawType f.filePath typeEnv varEnv sp rawTy
+              typeEnv := (name, resolved) :: typeEnv
+              if exported then exportedTypes := (name, resolved) :: exportedTypes
     | .brandDecl isOpaque exported name tag shape sp =>
         checkValidIdent f.filePath name sp
         if tag.isEmpty then
@@ -1423,11 +1843,12 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           exportedTags := (name, ti) :: exportedTags
     | .fnDecl .. | .valDecl .. => pure ()
   pure ({
-    file := f, depNames := depNames, typeEnv := typeEnv, tagScope := tagScope,
-    exportedTypes := exportedTypes, exportedTags := exportedTags
+    file := f, depNames := depNames, typeEnv := typeEnv, varEnv := varEnv, tagScope := tagScope,
+    exportedTypes := exportedTypes, exportedVarEnv := exportedVarEnv, exportedTags := exportedTags
   }, p1Brands, p1SecretTags)
 
 private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
+    (varEnv : List (String × List (String × VariantFieldTy)))
     (tagScope : List (String × TagInfo)) (isBoundary : Bool) (sp : Span) :
     List RawParam → ElabM (List (String × DataTy))
   | [] => pure []
@@ -1436,14 +1857,14 @@ private def resolveParams (fp : String) (typeEnv : List (String × DataTy))
         | true, some rawShape, optTy => do
             let sd ← resolveRawShape fp tagScope sp rawShape
             if let some rawAnn := optTy then
-              let ann ← resolveRawType fp typeEnv sp rawAnn
+              let ann ← resolveRawType fp typeEnv varEnv sp rawAnn
               if ann != sd then
                 fail fp "E_BOUNDARY_TYPE_MISMATCH"
                   s!"Boundary parameter '{p.name}' annotation '{ann.pretty}' does not match Shape '{sd.pretty}'." sp
             pure sd
-        | false, none, some rawTy => resolveRawType fp typeEnv sp rawTy
+        | false, none, some rawTy => resolveRawType fp typeEnv varEnv sp rawTy
         | _, _, _ => fail fp "E_SYNTAX" s!"Invalid parameter specification for '{p.name}'." sp
-      pure ((p.name, d) :: (← resolveParams fp typeEnv tagScope isBoundary sp rest))
+      pure ((p.name, d) :: (← resolveParams fp typeEnv varEnv tagScope isBoundary sp rest))
 
 private def projectExport {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} (target : String) :
     (es : List (String × ExportSig)) →
@@ -1511,10 +1932,10 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       | .typeAlias .. | .brandDecl .. | .secretDecl .. => elabDecls env ctx lc contractScope rest
       | .valDecl exported name rawTy init sp => do
           checkFreshBind env ctx name sp
-          let d ← resolveRawType env.fp env.typeEnv sp rawTy
+          let d ← resolveRawType env.fp env.typeEnv env.varEnv sp rawTy
           if !d.base.isImmutablePrimitive then
             fail env.fp "E_MUTABLE_TOP_LEVEL"
-              s!"Top-level const '{name}' cannot have mutable record type '{d.pretty}'; use a 0-arg function instead." sp
+              s!"Top-level const '{name}' cannot have mutable object type '{d.pretty}'; use a 0-arg function instead." sp
           let valOctx : OblCtx (projectPol brands) env.modName impTys Γ := {
             fnName := name, paramNames := [], paramTys := [],
             lc := lc, contractScope := contractScope, emitCalls := true
@@ -1546,8 +1967,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             }
       | .fnDecl exported isBoundary name rawParams rawRet body sp contract? => do
           checkFreshBind env ctx name sp
-          let ps ← resolveParams env.fp env.typeEnv env.tagScope isBoundary sp rawParams
-          let ret ← resolveRawType env.fp env.typeEnv sp rawRet
+          let ps ← resolveParams env.fp env.typeEnv env.varEnv env.tagScope isBoundary sp rawParams
+          let ret ← resolveRawType env.fp env.typeEnv env.varEnv sp rawRet
           let sig : FnSig := ⟨ps.map (·.2), ret, isBoundary⟩
           let paramNames := ps.map (·.1)
           let fnCtx ← pushParamsForward env ctx sp ps
@@ -1752,7 +2173,8 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                     hSound := tailRes.hSound
                   }
           | none =>
-              if env.isBoundDecl localName || (lookupAssoc env.typeEnv localName).isSome then
+              if env.isBoundDecl localName || (lookupAssoc env.typeEnv localName).isSome ||
+                  (lookupAssoc env.varEnv localName).isSome then
                 bindImports env depInfos ctx lc contractScope remDecls rest
               else
                 fail env.fp "E_UNKNOWN_IMPORT"
@@ -1774,7 +2196,7 @@ private def elabModule {brands : List BrandMeta}
     | none              => fail pm.file.filePath "E_UNKNOWN_MOD" s!"Dependency '{depMod}' not elaborated."
   let env : ElabEnv brands := {
     fp := pm.file.filePath, modName := pm.file.modName,
-    typeEnv := pm.typeEnv, tagScope := pm.tagScope
+    typeEnv := pm.typeEnv, varEnv := pm.varEnv, tagScope := pm.tagScope
   }
   let depCtx := buildDepCtx depInfos
   let valueImps : List (Mod × String × String × Span) :=

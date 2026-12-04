@@ -59,6 +59,7 @@ inductive BaseTy where
   | big
   | bool
   | record (fields : List (String × Bool × BaseTy))
+  | union  (disc : String) (variants : List (String × List (String × Bool × BaseTy)))
   | brand  (tag : Tag) (carrier : BaseTy)
 
 structure DataTy where
@@ -77,11 +78,11 @@ inductive ExportSig where
 @[reducible] def DataTy.plain (b : BaseTy) : DataTy := ⟨false, b⟩
 @[reducible] def DataTy.optional (b : BaseTy) : DataTy := ⟨true, b⟩
 
-/-- Primitive values (and brands over primitives) are immutable in JS; records are mutable objects. -/
+/-- Primitive values (and brands over primitives) are immutable in JS; records and unions are mutable objects. -/
 def BaseTy.isImmutablePrimitive : BaseTy → Bool
-  | .str | .big | .bool => true
-  | .brand _ c          => c.isImmutablePrimitive
-  | .record _           => false
+  | .str | .big | .bool     => true
+  | .brand _ c              => c.isImmutablePrimitive
+  | .record _ | .union _ _  => false
 
 /-! ## 3. Decidable Equality -/
 
@@ -94,16 +95,22 @@ mutual
         match fieldsDecEq fs₁ fs₂ with
         | isTrue h  => isTrue (congrArg BaseTy.record h)
         | isFalse h => isFalse (fun heq => h (BaseTy.record.inj heq))
+    | .union d₁ vs₁, .union d₂ vs₂ =>
+        match decEq d₁ d₂, variantsDecEq vs₁ vs₂ with
+        | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
+        | isFalse h, _         => isFalse (fun heq => h (BaseTy.union.inj heq).1)
+        | _, isFalse h         => isFalse (fun heq => h (BaseTy.union.inj heq).2)
     | .brand t₁ c₁, .brand t₂ c₂ =>
         match decEq t₁ t₂, BaseTy.decEq c₁ c₂ with
         | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
         | isFalse h, _         => isFalse (fun heq => h (BaseTy.brand.inj heq).1)
         | _, isFalse h         => isFalse (fun heq => h (BaseTy.brand.inj heq).2)
-    | .str,       .big        | .str,       .bool       | .str,       .record _   | .str,       .brand _ _
-    | .big,       .str        | .big,       .bool       | .big,       .record _   | .big,       .brand _ _
-    | .bool,      .str        | .bool,      .big        | .bool,      .record _   | .bool,      .brand _ _
-    | .record _,  .str        | .record _,  .big        | .record _,  .bool       | .record _,  .brand _ _
-    | .brand _ _, .str        | .brand _ _, .big        | .brand _ _, .bool       | .brand _ _, .record _ =>
+    | .str,        .big        | .str,        .bool       | .str,        .record _   | .str,        .union _ _  | .str,        .brand _ _
+    | .big,        .str        | .big,        .bool       | .big,        .record _   | .big,        .union _ _  | .big,        .brand _ _
+    | .bool,       .str        | .bool,       .big        | .bool,       .record _   | .bool,       .union _ _  | .bool,       .brand _ _
+    | .record _,   .str        | .record _,   .big        | .record _,   .bool       | .record _,   .union _ _  | .record _,   .brand _ _
+    | .union _ _,  .str        | .union _ _,  .big        | .union _ _,  .bool       | .union _ _,  .record _   | .union _ _,  .brand _ _
+    | .brand _ _,  .str        | .brand _ _,  .big        | .brand _ _,  .bool       | .brand _ _,  .record _   | .brand _ _,  .union _ _ =>
         isFalse (fun h => by cases h)
 
   def fieldsDecEq : (xs ys : List (String × Bool × BaseTy)) → Decidable (xs = ys)
@@ -118,6 +125,18 @@ mutual
         | _, isFalse h, _, _ => isFalse (fun heq => h (by cases heq; rfl))
         | _, _, isFalse h, _ => isFalse (fun heq => h (by cases heq; rfl))
         | _, _, _, isFalse h => isFalse (fun heq => h (by cases heq; rfl))
+
+  def variantsDecEq : (xs ys : List (String × List (String × Bool × BaseTy))) → Decidable (xs = ys)
+    | [], [] => isTrue rfl
+    | [], _ :: _ => isFalse (fun h => by cases h)
+    | _ :: _, [] => isFalse (fun h => by cases h)
+    | (t₁, fs₁) :: xs, (t₂, fs₂) :: ys =>
+        match decEq t₁ t₂, fieldsDecEq fs₁ fs₂, variantsDecEq xs ys with
+        | isTrue h₁, isTrue h₂, isTrue h₃ =>
+            isTrue (by subst h₁; subst h₂; subst h₃; rfl)
+        | isFalse h, _, _ => isFalse (fun heq => h (by cases heq; rfl))
+        | _, isFalse h, _ => isFalse (fun heq => h (by cases heq; rfl))
+        | _, _, isFalse h => isFalse (fun heq => h (by cases heq; rfl))
 end
 
 instance : DecidableEq BaseTy := BaseTy.decEq
@@ -133,15 +152,24 @@ deriving instance DecidableEq for DataTy, FnSig, ExportSig
 
 mutual
   def BaseTy.toRTy : BaseTy → RTy tsPrimSig
-    | .str       => .base .str
-    | .big       => .base .big
-    | .bool      => .bool
-    | .record fs => fieldsToRTy fs
-    | .brand t c => .box t c.toRTy
+    | .str        => .base .str
+    | .big        => .base .big
+    | .bool       => .bool
+    | .record fs  => fieldsToRTy fs
+    | .union _ vs => variantsToRTy vs
+    | .brand t c  => .box t c.toRTy
 
   def fieldsToRTy : List (String × Bool × BaseTy) → RTy tsPrimSig
     | []                  => .base .unit
     | (_, opt, b) :: rest => .pair (optRTy opt b.toRTy) (fieldsToRTy rest)
+
+  /-- Tight right-nested sum erasure for discriminated union variants (NO dead `.unit` tail):
+      2 variants erase to `.sum A B`, and 3 empty-payload variants erase to
+      `.sum unit (.sum unit unit)` of exact cardinality 3. -/
+  def variantsToRTy : List (String × List (String × Bool × BaseTy)) → RTy tsPrimSig
+    | []                   => .base .unit
+    | [(_, fs)]            => fieldsToRTy fs
+    | (_, fs) :: v :: rest => .sum (fieldsToRTy fs) (variantsToRTy (v :: rest))
 end
 
 @[reducible] def DataTy.toRTy (d : DataTy) : RTy tsPrimSig :=
@@ -250,18 +278,26 @@ theorem projectPol_elim_unowned (brands : List BrandMeta) (tag : Tag) (m : Mod)
 
 mutual
   def BaseTy.pretty : BaseTy → String
-    | .str       => "string"
-    | .big       => "bigint"
-    | .bool      => "boolean"
-    | .brand t _ => t
-    | .record fs =>
+    | .str        => "string"
+    | .big        => "bigint"
+    | .bool       => "boolean"
+    | .brand t _  => t
+    | .record fs  =>
         if fs.isEmpty then "{}"
         else "{ " ++ String.intercalate "; " (fieldsPretty fs) ++ " }"
+    | .union d vs =>
+        String.intercalate " | " (variantsPretty d vs)
 
   def fieldsPretty : List (String × Bool × BaseTy) → List String
     | [] => []
     | (k, false, b) :: rest => s!"readonly {k}: {b.pretty}" :: fieldsPretty rest
     | (k, true,  b) :: rest => s!"readonly {k}: {b.pretty} | undefined" :: fieldsPretty rest
+
+  def variantsPretty (disc : String) : List (String × List (String × Bool × BaseTy)) → List String
+    | [] => []
+    | (tag, fs) :: rest =>
+        let allFs := s!"readonly {disc}: \"{tag}\"" :: fieldsPretty fs
+        ("{ " ++ String.intercalate "; " allFs ++ " }") :: variantsPretty disc rest
 end
 
 def DataTy.pretty (d : DataTy) : String :=
