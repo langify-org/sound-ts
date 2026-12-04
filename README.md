@@ -1,6 +1,6 @@
 # SoundTS
 
-A minimal, Direct-Exec verified TypeScript subset (`*.sound.ts`) built directly on top of [`residual-verification`](../residual-verification).
+A minimal, Direct-Exec verified TypeScript subset (`*.sound.ts`) built directly on top of [`residual-verification`](https://github.com/langify-org/residual-verification).
 
 `*.sound.ts` files are plain TypeScript modules that run directly on Node.js 26 without a build or transpile step (`erasableSyntaxOnly`), while a Lean 4 verification kernel (`sound-ts-kernel`) enforces:
 1. An orthogonal **2-bit abstract-type policy (`canIntro`, `canElim`)** directly over `Residual.BoundaryPolicy` (`[P]`).
@@ -79,3 +79,7 @@ nix develop --command pnpm run test
 # Check a directory of *.sound.ts modules via CLI
 nix develop --command node packages/cli/src/cli.ts check path/to/sound/modules
 ```
+
+## License
+
+[MIT](LICENSE)
