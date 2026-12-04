@@ -1,0 +1,17 @@
+{
+  "name": "sound-ts-example-order-flow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "demo": "node demo.ts"
+  },
+  "dependencies": {
+    "sound-ts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -166,6 +166,19 @@ importers:
 
   .: {}
 
+  examples/order-flow:
+    dependencies:
+      sound-ts:
+        specifier: workspace:*
+        version: link:../../packages/sound-ts
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0 || ^24.0.0 || ^26.0.0
+        version: 26.6.11
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
   packages/cli:
     dependencies:
       sound-ts:
