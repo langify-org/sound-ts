@@ -166,6 +166,22 @@ def exportsToRTy : List (String × ExportSig) → RTy tsPrimSig
   | []            => .base .unit
   | (_, e) :: rest => .pair e.toRTy (exportsToRTy rest)
 
+/-- Module surface metadata (exports and declared sound dependencies; completely contract-free
+    and erasure-independent). -/
+structure ModSurfaceMeta where
+  modName  : Mod
+  filePath : String
+  exports  : List (String × ExportSig)
+  depNames : List Mod
+
+/-- Project a named export's semantic value out of a module's evaluated export record. -/
+def projectExportSem (target : String) :
+    (es : List (String × ExportSig)) → SemTy (fun _ => Unit) (exportsToRTy es) →
+    Option (Σ s : ExportSig, SemTy (fun _ => Unit) s.toRTy)
+  | [], _ => none
+  | (k, s) :: rest, (v, r) =>
+      if k == target then some ⟨s, v⟩ else projectExportSem target rest r
+
 /-! ## 5. 2-Bit Abstract-Type Metadata & Universal Policy Theorems -/
 
 inductive BrandMode where

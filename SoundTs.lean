@@ -1,7 +1,10 @@
 import SoundTs.Model.Prim
 import SoundTs.Model.Types
+import SoundTs.Model.Contract
 import SoundTs.Model.Project
 import SoundTs.Model.Cert
+import SoundTs.Verify.Discharge
+import SoundTs.Verify.Witness
 import SoundTs.Ts.Cst
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.Extract

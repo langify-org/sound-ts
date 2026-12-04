@@ -1,11 +1,12 @@
 import Residual.Bridge.ModularBoundary
 import SoundTs.Model.Types
+import SoundTs.Model.Contract
 
 /-!
   SoundTs/Model/Project.lean
   ===========================
   Pure verification model (ZERO dependency on `Frontend`, `Lean.Data.Json`, `IO`, or `Span`):
-  - Module surface metadata (`ModSurfaceMeta`) and policy-checked modules (`CheckedMod`).
+  - Policy-checked modules (`CheckedMod`) with erasure-invisible `ModContractInfo` hooks.
   - Linked multi-module project (`VerifiedProject`) and front-end-independent `VerifiedProject.assemble`.
 
   ZERO `partial def`, ZERO `sorry`, ZERO custom axioms.
@@ -17,16 +18,12 @@ open Residual
 
 /-! ## 1. Checked Modules & `VerifiedProject` -/
 
-structure ModSurfaceMeta where
-  modName  : Mod
-  filePath : String
-  exports  : List (String × ExportSig)
-  depNames : List Mod
-
 structure CheckedMod (pol : BoundaryPolicy) where
-  surface : ModSurfaceMeta
-  impTys  : List (RTy tsPrimSig)
-  body    : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)
+  surface    : ModSurfaceMeta
+  impTys     : List (RTy tsPrimSig)
+  body       : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)
+  contracts  : ModContractInfo pol surface impTys := ModContractInfo.empty
+  hContracts : contracts.SoundFor body := by exact ModContractInfo.empty_soundFor _
 
 @[reducible] def CheckedMod.base {pol : BoundaryPolicy} (cm : CheckedMod pol) :
     BoundaryMod tsPrimSig pol where

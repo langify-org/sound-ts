@@ -4,12 +4,23 @@ import Lean
   scripts/audit_model.lean
   =========================
   Machine-checked `.olean` layer-isolation, axiom, and computability audit run by `pnpm run test:formal`:
-  1. Verifies all 6 strict one-way architectural layer boundaries over transitive `.olean` closures
-     (loaded with `trustLevel := 0`).
-  2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` theorem & `VerifiedProject.eval`,
-     asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}` (zero `sorryAx`, `Lean.ofReduceBool`,
-     or custom axioms).
-  3. Asserts `SoundTs.VerifiedProject.eval` is computable (`!Lean.isNoncomputable`).
+  1. Verifies all 8 strict one-way architectural layer boundaries (10 module closures) over transitive
+     `.olean` closures loaded with `trustLevel := 0`:
+     - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `SoundTs.Model` only)
+     - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract`
+     - Rule 2a/2b: `SoundTs.Verify.Discharge` & `SoundTs.Verify.Witness` isolated
+       (`Init` + `Residual` + `SoundTs.Model` + `SoundTs.Verify` only)
+     - Rule 3: `SoundTs.Ts.Cst` SoundTS-agnostic
+     - Rule 4: `SoundTs.Frontend.Ir` Init-only
+     - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor
+     - Rule 6: `SoundTs.Frontend.Elaborate` pure Ir → VerifiedProject elaborator (NO `Verify`)
+     - Rule 7/8: `SoundTs.Cli.Manifest` & `SoundTs.Cli.Oracle` isolated from `Frontend` / `Ts`
+  2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` and `SoundTs.Verify` theorem & key
+     executable definition, asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}`
+     (zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
+  3. Asserts `VerifiedProject.eval`, `VerifiedProject.evalDepEnv`, `dischargeTool`,
+     `checkFixedWitness`, `checkProjectWitness`, `checkScopedWitness`, and `projectWitnessTool`
+     are computable (`!Lean.isNoncomputable`).
 -/
 
 open Lean
@@ -29,13 +40,41 @@ private def checkRule (label : String) (modName : Name) (allowed : String → Bo
   IO.println s!"[OK] {label} ({modName}): {mods.length} transitive modules verified"
   pure env
 
+private def checkComputable (env : Environment) (decl : Name) : IO Unit := do
+  if !env.contains decl then
+    throw <| IO.userError s!"[FAIL] Computability target missing: {decl}"
+  if isNoncomputable env decl then
+    throw <| IO.userError s!"[FAIL] {decl} is noncomputable!"
+  IO.println s!"[OK] Computability: {decl} is computable"
+
 private def allowedAxioms : List Name :=
   [`propext, `Quot.sound, `Classical.choice]
 
-private def auditedDecls : List Name := [
+private def checkAxioms (env : Environment) (label : String) (decls : List Name) : IO Nat := do
+  let ctx : Core.Context := { fileName := "<audit_model>", fileMap := default }
+  for decl in decls do
+    if !env.contains decl then
+      throw <| IO.userError s!"[FAIL] Audited declaration missing from {label}: {decl}"
+    let (axioms, _) ← (collectAxioms (m := CoreM) decl).toIO ctx { env := env }
+    let badAx := axioms.toList.filter fun ax => !allowedAxioms.contains ax
+    if !badAx.isEmpty then
+      throw <| IO.userError s!"[FAIL] {decl} depends on disallowed axioms: {badAx}"
+    IO.println s!"[OK] Axioms {decl}: {axioms.toList}"
+  pure decls.length
+
+private def auditedModelDecls : List Name := [
   `SoundTs.projectPol_intro_owner,
   `SoundTs.projectPol_elim_opaque_owner,
   `SoundTs.projectPol_elim_unowned,
+  `SoundTs.paramsToRTy_eq_arrs,
+  `SoundTs.FnSig.toRTy_eq_arrs,
+  `SoundTs.ExportContract.trivial_satisfiedAt,
+  `SoundTs.ExportContract.ofFnContract_satisfiedAt_iff,
+  `SoundTs.ExportContract.ensuresObl_holdsAt_iff,
+  `SoundTs.ExportContract.ofFnContract_ensuresObl_holdsAt_iff,
+  `SoundTs.ModContractInfo.empty_soundFor,
+  `SoundTs.ModContractInfo.ensuresOblFor_holdsAt_iff,
+  `SoundTs.ModContractInfo.ensuresLinked,
   `SoundTs.VerifiedProject.eval,
   `SoundTs.VerifiedProject.evalDAG_eq_eval,
   `SoundTs.VerifiedProject.findBrandMeta_of_mem,
@@ -46,55 +85,102 @@ private def auditedDecls : List Name := [
   `SoundTs.verifiedProject_export_fn_noninterference,
   `SoundTs.verifiedProject_opaque_noninterference_non_owner,
   `SoundTs.verifiedProject_opaque_export_fn_noninterference,
-  `SoundTs.verifiedProject_opaque_non_owner_rep_independence
+  `SoundTs.verifiedProject_opaque_non_owner_rep_independence,
+  `SoundTs.VerifiedProject.evalDepEnv,
+  `SoundTs.VerifiedProject.buildSemEnv_eq_evalDepEnv,
+  `SoundTs.VerifiedProject.eval_eq_denote_evalDepEnv,
+  `SoundTs.verifiedProject_contracts_cert,
+  `SoundTs.verifiedProject_transitive_contracts_cert,
+  `SoundTs.verifiedProject_dag_contract_cert,
+  `SoundTs.verifiedProject_non_contracted_zero_obls,
+  `SoundTs.verifiedProject_non_contracted_zero_dag_obls,
+  `SoundTs.verifiedProject_contracts_gradedCert,
+  `SoundTs.verifiedProject_graded_no_launder,
+  `SoundTs.verifiedProject_combine_platform_and_testing_no_launder
+]
+
+private def auditedDischargeDecls : List Name := [
+  `SoundTs.dischargeTool,
+  `SoundTs.dischargeTool_isExact,
+  `SoundTs.dischargeTool_sound_discharged,
+  `SoundTs.dischargeTool_sound_refuted,
+  `SoundTs.dischargeTool_apply_contracts_cert,
+  `SoundTs.dischargeTool_all_discharged_contracts_hold
+]
+
+private def auditedWitnessDecls : List Name := [
+  `SoundTs.checkFixedWitness,
+  `SoundTs.checkFixedWitness_sound,
+  `SoundTs.checkScopedWitness,
+  `SoundTs.checkScopedWitness_sound,
+  `SoundTs.checkScopedWitness_refutes_holdsUnder,
+  `SoundTs.checkProjectWitness,
+  `SoundTs.checkProjectWitness_sound,
+  `SoundTs.checkProjectWitness_refutes_fixed,
+  `SoundTs.checkProjectWitness_refutes_localObls,
+  `SoundTs.checkProjectWitness_refutes_transitiveObls,
+  `SoundTs.projectWitnessTool,
+  `SoundTs.projectWitnessTool_isExact,
+  `SoundTs.projectWitnessTool_refuted_iff,
+  `SoundTs.projectWitnessTool_sound_refute
 ]
 
 def main : IO Unit := do
   initSearchPath (← findSysroot)
 
-  -- Rule 1: SoundTs.Model.Cert — pure verification core (Init + Residual + SoundTs.Model only)
-  let modelEnv ← checkRule "Rule 1 (Model isolation)" `SoundTs.Model.Cert fun s =>
+  -- Rule 1a: SoundTs.Model.Cert — pure verification core (Init + Residual + SoundTs.Model only)
+  let modelEnv ← checkRule "Rule 1a (Model isolation)" `SoundTs.Model.Cert fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model"
 
-  -- Rule 2: SoundTs.Ts.Cst — SoundTS-agnostic TS CST SDK
-  let _ ← checkRule "Rule 2 (Ts.Cst agnostic)" `SoundTs.Ts.Cst fun s =>
-    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+  -- Rule 1b: SoundTs.Model.Types — intensional/extensional orthogonality (MUST NOT import Contract)
+  let _ ← checkRule "Rule 1b (Types/Contract orthogonality)" `SoundTs.Model.Types fun s =>
+    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
+    !inPrefix s "SoundTs.Model.Contract"
+
+  -- Rule 2a & 2b: SoundTs.Verify.{Discharge,Witness} — trusted Layer 2 verifiers
+  let dischargeEnv ← checkRule "Rule 2a (Verify.Discharge isolation)" `SoundTs.Verify.Discharge fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+  let witnessEnv ← checkRule "Rule 2b (Verify.Witness isolation)" `SoundTs.Verify.Witness fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+
+  -- Rule 3: SoundTs.Ts.Cst — SoundTS-agnostic TS CST SDK
+  let _ ← checkRule "Rule 3 (Ts.Cst agnostic)" `SoundTs.Ts.Cst fun s =>
+    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
       inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 3: SoundTs.Frontend.Ir — Init-only pure IR
-  let _ ← checkRule "Rule 3 (Ir Init-only)" `SoundTs.Frontend.Ir fun s =>
+  -- Rule 4: SoundTs.Frontend.Ir — Init-only pure IR
+  let _ ← checkRule "Rule 4 (Ir Init-only)" `SoundTs.Frontend.Ir fun s =>
     inPrefix s "Init" || s == "SoundTs.Frontend.Ir"
 
-  -- Rule 4: SoundTs.Frontend.Extract — pure CST → Ir extractor
-  let _ ← checkRule "Rule 4 (Extract boundary)" `SoundTs.Frontend.Extract fun s =>
-    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+  -- Rule 5: SoundTs.Frontend.Extract — pure CST → Ir extractor
+  let _ ← checkRule "Rule 5 (Extract boundary)" `SoundTs.Frontend.Extract fun s =>
+    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
       s == "SoundTs.Frontend.Elaborate" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 5: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject elaborator
-  let _ ← checkRule "Rule 5 (Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
+  -- Rule 6: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject elaborator (NO Verify)
+  let _ ← checkRule "Rule 6 (Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
     !(inPrefix s "Lean" || inPrefix s "Std" || inPrefix s "SoundTs.Ts" ||
-      s == "SoundTs.Frontend.Extract" || inPrefix s "SoundTs.Cli")
+      inPrefix s "SoundTs.Verify" || s == "SoundTs.Frontend.Extract" || inPrefix s "SoundTs.Cli")
 
-  -- Rule 6: SoundTs.Cli.Manifest & SoundTs.Cli.Oracle — no Frontend/Ts dependencies
-  let _ ← checkRule "Rule 6a (Cli.Manifest boundary)" `SoundTs.Cli.Manifest fun s =>
+  -- Rule 7 & 8: SoundTs.Cli.Manifest & SoundTs.Cli.Oracle — no Frontend/Ts dependencies
+  let _ ← checkRule "Rule 7 (Cli.Manifest boundary)" `SoundTs.Cli.Manifest fun s =>
     !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
-  let _ ← checkRule "Rule 6b (Cli.Oracle boundary)" `SoundTs.Cli.Oracle fun s =>
+  let _ ← checkRule "Rule 8 (Cli.Oracle boundary)" `SoundTs.Cli.Oracle fun s =>
     !(inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Ts")
 
-  -- Computability check on VerifiedProject.eval
-  if isNoncomputable modelEnv `SoundTs.VerifiedProject.eval then
-    throw <| IO.userError "[FAIL] SoundTs.VerifiedProject.eval is noncomputable!"
-  IO.println "[OK] Computability: SoundTs.VerifiedProject.eval is computable"
+  -- Computability checks on Model + Verify executable entrypoints
+  checkComputable modelEnv `SoundTs.VerifiedProject.eval
+  checkComputable modelEnv `SoundTs.VerifiedProject.evalDepEnv
+  checkComputable dischargeEnv `SoundTs.dischargeTool
+  checkComputable witnessEnv `SoundTs.checkFixedWitness
+  checkComputable witnessEnv `SoundTs.checkProjectWitness
+  checkComputable witnessEnv `SoundTs.checkScopedWitness
+  checkComputable witnessEnv `SoundTs.projectWitnessTool
 
-  -- Axiom audit across all core Model declarations
-  let ctx : Core.Context := { fileName := "<audit_model>", fileMap := default }
-  for decl in auditedDecls do
-    if !modelEnv.contains decl then
-      throw <| IO.userError s!"[FAIL] Audited declaration missing from SoundTs.Model.Cert: {decl}"
-    let (axioms, _) ← (collectAxioms (m := CoreM) decl).toIO ctx { env := modelEnv }
-    let badAx := axioms.toList.filter fun ax => !allowedAxioms.contains ax
-    if !badAx.isEmpty then
-      throw <| IO.userError s!"[FAIL] {decl} depends on disallowed axioms: {badAx}"
-    IO.println s!"[OK] Axioms {decl}: {axioms.toList}"
+  -- Axiom audit across all core Model + Verify declarations
+  let nModel     ← checkAxioms modelEnv     "SoundTs.Model.Cert"       auditedModelDecls
+  let nDischarge ← checkAxioms dischargeEnv "SoundTs.Verify.Discharge" auditedDischargeDecls
+  let nWitness   ← checkAxioms witnessEnv   "SoundTs.Verify.Witness"   auditedWitnessDecls
+  let nTotal := nModel + nDischarge + nWitness
 
-  IO.println s!"AUDIT PASSED: 6/6 layer rules, computability check, and {auditedDecls.length}/{auditedDecls.length} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (10 closures), 7/7 computability checks, and {nTotal}/{nTotal} axiom checks clean."
