@@ -44,6 +44,7 @@ private structure Pass1Mod where
   exportedCapTypes : List (String × ResolvedCapType pass1Pol) := []
   exportedTags     : List (String × TagInfo)
   hasDataImport    : Bool := false
+  hasListImport    : Bool := false
   hasEffImport     : Bool := false
   hasCapImport     : Bool := false
   hasResImport     : Bool := false
@@ -53,7 +54,7 @@ private def soundTsRuntimeImports : List String :=
 
 private def soundTsTypeImports : List String :=
   ["Infer", "InferShape", "UnionFromVariants", "BrandValue", "OpaqueValue", "SecretValue",
-   "Refined", "Data", "Eff", "Capability", "Resource"]
+   "Refined", "Data", "List", "Eff", "Capability", "Resource"]
 
 private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     ElabM (Pass1Mod × List BrandMeta × List Tag) := do
@@ -69,6 +70,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
   let mut pendingCompanions : List String := []
   let mut depNames : List Mod := []
   let mut hasDataImport : Bool := false
+  let mut hasListImport : Bool := false
   let mut hasEffImport : Bool := false
   let mut hasCapImport : Bool := false
   let mut hasResImport : Bool := false
@@ -94,6 +96,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           seenTop := n.localName :: seenTop
           if n.imported == "Data" then
             hasDataImport := true
+          if n.imported == "List" then
+            hasListImport := true
           if n.imported == "Eff" then
             hasEffImport := true
           if n.imported == "Capability" then
@@ -175,6 +179,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
             typeEnv := typeEnv, varEnv := varEnv, shapeScope := shapeScope,
             capTypeEnv := capTypeEnv,
             pass1ShapeNames := allShapeNames, hasDataImport := hasDataImport,
+            hasListImport := hasListImport,
             hasEffImport := hasEffImport, hasCapImport := hasCapImport, hasResImport := hasResImport
           }
           if isCapRawType (capTypeEnv.map (·.1)) rawTy then
@@ -258,7 +263,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     exportedTypes := exportedTypes, exportedVarEnv := exportedVarEnv,
     exportedShapes := exportedShapes, exportedCapTypes := exportedCapTypes,
     exportedTags := exportedTags,
-    hasDataImport := hasDataImport, hasEffImport := hasEffImport,
+    hasDataImport := hasDataImport, hasListImport := hasListImport, hasEffImport := hasEffImport,
     hasCapImport := hasCapImport, hasResImport := hasResImport
   }, p1Brands, p1SecretTags)
 
@@ -398,6 +403,7 @@ mutual
     | .refined base ens? req? =>
         collectRawTypePreds base ++ ens?.toList ++ req?.toList
     | .data inner => collectRawTypePreds inner
+    | .list elem _ => collectRawTypePreds elem
     | .record fs => collectRawTypeFieldsPreds fs
     | .union ms => collectRawTypeListPreds ms
     | .fnType ps ret => collectRawTypeFieldsPreds ps ++ collectRawTypePreds ret
@@ -421,6 +427,7 @@ end
 mutual
   private def collectRawShapePreds : (s : RawShape) → List String
     | .opt inner => collectRawShapePreds inner
+    | .list elem => collectRawShapePreds elem
     | .record fs => collectRawShapeFieldsPreds fs
     | .union _ vs => collectRawShapeFieldsPreds vs
     | .refined inner pred => pred :: collectRawShapePreds inner
@@ -465,7 +472,14 @@ mutual
     | .bin _ l r _                => exprWrapsBrand bName l || exprWrapsBrand bName r
     | .un _ a _                   => exprWrapsBrand bName a
     | .obj fs _                   => fieldExprsWrapsBrand bName fs
+    | .arrLit els _               => exprsWrapsBrand bName els
     | .prop t _ _                 => exprWrapsBrand bName t
+    | .listLen t _                => exprWrapsBrand bName t
+    | .listMap t _ _ _ body _     => exprWrapsBrand bName t || stmtsWrapsBrand bName body
+    | .listFilter t _ _ _ body _  => exprWrapsBrand bName t || stmtsWrapsBrand bName body
+    | .listReduce t _ _ _ _ _ body init _ =>
+        exprWrapsBrand bName t || exprWrapsBrand bName init || stmtsWrapsBrand bName body
+    | .strStartsWith t p _        => exprWrapsBrand bName t || exprWrapsBrand bName p
     | .ite c t e _                => exprWrapsBrand bName c || exprWrapsBrand bName t || exprWrapsBrand bName e
     | .call _ args _              => exprsWrapsBrand bName args
     | .methodCall _ _ args _      => exprsWrapsBrand bName args
@@ -475,6 +489,7 @@ mutual
     | .effPar e1 e2 _             => exprWrapsBrand bName e1 || exprWrapsBrand bName e2
     | .effBracket res arg _ _ b _ => exprWrapsBrand bName res || exprWrapsBrand bName arg || stmtsWrapsBrand bName b
     | .effDo body _               => stmtsWrapsBrand bName body
+    | .effForEach t _ _ body _    => exprWrapsBrand bName t || stmtsWrapsBrand bName body
     | _                           => false
   termination_by e => sizeOf e
 
@@ -512,6 +527,7 @@ end
 mutual
   private def baseContainsTag (tag : Tag) : BaseTy → Bool
     | .str | .big | .bool | .strEnum _ => false
+    | .list _ e => baseContainsTag tag e
     | .brand t c => t == tag || baseContainsTag tag c
     | .record fs => fieldsContainsTag tag fs
     | .union _ vs => variantsContainsTag tag vs
@@ -1351,6 +1367,7 @@ private def elabModule {brands : List BrandMeta}
     pass1ShapeNames := pass1ShapeNames
     tagScope        := pm.tagScope
     hasDataImport   := pm.hasDataImport
+    hasListImport   := pm.hasListImport
     hasEffImport    := pm.hasEffImport
     hasCapImport    := pm.hasCapImport
     hasResImport    := pm.hasResImport

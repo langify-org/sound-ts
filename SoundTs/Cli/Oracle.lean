@@ -57,6 +57,10 @@ mutual
     | .strEnum ls, j => do
         let s ← j.getStr?
         decodeStrEnumVal ls s
+    | .list opt b, j =>
+        match j with
+        | .arr xs => decodeJsonListVal opt b xs.toList
+        | _ => .error "expected JSON array for list"
     | .brand _ c, j => decodeJsonBaseVal c j
     | .record fs, j =>
         match j with
@@ -73,6 +77,7 @@ mutual
             | .ok (.str tag) => decodeJsonVariantsVal disc tag kvs.toList.length vs j
             | _ => .error s!"expected string discriminant '{disc}' in union JSON object"
         | _ => .error "expected JSON object for union"
+  termination_by b _ => (sizeOf b, 0)
 
   def decodeJsonFieldsVal : (fs : List (String × Bool × BaseTy)) → Json →
       Except String (SemTy (fun _ => Unit) (fieldsToRTy fs))
@@ -81,6 +86,7 @@ mutual
         let v ← decodeJsonOptBaseVal opt b (← j.getObjVal? k)
         let r ← decodeJsonFieldsVal rest j
         return (v, r)
+  termination_by fs _ => (sizeOf fs, 0)
 
   def decodeJsonVariantsVal (disc tag : String) (keyCount : Nat) :
       (vs : List (String × List (String × Bool × BaseTy))) → Json →
@@ -102,6 +108,7 @@ mutual
             return .inl (← decodeJsonFieldsVal fs j)
         else do
           return .inr (← decodeJsonVariantsVal disc tag keyCount (v :: rest) j)
+  termination_by vs _ => (sizeOf vs, 0)
 
   def decodeJsonOptBaseVal : (opt : Bool) → (b : BaseTy) → Json →
       Except String (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
@@ -109,6 +116,16 @@ mutual
     | true,  b, j =>
         if isUndefJson j then .ok (.inr false)
         else do return .inl (← decodeJsonBaseVal b j)
+  termination_by _ b _ => (sizeOf b, 1)
+
+  def decodeJsonListVal (opt : Bool) (b : BaseTy) :
+      List Json → Except String (List (SemTy (fun _ => Unit) (optRTy opt b.toRTy)))
+    | []        => .ok []
+    | j :: rest => do
+        let x ← decodeJsonOptBaseVal opt b j
+        let xs ← decodeJsonListVal opt b rest
+        return x :: xs
+  termination_by js => (sizeOf b, 2 + sizeOf js)
 end
 
 @[reducible] def decodeJsonDataVal (d : DataTy) (j : Json) :
@@ -128,15 +145,18 @@ mutual
     | .big,  n => mkBigIntJson n
     | .bool, b => Json.bool b
     | .strEnum ls, v => Json.str (encodeStrEnumVal ls v)
+    | .list opt b, xs => Json.arr (encodeJsonListVal opt b xs).toArray
     | .brand _ c, v => encodeJsonBaseVal c v
     | .record fs, v => Json.mkObj (encodeJsonFieldsVal fs v)
     | .union disc vs, v => Json.mkObj (encodeJsonVariantsVal disc vs v)
+  termination_by b _ => (sizeOf b, 0)
 
   def encodeJsonFieldsVal : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List (String × Json)
     | [], _ => []
     | (k, opt, b) :: rest, (v, r) =>
         (k, encodeJsonOptBaseVal opt b v) :: encodeJsonFieldsVal rest r
+  termination_by fs _ => (sizeOf fs, 0)
 
   def encodeJsonVariantsVal (disc : String) :
       (vs : List (String × List (String × Bool × BaseTy))) →
@@ -145,12 +165,20 @@ mutual
     | [(t, fs)], v => (disc, Json.str t) :: encodeJsonFieldsVal fs v
     | (t, fs) :: _ :: _, .inl v => (disc, Json.str t) :: encodeJsonFieldsVal fs v
     | _ :: v :: rest, .inr r => encodeJsonVariantsVal disc (v :: rest) r
+  termination_by vs _ => (sizeOf vs, 0)
 
   def encodeJsonOptBaseVal : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → Json
     | false, b, v => encodeJsonBaseVal b v
     | true,  b, .inl x => encodeJsonBaseVal b x
     | true,  _, .inr _ => mkUndefJson
+  termination_by _ b _ => (sizeOf b, 1)
+
+  def encodeJsonListVal (opt : Bool) (b : BaseTy) :
+      List (SemTy (fun _ => Unit) (optRTy opt b.toRTy)) → List Json
+    | []        => []
+    | x :: rest => encodeJsonOptBaseVal opt b x :: encodeJsonListVal opt b rest
+  termination_by xs => (sizeOf b, 2 + xs.length)
 end
 
 @[reducible] def encodeJsonDataVal (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : Json :=

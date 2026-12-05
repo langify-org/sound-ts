@@ -37,10 +37,11 @@ inductive TsOp2 : TsBase → TsBase → TsBase → Type where
   | strConcat : TsOp2 .str .str .str
 
 inductive TsPred2 : TsBase → TsBase → Type where
-  | strEq : TsPred2 .str .str
-  | bigEq : TsPred2 .big .big
-  | bigLt : TsPred2 .big .big
-  | bigLe : TsPred2 .big .big
+  | strEq         : TsPred2 .str .str
+  | strStartsWith : TsPred2 .str .str
+  | bigEq         : TsPred2 .big .big
+  | bigLt         : TsPred2 .big .big
+  | bigLe         : TsPred2 .big .big
 
 @[reducible] def TsBase.sem : TsBase → Type
   | .str  => String
@@ -72,10 +73,11 @@ def tsPrimSig : PrimSig where
   evalPred1 := fun op => Empty.elim op
   evalPred2 := fun op x y =>
     match op with
-    | .strEq => decide (x = y)
-    | .bigEq => decide (x = y)
-    | .bigLt => decide (x < y)
-    | .bigLe => decide (x ≤ y)
+    | .strEq         => decide (x = y)
+    | .strStartsWith => x.startsWith y
+    | .bigEq         => decide (x = y)
+    | .bigLt         => decide (x < y)
+    | .bigLe         => decide (x ≤ y)
 
 def TsLit.pretty : ∀ {b : TsBase}, TsLit b → String
   | .str,  .str s => s!"\"{s}\""
@@ -92,9 +94,10 @@ def TsOp2.pretty : ∀ {a b c : TsBase}, TsOp2 a b c → String
   | _, _, _, .strConcat => "+"
 
 def TsPred2.pretty : ∀ {a b : TsBase}, TsPred2 a b → String
-  | _, _, .strEq => "==="
-  | _, _, .bigEq => "==="
-  | _, _, .bigLt => "<"
-  | _, _, .bigLe => "<="
+  | _, _, .strEq         => "==="
+  | _, _, .strStartsWith => "startsWith"
+  | _, _, .bigEq         => "==="
+  | _, _, .bigLt         => "<"
+  | _, _, .bigLe         => "<="
 
 end SoundTs

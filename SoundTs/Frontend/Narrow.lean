@@ -747,6 +747,138 @@ private def emitPredListObls {pol : BoundaryPolicy} {m : Mod}
         kind          := "refinement"
       }
 
+private def memSkipHead {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
+    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (a :: b :: Γ)
+  | _, .here    => .here
+  | _, .there x => .there (.there x)
+
+private def memSkip2 {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
+    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (a :: b :: c :: Γ)
+  | _, .here    => .here
+  | _, .there x => .there (.there (.there x))
+
+private def memPushUnder {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
+    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: a :: Γ)
+  | _, .here    => .there .here
+  | _, .there x => .there (.there x)
+
+private def memLiftListPred {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
+    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: a :: c :: Γ)
+  | _, .here    => .there .here
+  | _, .there x => .there (.there (.there x))
+
+private def liftPredRefToList {pol : BoundaryPolicy} {elemRTy : RTy tsPrimSig}
+    (pr : PredRef pol elemRTy) : PredRef pol (.list elemRTy) :=
+  let predInStep : Term tsPrimSig pol pr.predMod (.bool :: elemRTy :: (.list elemRTy :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memLiftListPred
+  let step : Term tsPrimSig pol pr.predMod (.list elemRTy :: pr.predImpTys)
+      (.arr elemRTy (.arr .bool .bool)) :=
+    .lam (.lam (.ite predInStep (.var .here) (.litBool false)))
+  { pr with predTerm := .foldr step (.litBool true) (.var .here) }
+
+private def liftPredRefToOpt {pol : BoundaryPolicy} {b : BaseTy}
+    (pr : PredRef pol b.toRTy) : PredRef pol (optRTy true b.toRTy) :=
+  let predInl : Term tsPrimSig pol pr.predMod (b.toRTy :: (optRTy true b.toRTy :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memSkipHead
+  { pr with predTerm := .caseSum (.var .here) predInl (.litBool true) }
+
+private def liftPredRefToPairFst {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
+    (pr : PredRef pol a) : PredRef pol (.pair a b) :=
+  let body : Term tsPrimSig pol pr.predMod (a :: (.pair a b :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memSkipHead
+  { pr with predTerm := termLetIn (.fst (.var .here)) body }
+
+private def liftPredRefToPairSnd {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
+    (pr : PredRef pol b) : PredRef pol (.pair a b) :=
+  let body : Term tsPrimSig pol pr.predMod (b :: (.pair a b :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memSkipHead
+  { pr with predTerm := termLetIn (.snd (.var .here)) body }
+
+private def liftPredRefToSumInl {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
+    (pr : PredRef pol a) : PredRef pol (.sum a b) :=
+  let body : Term tsPrimSig pol pr.predMod (a :: (.sum a b :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memSkipHead
+  { pr with predTerm := .caseSum (.var .here) body (.litBool true) }
+
+private def liftPredRefToSumInr {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
+    (pr : PredRef pol b) : PredRef pol (.sum a b) :=
+  let body : Term tsPrimSig pol pr.predMod (b :: (.sum a b :: pr.predImpTys)) .bool :=
+    pr.predTerm.rename memSkipHead
+  { pr with predTerm := .caseSum (.var .here) (.litBool true) body }
+
+private def liftPredRefToBrand {pol : BoundaryPolicy} (tag : Tag) {car : BaseTy}
+    (pr : PredRef pol car.toRTy) : Option (PredRef pol (.box tag car.toRTy)) :=
+  if hElim : pol.canElim tag pr.predMod = true then
+    let body : Term tsPrimSig pol pr.predMod (car.toRTy :: (.box tag car.toRTy :: pr.predImpTys)) .bool :=
+      pr.predTerm.rename memSkipHead
+    some { pr with predTerm := termLetIn (.unwrap tag hElim (.var .here)) body }
+  else none
+
+private def filterMissingPreds {pol : BoundaryPolicy} {c : RTy tsPrimSig}
+    (actualRefs expectedRefs : List (PredRef pol c)) : List (PredRef pol c) :=
+  let knownIds := actualRefs.map (·.predId)
+  expectedRefs.filter fun pr => !knownIds.contains pr.predId
+
+mutual
+  private def collectMissingBasePreds {pol : BoundaryPolicy} :
+      ∀ {b : BaseTy}, RefBaseTy pol b → RefBaseTy pol b → List (PredRef pol b.toRTy)
+    | .str, .str r₁, .str r₂ => filterMissingPreds r₁ r₂
+    | .big, .big r₁, .big r₂ => filterMissingPreds r₁ r₂
+    | .bool, .bool r₁, .bool r₂ => filterMissingPreds r₁ r₂
+    | .strEnum _, .strEnum _ r₁, .strEnum _ r₂ => filterMissingPreds r₁ r₂
+    | .list opt elemB, .list _ eb₁ eo₁ r₁, .list _ eb₂ eo₂ r₂ =>
+        let elemMissing : List (PredRef pol (BaseTy.list opt elemB).toRTy) :=
+          (collectMissingOptPreds opt eb₁ eo₁ eb₂ eo₂).map liftPredRefToList
+        elemMissing ++ filterMissingPreds r₁ r₂
+    | .record fs, .record fs₁ r₁, .record fs₂ r₂ =>
+        let inner : List (PredRef pol (BaseTy.record fs).toRTy) :=
+          if fs₁.coversRefs fs₂ then [] else collectMissingFieldsPreds fs₁ fs₂
+        inner ++ filterMissingPreds r₁ r₂
+    | .union disc vs, .union _ vs₁ r₁, .union _ vs₂ r₂ =>
+        let inner : List (PredRef pol (BaseTy.union disc vs).toRTy) :=
+          if vs₁.coversRefs vs₂ then [] else collectMissingVariantsPreds vs₁ vs₂
+        inner ++ filterMissingPreds r₁ r₂
+    | .brand tag car, .brand _ i₁ r₁, .brand _ i₂ r₂ =>
+        let inner : List (PredRef pol (BaseTy.brand tag car).toRTy) :=
+          if i₁.coversRefs i₂ then []
+          else (collectMissingBasePreds i₁ i₂).filterMap (liftPredRefToBrand tag)
+        inner ++ filterMissingPreds r₁ r₂
+  termination_by b _ _ => (sizeOf b, 0)
+
+  private def collectMissingFieldsPreds {pol : BoundaryPolicy} :
+      ∀ {fs : List (String × Bool × BaseTy)},
+        RefFields pol fs → RefFields pol fs → List (PredRef pol (fieldsToRTy fs))
+    | [], .nil, .nil => []
+    | (_, opt, _) :: _, .cons _ _ hb₁ o₁ tl₁, .cons _ _ hb₂ o₂ tl₂ =>
+        (collectMissingOptPreds opt hb₁ o₁ hb₂ o₂).map liftPredRefToPairFst ++
+          (collectMissingFieldsPreds tl₁ tl₂).map liftPredRefToPairSnd
+  termination_by fs _ _ => (sizeOf fs, 0)
+
+  private def collectMissingVariantsPreds {pol : BoundaryPolicy} :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))},
+        RefVariants pol vs → RefVariants pol vs → List (PredRef pol (variantsToRTy vs))
+    | [], .nil, .nil => []
+    | [(_, _)], .cons _ fs₁ .nil, .cons _ fs₂ .nil =>
+        collectMissingFieldsPreds fs₁ fs₂
+    | (_, _) :: _ :: _, .cons _ fs₁ r₁, .cons _ fs₂ r₂ =>
+        (if fs₁.coversRefs fs₂ then [] else (collectMissingFieldsPreds fs₁ fs₂).map liftPredRefToSumInl) ++
+          (if r₁.coversRefs r₂ then [] else (collectMissingVariantsPreds r₁ r₂).map liftPredRefToSumInr)
+  termination_by vs _ _ => (sizeOf vs, 0)
+
+  private def collectMissingOptPreds {pol : BoundaryPolicy} :
+      ∀ (opt : Bool) {b : BaseTy},
+        RefBaseTy pol b → List (PredRef pol (optRTy opt b.toRTy)) →
+        RefBaseTy pol b → List (PredRef pol (optRTy opt b.toRTy)) →
+        List (PredRef pol (optRTy opt b.toRTy))
+    | false, _, rb₁, o₁, rb₂, o₂ =>
+        (if rb₁.coversRefs rb₂ then [] else collectMissingBasePreds rb₁ rb₂) ++
+          filterMissingPreds o₁ o₂
+    | true, _, rb₁, o₁, rb₂, o₂ =>
+        (if rb₁.coversRefs rb₂ then [] else (collectMissingBasePreds rb₁ rb₂).map liftPredRefToOpt) ++
+          filterMissingPreds o₁ o₂
+  termination_by _ b _ _ _ _ => (sizeOf b, 1)
+end
+
 mutual
   private def emitRefIntroBase {pol : BoundaryPolicy} {m : Mod}
       {impTys Γ_mod : List (RTy tsPrimSig)}
@@ -765,6 +897,11 @@ mutual
         emitPredListObls octx pf (.plain .bool) r₁ r₂ t
     | _, pf, .strEnum ls, .strEnum _ r₁, .strEnum _ r₂, t =>
         emitPredListObls octx pf (.plain (.strEnum ls)) r₁ r₂ t
+    | _, pf, .list opt b, .list _ eb₁ eo₁ r₁, .list _ eb₂ eo₂ r₂, t =>
+        let elemMissing := collectMissingOptPreds opt eb₁ eo₁ eb₂ eo₂
+        let liftedElemRefs := elemMissing.map liftPredRefToList
+        emitPredListObls octx pf (.plain (.list opt b)) [] liftedElemRefs t ++
+          emitPredListObls octx pf (.plain (.list opt b)) r₁ r₂ t
     | _, pf, .record fs, .record fs₁ r₁, .record fs₂ r₂, t =>
         (if fs₁.coversRefs fs₂ then [] else emitRefIntroFields octx pf fs₁ fs₂ t) ++
           emitPredListObls octx pf (.plain (.record fs)) r₁ r₂ t
@@ -856,11 +993,12 @@ private def emitRefIntroOf {pol : BoundaryPolicy} {m : Mod}
 
 /-- Coerce `actual` to `expected` base type (stripping outer transparent `Brand`s and widening
     string-literal enums), returning the coerced term AND the resulting `RefBaseTy` for `expected`. -/
-private def coerceRefBase {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+private def coerceRefBase {brands : List BrandMeta} {m : Mod} :
+    {Γ : List (RTy tsPrimSig)} →
     {actual : BaseTy} → (actualRef : RefBaseTy (projectPol brands) actual) →
     (expected : BaseTy) → Term tsPrimSig (projectPol brands) m Γ actual.toRTy →
     Option (RefBaseTy (projectPol brands) expected × Term tsPrimSig (projectPol brands) m Γ expected.toRTy)
-  | actual, actualRef, expected, t =>
+  | Γ, actual, actualRef, expected, t =>
       if h : actual = expected then some (h ▸ actualRef, h ▸ t)
       else match actual, actualRef, t with
         | .strEnum ls, _, t =>
@@ -868,11 +1006,47 @@ private def coerceRefBase {brands : List BrandMeta} {m : Mod} {Γ : List (RTy ts
             | .str        => some (RefBaseTy.plain .str, strEnumToStringTerm ls t)
             | .strEnum l₂ => (widenStrEnumTerm ls l₂ t).map fun t' => (RefBaseTy.plain (.strEnum l₂), t')
             | _           => none
+        | .list opt₁ b₁, .list _ eb₁ _ _, t =>
+            match expected with
+            | .list opt₂ b₂ =>
+                match opt₁, opt₂ with
+                | false, false =>
+                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
+                      let elemInStep : Term tsPrimSig (projectPol brands) m (.list b₂.toRTy :: b₁.toRTy :: Γ) b₂.toRTy :=
+                        elemT.rename memPushUnder
+                      let step : Term tsPrimSig (projectPol brands) m Γ
+                          (.arr b₁.toRTy (.arr (.list b₂.toRTy) (.list b₂.toRTy))) :=
+                        .lam (.lam (.cons elemInStep (.var .here)))
+                      (.list false eb' [] [], .foldr step .nil t)
+                | false, true =>
+                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
+                      let elemInStep : Term tsPrimSig (projectPol brands) m
+                          (.list (optRTy true b₂.toRTy) :: b₁.toRTy :: Γ) b₂.toRTy :=
+                        elemT.rename memPushUnder
+                      let step : Term tsPrimSig (projectPol brands) m Γ
+                          (.arr b₁.toRTy (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
+                        .lam (.lam (.cons (.inl elemInStep) (.var .here)))
+                      (.list true eb' [] [], .foldr step .nil t)
+                | true, true =>
+                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
+                      let elemInCase : Term tsPrimSig (projectPol brands) m
+                          (b₁.toRTy :: .list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) b₂.toRTy :=
+                        elemT.rename memSkip2
+                      let mappedElem : Term tsPrimSig (projectPol brands) m
+                          (.list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) (optRTy true b₂.toRTy) :=
+                        .caseSum (.var (.there .here)) (.inl elemInCase) (.inr (.var .here))
+                      let step : Term tsPrimSig (projectPol brands) m Γ
+                          (.arr (optRTy true b₁.toRTy) (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
+                        .lam (.lam (.cons mappedElem (.var .here)))
+                      (.list true eb' [] [], .foldr step .nil t)
+                | true, false => none
+            | _ => none
         | .brand tag _, .brand _ innerRef _, t =>
             if hTrans : isTransparentBrand brands tag = true then
               coerceRefBase innerRef expected (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
             else none
         | _, _, _ => none
+termination_by _ actual _ _ _ => sizeOf actual
 
 /-- Single audited `RefTerm` coercion funnel (`subtyping_orthogonal`):
     allows transparent `Brand` unwrapping, `strEnum` widening, and `T → T | undefined` widening,
@@ -1362,44 +1536,117 @@ theorem rawExpr_bin_sizeOf_gt (op : String) (l r : RawExpr) (sp : Span) :
   have hsp := span_sizeOf_pos sp
   simp; omega
 
+mutual
+  /-- Additive count of pure callback & switch nodes for termination of mutual expression/statement elaboration. -/
+  def exprWeight : RawExpr → Nat
+    | .bin _ l r _ => exprWeight l + exprWeight r
+    | .un _ a _ => exprWeight a
+    | .obj fs _ => fieldExprsWeight fs
+    | .arrLit es _ => exprsWeight es
+    | .prop t _ _ => exprWeight t
+    | .listLen t _ => exprWeight t
+    | .listMap t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
+    | .listFilter t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
+    | .listReduce t _ _ _ _ _ body init _ => exprWeight t + exprWeight init + 1 + stmtsWeight body
+    | .strStartsWith t p _ => exprWeight t + exprWeight p
+    | .ite c t e _ => exprWeight c + exprWeight t + exprWeight e
+    | .call _ args _ => exprsWeight args
+    | .methodCall _ _ args _ => exprsWeight args
+    | .wrap _ a _ => exprWeight a
+    | .unwrap _ a _ => exprWeight a
+    | _ => 0
+
+  def exprsWeight : List RawExpr → Nat
+    | [] => 0
+    | e :: rest => exprWeight e + exprsWeight rest
+
+  def fieldExprsWeight : List (String × RawExpr) → Nat
+    | [] => 0
+    | (_, e) :: rest => exprWeight e + fieldExprsWeight rest
+
+  def stmtsWeight : List RawStmt → Nat
+    | [] => 0
+    | s :: rest => stmtWeight s + stmtsWeight rest
+
+  def switchCasesWeight : List RawSwitchCase → Nat
+    | [] => 0
+    | ⟨_, ss, _⟩ :: rest => stmtsWeight ss + switchCasesWeight rest
+
+  def stmtWeight : RawStmt → Nat
+    | .constDecl _ _ init _ => exprWeight init
+    | .ifStmt c t e _ => exprWeight c + stmtsWeight t + stmtsWeight e
+    | .switchStmt scrut cs _ => exprWeight scrut + 1 + switchCasesWeight cs
+    | .ret e _ => exprWeight e
+    | _ => 0
+end
+
+private theorem fieldExprsWeight_eq_sum :
+    ∀ (xs : List (String × RawExpr)), fieldExprsWeight xs = (xs.map fun p => exprWeight p.2).sum
+  | [] => rfl
+  | (_, e) :: rest => by simp [fieldExprsWeight, fieldExprsWeight_eq_sum rest]
+
+theorem fieldExprsWeight_sortFields (xs : List (String × RawExpr)) :
+    fieldExprsWeight (sortFields xs) = fieldExprsWeight xs := by
+  rw [fieldExprsWeight_eq_sum, fieldExprsWeight_eq_sum, sum_sortFields]
+
+theorem fieldExprsWeight_filter_le (p : String × RawExpr → Bool) :
+    ∀ (xs : List (String × RawExpr)), fieldExprsWeight (xs.filter p) ≤ fieldExprsWeight xs
+  | [] => Nat.le_refl _
+  | (k, e) :: rest => by
+      have ih := fieldExprsWeight_filter_le p rest
+      simp only [List.filter, fieldExprsWeight]
+      cases p (k, e) <;> simp [fieldExprsWeight] <;> omega
+
 theorem rawExpr_sizeOf_pos (r : RawExpr) : 0 < sizeOf r := by
   cases r <;> simp <;> omega
 
 private def flattenAndAux : (e : RawExpr) → (acc : List RawExpr) →
-    { xs : List RawExpr // sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length }
+    { xs : List RawExpr //
+      sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length ∧
+      exprsWeight xs = exprWeight e + exprsWeight acc }
   | .bin "&&" l r sp, acc =>
-      let ⟨rAcc, hr⟩ := flattenAndAux r acc
-      let ⟨lAcc, hl⟩ := flattenAndAux l rAcc
-      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "&&" l r sp; omega⟩
+      let ⟨rAcc, hrSz, hrW⟩ := flattenAndAux r acc
+      let ⟨lAcc, hlSz, hlW⟩ := flattenAndAux l rAcc
+      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "&&" l r sp; omega,
+        by simp only [exprWeight]; omega⟩
   | e, acc =>
-      ⟨e :: acc, by simp; omega⟩
+      ⟨e :: acc, by simp; omega, rfl⟩
 
 def flattenAndPair (l r : RawExpr) (sp : Span) :
-    { xs : List RawExpr // sizeOf xs - xs.length < sizeOf (RawExpr.bin "&&" l r sp) } :=
-  let ⟨rAcc, hr⟩ := flattenAndAux r []
-  let ⟨lAcc, hl⟩ := flattenAndAux l rAcc
+    { xs : List RawExpr //
+      sizeOf xs - xs.length < sizeOf (RawExpr.bin "&&" l r sp) ∧
+      exprsWeight xs = exprWeight (RawExpr.bin "&&" l r sp) } :=
+  let ⟨rAcc, hrSz, hrW⟩ := flattenAndAux r []
+  let ⟨lAcc, hlSz, hlW⟩ := flattenAndAux l rAcc
   ⟨lAcc, by
     have hBin := rawExpr_bin_sizeOf_gt "&&" l r sp
-    simp at hr
-    omega⟩
+    simp at hrSz
+    omega,
+    by simp only [exprWeight, exprsWeight] at hrW ⊢; omega⟩
 
 private def flattenOrAux : (e : RawExpr) → (acc : List RawExpr) →
-    { xs : List RawExpr // sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length }
+    { xs : List RawExpr //
+      sizeOf xs + acc.length ≤ sizeOf e + sizeOf acc + xs.length ∧
+      exprsWeight xs = exprWeight e + exprsWeight acc }
   | .bin "||" l r sp, acc =>
-      let ⟨rAcc, hr⟩ := flattenOrAux r acc
-      let ⟨lAcc, hl⟩ := flattenOrAux l rAcc
-      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "||" l r sp; omega⟩
+      let ⟨rAcc, hrSz, hrW⟩ := flattenOrAux r acc
+      let ⟨lAcc, hlSz, hlW⟩ := flattenOrAux l rAcc
+      ⟨lAcc, by have hBin := rawExpr_bin_sizeOf_gt "||" l r sp; omega,
+        by simp only [exprWeight]; omega⟩
   | e, acc =>
-      ⟨e :: acc, by simp; omega⟩
+      ⟨e :: acc, by simp; omega, rfl⟩
 
 def flattenOrPair (l r : RawExpr) (sp : Span) :
-    { xs : List RawExpr // sizeOf xs - xs.length < sizeOf (RawExpr.bin "||" l r sp) } :=
-  let ⟨rAcc, hr⟩ := flattenOrAux r []
-  let ⟨lAcc, hl⟩ := flattenOrAux l rAcc
+    { xs : List RawExpr //
+      sizeOf xs - xs.length < sizeOf (RawExpr.bin "||" l r sp) ∧
+      exprsWeight xs = exprWeight (RawExpr.bin "||" l r sp) } :=
+  let ⟨rAcc, hrSz, hrW⟩ := flattenOrAux r []
+  let ⟨lAcc, hlSz, hlW⟩ := flattenOrAux l rAcc
   ⟨lAcc, by
     have hBin := rawExpr_bin_sizeOf_gt "||" l r sp
-    simp at hr
-    omega⟩
+    simp at hrSz
+    omega,
+    by simp only [exprWeight, exprsWeight] at hrW ⊢; omega⟩
 
 def discMissEntry {pol : BoundaryPolicy} (disc : String) (origBase : BaseTy)
     (origRef : RefBaseTy pol origBase) :
@@ -1675,6 +1922,71 @@ def PathFrame.insertParam {pol : BoundaryPolicy} {m : Mod} (a : RTy tsPrimSig)
   have hTarget : pre' ++ a :: (paramΓ ++ impTys) = (loc ++ (a :: paramΓ)) ++ impTys := by
     rw [hPre]; simp [List.append_assoc]
   hTarget ▸ pf'
+
+/-- Pure callback parameter scope obtained by inserting `name : τ` into `(octx, pf, ctx)` at the
+    parameter boundary, preserving all outer locals, narrowing assumptions, and refinements. -/
+structure CallbackScope (pol : BoundaryPolicy) (m : Mod) (impTys Γ_mod extra : List (RTy tsPrimSig))
+    (octx : OblCtx pol m impTys Γ_mod) (τ : RefDataTy pol) where
+  loc       : List (RTy tsPrimSig)
+  hExtra    : extra = loc ++ octx.paramTys.map DataTy.toRTy
+  octx'     : OblCtx pol m impTys Γ_mod
+  extra'    : List (RTy tsPrimSig)
+  pf'       : PathFrame tsPrimSig pol m (octx'.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys)
+  ctx'      : Ctx pol (extra' ++ Γ_mod)
+  toHeadMem : ∀ {σ : RTy tsPrimSig},
+    Mem (sig := tsPrimSig) σ (extra' ++ Γ_mod) →
+    Mem (sig := tsPrimSig) σ (τ.erased.toRTy :: (extra ++ Γ_mod))
+
+def CallbackScope.toHead {pol : BoundaryPolicy} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)}
+    {octx : OblCtx pol m impTys Γ_mod} {τ : RefDataTy pol}
+    (sc : CallbackScope pol m impTys Γ_mod extra octx τ) {σ : RTy tsPrimSig}
+    (t : Term tsPrimSig pol m (sc.extra' ++ Γ_mod) σ) :
+    Term tsPrimSig pol m (τ.erased.toRTy :: (extra ++ Γ_mod)) σ :=
+  t.rename sc.toHeadMem
+
+def enterCallbackParam {pol : BoundaryPolicy} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)}
+    (octx : OblCtx pol m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx pol (extra ++ Γ_mod))
+    (name : String) (τ : RefDataTy pol) :
+    CallbackScope pol m impTys Γ_mod extra octx τ :=
+  let a := τ.erased
+  let ⟨loc, ⟨hEq⟩, pfRaw⟩ :=
+    pathFrameInsertAtAux (pre := []) (suf := octx.paramTys.map DataTy.toRTy ++ impTys) a.toRTy pf
+  have hExtra : extra = loc ++ octx.paramTys.map DataTy.toRTy := by
+    have h1 : extra ++ impTys = (loc ++ octx.paramTys.map DataTy.toRTy) ++ impTys := by
+      simpa [List.append_assoc] using hEq
+    exact List.append_cancel_right h1
+  let octx' : OblCtx pol m impTys Γ_mod := {
+    octx with
+    paramNames := name :: octx.paramNames
+    paramTys   := a :: octx.paramTys
+    paramRefs  := .cons τ.ref octx.paramRefs
+  }
+  let extra' := loc ++ (a.toRTy :: octx.paramTys.map DataTy.toRTy)
+  have hPfEq : loc ++ a.toRTy :: (octx.paramTys.map DataTy.toRTy ++ impTys) = extra' ++ impTys := by
+    simp [extra', List.append_assoc]
+  let pf' : PathFrame tsPrimSig pol m (octx'.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) :=
+    hPfEq ▸ pfRaw
+  let ctx' : Ctx pol (extra' ++ Γ_mod) :=
+    Ctx.insertParam loc name τ (hExtra ▸ ctx)
+  {
+    loc       := loc
+    hExtra    := hExtra
+    octx'     := octx'
+    extra'    := extra'
+    pf'       := pf'
+    ctx'      := ctx'
+    toHeadMem := fun x =>
+      have h1 : extra' ++ Γ_mod = loc ++ a.toRTy :: (octx.paramTys.map DataTy.toRTy ++ Γ_mod) := by
+        simp [extra', List.append_assoc]
+      have h2 : a.toRTy :: (loc ++ (octx.paramTys.map DataTy.toRTy ++ Γ_mod)) =
+                a.toRTy :: (extra ++ Γ_mod) := by
+        rw [hExtra]; simp [List.append_assoc]
+      h2 ▸ memMoveToHead loc (h1 ▸ x)
+  }
 
 /-- Local typing context for cold `Eff` variables (`const job = Eff.do(...)`), kept strictly
     separate from pure `Ctx` so `.tvar "Eff"` never leaks into pure `CallObl`s. -/

@@ -924,4 +924,278 @@ export const parTwice = (
       { kind: "ext", name: "ping", arg: "hi", resp: "pong-hi" },
     ]);
   });
+
+  it("matches Lean runKernelEval and Node 26 V8 bit-for-bit on List<T>, .map/.filter/CPS-foldl .reduce, BigInt(xs.length), and s.startsWith", async () => {
+    const src = `
+import { Shape, boundary, type Data, type List } from "sound-ts";
+
+export type Entry = Data<{
+  key: string;
+  val: bigint;
+}>;
+
+export const joinLeft = boundary(
+  [Shape.list(Shape.str), Shape.str],
+  (xs, init): string => xs.reduce((acc, s) => acc + ":" + s, init),
+);
+
+export const filterMapReduce = boundary(
+  [Shape.list(Shape.big), Shape.big],
+  (xs, minVal): { readonly kept: List<bigint>; readonly total: bigint; readonly count: bigint; readonly nonEmpty: boolean } => {
+    const kept = xs.filter((x) => x >= minVal).map((x) => x * 3n - 1n);
+    const total = kept.reduce((acc, x) => acc + x, 0n);
+    return {
+      kept,
+      total,
+      count: BigInt(kept.length),
+      nonEmpty: kept.length > 0 && 0 < kept.length && kept.length !== 0,
+    };
+  },
+);
+
+export const sumOpts = boundary(
+  [Shape.list(Shape.opt(Shape.big))],
+  (xs): bigint =>
+    xs.reduce((acc, v) => (v === undefined ? acc : acc + v), 0n),
+);
+
+export const prefixMatches = boundary(
+  [Shape.list(Shape.record({ key: Shape.str, val: Shape.big })), Shape.str],
+  (entries, prefix): List<Entry> => entries.filter((e) => e.key.startsWith(prefix)),
+);
+
+export const startsWithCheck = boundary(
+  [Shape.str, Shape.str],
+  (s, p): boolean => s.startsWith(p),
+);
+`;
+    // Erasable syntax check + real Node 26 module execution!
+    const stripped = stripTypeScriptTypes(src, { mode: "strip" });
+    assert.ok(stripped.length > 0);
+    const tmpListDir = path.join(TESTS_DIR, `.tmp-diff-lists-${process.pid}`);
+    fs.mkdirSync(tmpListDir, { recursive: true });
+    try {
+      const listFile = path.join(tmpListDir, "diff_lists.sound.ts");
+      fs.writeFileSync(listFile, src, "utf8");
+      const v8Mod = (await import(pathToFileURL(listFile).href)) as Record<
+        string,
+        (...args: unknown[]) => unknown
+      >;
+
+      const snap = snapshotSources({ "diff_lists.sound.ts": src });
+      const chk = runKernelCheck(snap);
+      assert.equal(chk.ok, true, JSON.stringify(chk));
+
+      const evalCases: ReadonlyArray<{ readonly fn: string; readonly args: readonly unknown[] }> = [
+        // Non-commutative CPS foldl order (MUST match V8 Array.prototype.reduce left-to-right!)
+        { fn: "joinLeft", args: [["a", "b", "c"], "start"] },
+        { fn: "joinLeft", args: [[], "only"] },
+        { fn: "joinLeft", args: [["x"], "pre"] },
+        // .filter -> .map -> .reduce + BigInt(xs.length) + length sugar
+        { fn: "filterMapReduce", args: [[1n, 5n, 2n, 8n, 5n], 5n] },
+        { fn: "filterMapReduce", args: [[1n, 2n], 10n] },
+        { fn: "filterMapReduce", args: [[], 0n] },
+        // List<bigint | undefined>
+        { fn: "sumOpts", args: [[10n, undefined, -3n, undefined, 5n]] },
+        { fn: "sumOpts", args: [[undefined, undefined]] },
+        { fn: "sumOpts", args: [[]] },
+        // List<Record> + s.startsWith
+        {
+          fn: "prefixMatches",
+          args: [
+            [
+              { key: "api/users", val: 1n },
+              { key: "web/home", val: 2n },
+              { key: "api/orders", val: 3n },
+            ],
+            "api/",
+          ],
+        },
+        // startsWith edge cases: empty prefix, longer prefix, exact match, emoji / supplementary Unicode
+        { fn: "startsWithCheck", args: ["hello", ""] },
+        { fn: "startsWithCheck", args: ["hi", "hello"] },
+        { fn: "startsWithCheck", args: ["🎉ok", "🎉"] },
+        { fn: "startsWithCheck", args: ["🚀launch", "🎉"] },
+      ];
+
+      for (const tc of evalCases) {
+        const lean = runKernelEval(snap, "diff_lists", tc.fn, tc.args);
+        if (!lean.ok) {
+          assert.fail(`${tc.fn}(${JSON.stringify(tc.args, (_k, v) => (typeof v === "bigint" ? `${v}n` : v))}): ${JSON.stringify(lean)}`);
+        }
+        const v8Val = v8Mod[tc.fn]!(...tc.args);
+        assert.deepEqual(v8Val, lean.value, `${tc.fn}: V8 vs Lean mismatch`);
+      }
+    } finally {
+      fs.rmSync(tmpListDir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches Lean runKernelEff and V8 Eff.runTraced bit-for-bit on Eff.forEach (happy, empty, fail-fast, bracket, Secret non-interference)", async () => {
+    const src = `
+import { Eff, Secret, Shape, boundary, type Capability, type Data, type Infer, type List, type Resource } from "sound-ts";
+
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
+
+export type BatchCaps = Data<{
+  step: Capability<"step", string, string>;
+  vault: Capability<"vault", ApiKey, string>;
+  db: Resource<"db", string, string>;
+}>;
+
+export const runBatch = boundary(
+  [Shape.list(Shape.str)],
+  (items, caps: BatchCaps): Eff<"step" | "db", List<string>> =>
+    Eff.do(function* () {
+      const out = yield* Eff.forEach(items, (item) =>
+        Eff.bracket(caps.db, item, (handle) => caps.step(handle + ":" + item)),
+      );
+      return out;
+    }),
+);
+
+export const runSecretBatch = boundary(
+  [Shape.list(Shape.secret(ApiKey)), Shape.list(Shape.str)],
+  (keys, labels, caps: BatchCaps): Eff<"step" | "vault", List<string>> =>
+    Eff.do(function* () {
+      const _v = yield* Eff.forEach(keys, (k) => caps.vault(k));
+      const pub = yield* Eff.forEach(labels, (lbl) => caps.step(lbl));
+      return pub;
+    }),
+);
+`;
+    const tmpEffDir = path.join(TESTS_DIR, `.tmp-diff-foreach-${process.pid}`);
+    fs.mkdirSync(tmpEffDir, { recursive: true });
+    try {
+      const batchFile = path.join(tmpEffDir, "diff_foreach.sound.ts");
+      fs.writeFileSync(batchFile, src, "utf8");
+      const v8Mod = (await import(pathToFileURL(batchFile).href)) as {
+        ApiKey: { conceal(s: string): unknown };
+        runBatch: (items: readonly string[], caps: unknown) => ReturnType<typeof Eff.pure>;
+        runSecretBatch: (keys: readonly unknown[], labels: readonly string[], caps: unknown) => ReturnType<typeof Eff.pure>;
+      };
+
+      const snap = snapshotSources({ "diff_foreach.sound.ts": src });
+      const chk = runKernelCheck(snap);
+      assert.equal(chk.ok, true, JSON.stringify(chk));
+
+      const makeCaps = (
+        stepTable: Readonly<Record<string, { readonly kind: "ok"; readonly value: string } | { readonly kind: "err"; readonly reason: string }>>,
+        dbTable: Readonly<Record<string, { readonly kind: "ok"; readonly value: string } | { readonly kind: "err"; readonly reason: string }>>,
+      ) => ({
+        step: Eff.capability("step", Shape.str, (arg: string) => {
+          const entry = stepTable[arg];
+          if (!entry) throw new Error(`unexpected-step:${arg}`);
+          if (entry.kind === "err") throw new Error(entry.reason);
+          return entry.value;
+        }),
+        vault: Eff.capability("vault", Shape.str, (_k: unknown) => "vault-ok"),
+        db: Eff.resource(
+          "db",
+          Shape.str,
+          (arg: string) => {
+            const entry = dbTable[arg];
+            if (!entry) throw new Error(`unexpected-db:${arg}`);
+            if (entry.kind === "err") throw new Error(entry.reason);
+            return entry.value;
+          },
+          () => {},
+        ),
+      });
+
+      const stepHandler: ScriptedEffHandler = {
+        cases: [
+          { arg: "tx-a:a", response: { kind: "ok", value: "res-a" } },
+          { arg: "tx-b:b", response: { kind: "ok", value: "res-b" } },
+          { arg: "tx-c:c", response: { kind: "ok", value: "res-c" } },
+          { arg: "tx-fail:fail", response: { kind: "err", reason: "step-failed" } },
+        ],
+        default: { kind: "err", reason: "unexpected-step" },
+      };
+      const dbHandler: ScriptedEffHandler = {
+        cases: [
+          { arg: "a", response: { kind: "ok", value: "tx-a" } },
+          { arg: "b", response: { kind: "ok", value: "tx-b" } },
+          { arg: "c", response: { kind: "ok", value: "tx-c" } },
+          { arg: "fail", response: { kind: "ok", value: "tx-fail" } },
+        ],
+        default: { kind: "err", reason: "unexpected-db" },
+      };
+      const v8StepMap = {
+        "tx-a:a": { kind: "ok" as const, value: "res-a" },
+        "tx-b:b": { kind: "ok" as const, value: "res-b" },
+        "tx-c:c": { kind: "ok" as const, value: "res-c" },
+        "tx-fail:fail": { kind: "err" as const, reason: "step-failed" },
+        "l1": { kind: "ok" as const, value: "pub-1" },
+        "l2": { kind: "ok" as const, value: "pub-2" },
+      };
+      const v8DbMap = {
+        a: { kind: "ok" as const, value: "tx-a" },
+        b: { kind: "ok" as const, value: "tx-b" },
+        c: { kind: "ok" as const, value: "tx-c" },
+        fail: { kind: "ok" as const, value: "tx-fail" },
+      };
+
+      const scenarios: ReadonlyArray<{
+        readonly label: string;
+        readonly items: readonly string[];
+        readonly expectKind: "ok" | "err";
+        readonly expectAcqRel: number;
+      }> = [
+        { label: "happy 3 items", items: ["a", "b", "c"], expectKind: "ok", expectAcqRel: 3 },
+        { label: "empty list", items: [], expectKind: "ok", expectAcqRel: 0 },
+        { label: "fail-fast on item 2 inside bracket (item 3 never runs!)", items: ["a", "fail", "c"], expectKind: "err", expectAcqRel: 2 },
+      ];
+
+      for (const sc of scenarios) {
+        const lean = runKernelEff(
+          snap,
+          "diff_foreach",
+          "runBatch",
+          [sc.items],
+          { step: stepHandler },
+          { db: dbHandler },
+        );
+        if (!lean.ok) assert.fail(`${sc.label}: ${JSON.stringify(lean)}`);
+        const v8 = await Eff.runTraced(v8Mod.runBatch(sc.items, makeCaps(v8StepMap, v8DbMap)));
+        assert.equal(lean.outcome.kind, sc.expectKind, sc.label);
+        assert.deepEqual(v8.outcome, lean.outcome, `${sc.label}: outcome mismatch`);
+        assert.deepEqual(v8.trace, lean.trace, `${sc.label}: trace mismatch`);
+        assert.equal(lean.trace.filter((e) => e.kind === "acquire").length, sc.expectAcqRel, sc.label);
+        assert.equal(lean.trace.filter((e) => e.kind === "release").length, sc.expectAcqRel, sc.label);
+      }
+
+      // Secret non-interference differential on Eff.forEach over List<ApiKey>
+      const secretExt: Readonly<Record<string, ScriptedEffHandler>> = {
+        vault: { kind: "ok", value: "vault-ok" },
+        step: {
+          cases: [
+            { arg: "l1", response: { kind: "ok", value: "pub-1" } },
+            { arg: "l2", response: { kind: "ok", value: "pub-2" } },
+          ],
+          default: { kind: "err", reason: "unexpected" },
+        },
+      };
+      const keysA = [v8Mod.ApiKey.conceal("sk-A1"), v8Mod.ApiKey.conceal("sk-A2")];
+      const keysB = [v8Mod.ApiKey.conceal("sk-B1"), v8Mod.ApiKey.conceal("sk-B2")];
+      const leanSecA = runKernelEff(snap, "diff_foreach", "runSecretBatch", [keysA, ["l1", "l2"]], secretExt, {});
+      const leanSecB = runKernelEff(snap, "diff_foreach", "runSecretBatch", [keysB, ["l1", "l2"]], secretExt, {});
+      if (!leanSecA.ok) assert.fail(JSON.stringify(leanSecA));
+      if (!leanSecB.ok) assert.fail(JSON.stringify(leanSecB));
+      const v8SecA = await Eff.runTraced(v8Mod.runSecretBatch(keysA, ["l1", "l2"], makeCaps(v8StepMap, v8DbMap)));
+      const v8SecB = await Eff.runTraced(v8Mod.runSecretBatch(keysB, ["l1", "l2"], makeCaps(v8StepMap, v8DbMap)));
+
+      const obsOnly = <T extends { readonly kind: string; readonly name?: string }>(tr: readonly T[]) =>
+        tr.filter((e) => e.kind !== "ext" || e.name !== "vault");
+      assert.deepEqual(leanSecA.outcome, leanSecB.outcome);
+      assert.deepEqual(v8SecA.outcome, v8SecB.outcome);
+      assert.deepEqual(v8SecA.outcome, leanSecA.outcome);
+      assert.deepEqual(obsOnly(leanSecA.trace), obsOnly(leanSecB.trace));
+      assert.deepEqual(obsOnly(v8SecA.trace), obsOnly(v8SecB.trace));
+      assert.deepEqual(obsOnly(v8SecA.trace), obsOnly(leanSecA.trace));
+    } finally {
+      fs.rmSync(tmpEffDir, { recursive: true, force: true });
+    }
+  });
 });

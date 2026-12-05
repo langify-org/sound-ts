@@ -297,6 +297,10 @@ private theorem symTsOp2_spec :
 def symTsPred2 : ∀ {a b : TsBase}, TsPred2 a b → TsSymBase a → TsSymBase b → Nat →
     SymBool × List SymBool × Nat
   | _, _, .strEq, a, b, n => (eqSymStr a b, [], n)
+  | _, _, .strStartsWith, a, b, n =>
+      match a, b with
+      | .lit s1, .lit s2 => (.const (s1.startsWith s2), [], n)
+      | _, _             => (.atom (.boolVar n true), [], n + 1)
   | _, _, .bigEq, a, b, n => (eqLin a b, [], n)
   | _, _, .bigLt, a, b, n => (ltLin a b, [], n)
   | _, _, .bigLe, a, b, n => (leLin a b, [], n)
@@ -315,6 +319,28 @@ private theorem symTsPred2_spec :
         have hb : sb.eval e''.strs = vb := hSb e'' hA
         change (eqSymStr sa sb).eval e'' = decide (va = vb)
         rw [eval_eqSymStr, ha, hb]⟩
+  | _, _, .strStartsWith, sa, sb, (va : String), (vb : String), n, env, hSa, hSb => by
+      cases sa with
+      | lit s1 =>
+        cases sb with
+        | lit s2 =>
+          refine ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun e'' hA => ?_⟩
+          have h1 : s1 = va := hSa e'' hA
+          have h2 : s2 = vb := hSb e'' hA
+          change s1.startsWith s2 = va.startsWith vb
+          rw [h1, h2]
+        | var _ =>
+          refine ⟨Nat.le_succ n, env.setBool n (va.startsWith vb), AgreesBelow_setBool env n (va.startsWith vb),
+            (fun _ h => nomatch h), fun e'' hA => ?_⟩
+          simp only [SymBool.eval, SymAtom.evalBool]
+          rw [← hA.2.2 n (Nat.lt_succ_self n)]
+          simp only [SymValEnv.setBool, ↓reduceIte, tsPrimSig, Bool.decide_eq_true]
+      | var _ =>
+        refine ⟨Nat.le_succ n, env.setBool n (va.startsWith vb), AgreesBelow_setBool env n (va.startsWith vb),
+          (fun _ h => nomatch h), fun e'' hA => ?_⟩
+        simp only [SymBool.eval, SymAtom.evalBool]
+        rw [← hA.2.2 n (Nat.lt_succ_self n)]
+        simp only [SymValEnv.setBool, ↓reduceIte, tsPrimSig, Bool.decide_eq_true]
   | _, _, .bigEq, sa, sb, (va : Int), (vb : Int), n, env, hSa, hSb =>
       ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun e'' hA => by
         have ha : sa.eval e''.ints = va := hSa e'' hA
@@ -382,59 +408,70 @@ private theorem symFreshVal_optRTy_isSome {τ : RTy tsPrimSig}
 
 mutual
   private theorem symFreshVal_baseTy_isSome :
-      ∀ (b : BaseTy) (n : Nat),
+      ∀ (b : BaseTy) (_hNoList : b.hasList = false) (n : Nat),
         ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) b.toRTy n = some (sv, n')
-    | .str, n => ⟨.var n, n + 1, rfl⟩
-    | .big, n => ⟨.var n, n + 1, rfl⟩
-    | .bool, n => ⟨.atom (.boolVar n true), n + 1, rfl⟩
-    | .strEnum ls, n => symFreshVal_strEnum_isSome ls n
-    | .record fs, n => symFreshVal_fields_isSome fs n
-    | .union _ vs, n => symFreshVal_variants_isSome vs n
-    | .brand _ c, n => symFreshVal_baseTy_isSome c n
+    | .str, _, n => ⟨.var n, n + 1, rfl⟩
+    | .big, _, n => ⟨.var n, n + 1, rfl⟩
+    | .bool, _, n => ⟨.atom (.boolVar n true), n + 1, rfl⟩
+    | .strEnum ls, _, n => symFreshVal_strEnum_isSome ls n
+    | .list _ _, hNoList, _ => by cases hNoList
+    | .record fs, hNoList, n => symFreshVal_fields_isSome fs hNoList n
+    | .union _ vs, hNoList, n => symFreshVal_variants_isSome vs hNoList n
+    | .brand _ c, hNoList, n => symFreshVal_baseTy_isSome c hNoList n
 
   private theorem symFreshVal_fields_isSome :
-      ∀ (fs : List (String × Bool × BaseTy)) (n : Nat),
+      ∀ (fs : List (String × Bool × BaseTy)) (_hNoList : fieldsHaveList fs = false) (n : Nat),
         ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (fieldsToRTy fs) n = some (sv, n')
-    | [], n => ⟨(), n, rfl⟩
-    | (_, opt, b) :: rest, n => by
-        rcases symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome b) opt n with ⟨sa, n1, ha⟩
-        rcases symFreshVal_fields_isSome rest n1 with ⟨sr, n2, hr⟩
+    | [], _, n => ⟨(), n, rfl⟩
+    | (_, opt, b) :: rest, hNoList, n => by
+        simp only [fieldsHaveList, Bool.or_eq_false_iff] at hNoList
+        rcases symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome b hNoList.1) opt n with ⟨sa, n1, ha⟩
+        rcases symFreshVal_fields_isSome rest hNoList.2 n1 with ⟨sr, n2, hr⟩
         exact ⟨(sa, sr), n2, by simp [fieldsToRTy, symFreshVal, ha, hr]⟩
 
   private theorem symFreshVal_variants_isSome :
-      ∀ (vs : List (String × List (String × Bool × BaseTy))) (n : Nat),
+      ∀ (vs : List (String × List (String × Bool × BaseTy))) (_hNoList : variantsHaveList vs = false) (n : Nat),
         ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (variantsToRTy vs) n = some (sv, n')
-    | [], n => ⟨(), n, rfl⟩
-    | [(_, fs)], n => symFreshVal_fields_isSome fs n
-    | (_, fs) :: v :: rest, n => by
-        rcases symFreshVal_fields_isSome fs (n + 1) with ⟨sa, n1, ha⟩
-        rcases symFreshVal_variants_isSome (v :: rest) n1 with ⟨sr, n2, hr⟩
+    | [], _, n => ⟨(), n, rfl⟩
+    | [(_, fs)], hNoList, n => by
+        simp only [variantsHaveList, Bool.or_false] at hNoList
+        exact symFreshVal_fields_isSome fs hNoList n
+    | (_, fs) :: v :: rest, hNoList, n => by
+        have hSplit : fieldsHaveList fs = false ∧ variantsHaveList (v :: rest) = false :=
+          Bool.or_eq_false_iff.mp hNoList
+        rcases symFreshVal_fields_isSome fs hSplit.1 (n + 1) with ⟨sa, n1, ha⟩
+        rcases symFreshVal_variants_isSome (v :: rest) hSplit.2 n1 with ⟨sr, n2, hr⟩
         exact ⟨.branch (.atom (.boolVar n true)) (.inl sa) (.inr sr), n2, by
           simp [variantsToRTy, symFreshVal, ha, hr]⟩
 end
 
-/-- `symFreshVal` always succeeds on every erased first-order `DataTy.toRTy`. -/
-theorem symFreshVal_dataTy_isSome (d : DataTy) (n : Nat) :
+/-- `symFreshVal` always succeeds on every list-free erased first-order `DataTy.toRTy`. -/
+theorem symFreshVal_dataTy_isSome (d : DataTy) (hNoList : d.hasList = false) (n : Nat) :
     ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (sv, n') :=
-  symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome d.base) d.opt n
+  symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome d.base hNoList) d.opt n
 
-/-- Total computable fresh symbolic value allocator for any `DataTy`. -/
-def symFreshDataVal (d : DataTy) (n : Nat) :
+/-- Optional fresh symbolic value allocator for any `DataTy` (returns `none` on list types). -/
+def symFreshDataVal? (d : DataTy) (n : Nat) :
+    Option (SymVal tsSymPrimSig (fun _ => Unit) d.toRTy × Nat) :=
+  symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n
+
+/-- Total computable fresh symbolic value allocator for any list-free `DataTy`. -/
+def symFreshDataVal (d : DataTy) (hNoList : d.hasList = false) (n : Nat) :
     SymVal tsSymPrimSig (fun _ => Unit) d.toRTy × Nat :=
   match h : symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n with
   | some pr => pr
   | none =>
       False.elim (by
-        rcases symFreshVal_dataTy_isSome d n with ⟨_, _, hs⟩
+        rcases symFreshVal_dataTy_isSome d hNoList n with ⟨_, _, hs⟩
         rw [hs] at h; cases h)
 
-theorem symFreshDataVal_eq (d : DataTy) (n : Nat) :
-    symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (symFreshDataVal d n) := by
+theorem symFreshDataVal_eq (d : DataTy) (hNoList : d.hasList = false) (n : Nat) :
+    symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (symFreshDataVal d hNoList n) := by
   dsimp only [symFreshDataVal]
   split
   · rename_i pr h; exact h
   · rename_i h
-    rcases symFreshVal_dataTy_isSome d n with ⟨_, _, hs⟩
+    rcases symFreshVal_dataTy_isSome d hNoList n with ⟨_, _, hs⟩
     rw [hs] at h; cases h
 
 /-! ## 2. Project Symbolic Table (`ProjectSymTable`) & Topologically-Guarded Resolvers -/
@@ -879,6 +916,7 @@ mutual
     | .big, .big refs, sv, n => symValidPredRefs tbl selfIdx refs sv n
     | .bool, .bool refs, sv, n => symValidPredRefs tbl selfIdx refs sv n
     | .strEnum _, .strEnum _ refs, sv, n => symValidPredRefs tbl selfIdx refs sv n
+    | .list _ _, .list _ _ _ _, _, _ => none
     | .record _, .record fs refs, sv, n =>
         (symValidFields tbl selfIdx fs sv n).bind fun (g1, cs1, n1) =>
           (symValidPredRefs tbl selfIdx refs sv n1).map fun (g2, cs2, n2) =>
@@ -951,6 +989,8 @@ mutual
     | .strEnum _, .strEnum _ refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
         exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
+    | .list _ _, .list _ _ _ _, _, _, _, _, _, _, _, _, _, _, hEnc => by
+        rw [symValidBase] at hEnc; cases hEnc
     | .record _, .record fs refs, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
         rw [symValidBase] at hEnc
         cases h1 : symValidFields tbl selfIdx fs sv n with
@@ -1230,14 +1270,14 @@ theorem symValidParams_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
 
 /-! ## 4. Symbolic Contract Cut (`cutSymFn`, `abstractExports`, `buildModularSymTable`) -/
 
-/-- Look up a non-trivial (`!ec.ens.isLitTrue`) export contract matching `(name, sig)`. -/
+/-- Look up a non-trivial (`!ec.ens.isLitTrue`) list-free-return export contract matching `(name, sig)`. -/
 def findCutContract {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
     (contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig))
     (name : String) (sig : FnSig) : Option (ExportContract pol m impTys sig) :=
   match contracts.find? (fun entry => entry.1 == name) with
   | some (_, ⟨sig', ec⟩) =>
       if hSig : sig' = sig then
-        if !ec.ens.isLitTrue then some (hSig ▸ ec) else none
+        if !ec.ens.isLitTrue && !sig.ret.hasList then some (hSig ▸ ec) else none
       else none
   | none => none
 
@@ -1245,7 +1285,7 @@ private theorem findCutContract_mem {pol : BoundaryPolicy} {m : Mod} {impTys : L
     {contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig)}
     {name : String} {sig : FnSig} {ec : ExportContract pol m impTys sig}
     (hFind : findCutContract contracts name sig = some ec) :
-    (name, ⟨sig, ec⟩) ∈ contracts ∧ ec.ens.isLitTrue = false := by
+    (name, ⟨sig, ec⟩) ∈ contracts ∧ ec.ens.isLitTrue = false ∧ sig.ret.hasList = false := by
   dsimp [findCutContract] at hFind
   cases hf : contracts.find? (fun entry => entry.1 == name) with
   | none => simp [hf] at hFind
@@ -1261,9 +1301,12 @@ private theorem findCutContract_mem {pol : BoundaryPolicy} {m : Mod} {impTys : L
       cases hTriv : ec'.ens.isLitTrue with
       | true => simp [hTriv] at hFind
       | false =>
-        simp only [hTriv, Bool.not_false, ↓reduceIte, Option.some.injEq] at hFind
-        subst hFind
-        exact ⟨hMem, hTriv⟩
+        cases hList : sig'.ret.hasList with
+        | true => simp [hTriv, hList] at hFind
+        | false =>
+          simp only [hTriv, hList, Bool.not_false, Bool.and_self, ↓reduceIte, Option.some.injEq] at hFind
+          subst hFind
+          exact ⟨hMem, hTriv, rfl⟩
     · simp [hSig] at hFind
 
 /-- Curried symbolic contract-cut constructor handling all arities `0..N`:
@@ -1334,17 +1377,17 @@ private theorem currySymCut_sound {ret : RTy tsPrimSig} :
             (sx, srest) (x, rest) ⟨SymVal.Rel.mono hm2 hAg2 hrx, hRest⟩
           rwa [evalAppEnv_paramsToRTy_cons p0 (p1 :: ps) f x rest] at hStep)
 
-/-- **Symbolic Contract Cut (`cutSymFn`)**: replaces a contracted exported function with a fresh
-    symbolic return value constrained solely by `(paramRefs ∧ req) → ens` (ZERO reference to the
-    function's implementation body!). -/
+/-- **Symbolic Contract Cut (`cutSymFn`)**: replaces a contracted exported function (with
+    list-free return type) with a fresh symbolic return value constrained solely by
+    `(paramRefs ∧ req) → ens` (ZERO reference to the function's implementation body!). -/
 def cutSymFn {p : VerifiedProject} (tbl_j : ProjectSymTable p) (j : Fin p.numMods)
     (depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys)
-    (sig : FnSig)
+    (sig : FnSig) (hRetNoList : sig.ret.hasList = false)
     (ec : ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig)
     (n : Nat) :
     SymVal tsSymPrimSig (fun _ => Unit) sig.toRTy × List SymBool × Nat :=
   currySymCut sig.params (fun sargs m =>
-    let (sr, m1) := symFreshDataVal sig.ret m
+    let (sr, m1) := symFreshDataVal sig.ret hRetNoList m
     match symValidParams tbl_j j ec.paramRefs sargs m1 with
     | none => (sr, [], m1)
     | some (sParamValid, csParam, m2) =>
@@ -1364,24 +1407,24 @@ private theorem cutSymFn_sound {p : VerifiedProject} {tbl_j : ProjectSymTable p}
         SymEnv.Rel tbl_j.nextId env_j senv depEnv)
     {depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys}
     (hDep_j : SymEnv.Rel tbl_j.nextId env_j depSymEnv_j depEnv_j)
-    {sig : FnSig}
+    {sig : FnSig} (hRetNoList : sig.ret.hasList = false)
     (ec : ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig)
     (f : SemTy (fun _ => Unit) sig.toRTy)
     (hSat : ec.satisfiedAt resolveEnv_j depEnv_j f)
     (n : Nat) (env : SymValEnv)
     (hle_j : tbl_j.nextId ≤ n) (hAg_j : AgreesBelow tbl_j.nextId env_j env) :
-    let (sv, cs, n') := cutSymFn tbl_j j depSymEnv_j sig ec n
+    let (sv, cs, n') := cutSymFn tbl_j j depSymEnv_j sig hRetNoList ec n
     n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
       (∀ g ∈ cs, StableTrue n' env' g) ∧
       SymVal.Rel n' env' sv f := by
   dsimp [cutSymFn]
   apply currySymCut_sound sig.params _ f n env
   intro m env' hm hAg' sargs args hArgs
-  have hFreshEq := symFreshDataVal_eq sig.ret m
+  have hFreshEq := symFreshDataVal_eq sig.ret hRetNoList m
   have hFresh := symFreshVal_sound tsSymPrimSig (fun _ => Unit) sig.ret.toRTy m
-    (symFreshDataVal sig.ret m).1 (symFreshDataVal sig.ret m).2 hFreshEq
-  let sr := (symFreshDataVal sig.ret m).1
-  let m1 := (symFreshDataVal sig.ret m).2
+    (symFreshDataVal sig.ret hRetNoList m).1 (symFreshDataVal sig.ret hRetNoList m).2 hFreshEq
+  let sr := (symFreshDataVal sig.ret hRetNoList m).1
+  let m1 := (symFreshDataVal sig.ret hRetNoList m).2
   let v : SemTy (fun _ => Unit) sig.ret.toRTy := evalAppEnv (sig.toRTy_eq_arrs ▸ f) args
   rcases hFresh.2 v env' with ⟨env1, hAg1, hrSr⟩
   have hm1 : m ≤ m1 := hFresh.1
@@ -1463,9 +1506,11 @@ def abstractExports {p : VerifiedProject} (tbl_j : ProjectSymTable p) (j : Fin p
   | (name, .fn sig) :: rest, (sv, sRest), n =>
       let (sv', cs1, n1) :=
         if seen.contains name then (sv, [], n)
-        else match findCutContract contracts name sig with
-        | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
-        | none    => (sv, [], n)
+        else if hRet : sig.ret.hasList = false then
+          match findCutContract contracts name sig with
+          | some ec => cutSymFn tbl_j j depSymEnv_j sig hRet ec n
+          | none    => (sv, [], n)
+        else (sv, [], n)
       let (sRest', csRest, n2) := abstractExports tbl_j j depSymEnv_j contracts (name :: seen) rest sRest n1
       ((sv', sRest'), csRest ++ cs1, n2)
 
@@ -1809,9 +1854,11 @@ private theorem abstractExports_sound {p : VerifiedProject} {tbl_j : ProjectSymT
       have hHeadStep :
           let r1 :=
             if seen.contains name then (sv, [], n)
-            else match findCutContract contracts name sig with
-            | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
-            | none    => (sv, [], n)
+            else if hRet : sig.ret.hasList = false then
+              match findCutContract contracts name sig with
+              | some ec => cutSymFn tbl_j j depSymEnv_j sig hRet ec n
+              | none    => (sv, [], n)
+            else (sv, [], n)
           n ≤ r1.2.2 ∧ ∃ env1, AgreesBelow n env env1 ∧
             (∀ g ∈ r1.2.1, StableTrue r1.2.2 env1 g) ∧
             SymVal.Rel r1.2.2 env1 r1.1 v := by
@@ -1826,16 +1873,23 @@ private theorem abstractExports_sound {p : VerifiedProject} {tbl_j : ProjectSymT
           | none =>
             simp only [hCut] at hHeadConf ⊢
             subst hHeadConf
-            exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), hRel.1⟩
+            by_cases hRet : sig.ret.hasList = false
+            · simp only [hRet, ↓reduceDIte]
+              exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), hRel.1⟩
+            · simp only [hRet]
+              exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), hRel.1⟩
           | some ec =>
-            simp only [hCut] at hHeadConf ⊢
-            exact cutSymFn_sound hPred_j hDep_j ec v hHeadConf n env hle hAg
+            have hRet : sig.ret.hasList = false := (findCutContract_mem hCut).2.2
+            simp only [hCut, hRet, ↓reduceDIte] at hHeadConf ⊢
+            exact cutSymFn_sound hPred_j hDep_j hRet ec v hHeadConf n env hle hAg
       rcases hHeadStep with ⟨hn1, env1, hAg1, hcs1, hHeadR⟩
       let r1 :=
         if seen.contains name then (sv, [], n)
-        else match findCutContract contracts name sig with
-        | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
-        | none    => (sv, [], n)
+        else if hRet : sig.ret.hasList = false then
+          match findCutContract contracts name sig with
+          | some ec => cutSymFn tbl_j j depSymEnv_j sig hRet ec n
+          | none    => (sv, [], n)
+        else (sv, [], n)
       rcases abstractExports_sound hPred_j hDep_j contracts (name :: seen) rest sRest vr rvr
           r1.2.2 env1 (Nat.le_trans hle hn1) (hAg.trans (hAg1.mono hle))
           (SymVal.Rel.mono hn1 hAg1 hRel.2) hConfRest with ⟨hn2, env2, hAg2, hcs2, hRestR⟩

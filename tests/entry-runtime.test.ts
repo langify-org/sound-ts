@@ -11,6 +11,7 @@ import {
   type Data,
   type Infer,
   type InferShape,
+  type List,
   type Refined,
   type Resource,
 } from "sound-ts";
@@ -686,5 +687,186 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     const _badRet = boundary([PosShape], (n: bigint, _caps: Caps): bigint => n);
     void _badTail;
     void _badRet;
+  });
+
+  it("supports List<T>, Shape.list validation & deep-freezing, array return cloning, and host-hazard hardening", () => {
+    const NonNegShape = Shape.refined(Shape.big, (n) => n >= 0n);
+    const NonEmptyStrList = Shape.refined(Shape.list(Shape.str), (xs) => xs.length > 0);
+    const OptListShape = Shape.list(Shape.opt(Shape.str));
+    const RecListShape = Shape.list(Shape.record({ tag: Shape.str, count: NonNegShape }));
+
+    type InferredNonEmpty = InferShape<typeof NonEmptyStrList>;
+    const typed: List<string> = ["a", "b"];
+    const inferred: InferredNonEmpty = typed;
+    assert.equal(inferred.length, 2);
+    // @ts-expect-error List<T> is readonly T[] so .push must be rejected at compile time
+    typed.push("c");
+
+    const summarize = boundary(
+      [NonEmptyStrList, OptListShape, RecListShape],
+      (names, opts, recs) => {
+        // Return a fresh mutable nested array to confirm cloneAndFreezeValue deep-freezes return arrays
+        return {
+          names,
+          opts,
+          echoed: recs.map((r) => ({ tag: r.tag, count: r.count + 1n })),
+        };
+      },
+    );
+
+    const inputNames = ["alice", "bob"];
+    const inputRecs = [{ tag: "x", count: 2n }];
+    const out = summarize(inputNames, ["ok", undefined], inputRecs);
+    assert.deepEqual(out, {
+      names: ["alice", "bob"],
+      opts: ["ok", undefined],
+      echoed: [{ tag: "x", count: 3n }],
+    });
+    assert.ok(Object.isFrozen(out));
+    assert.ok(Object.isFrozen(out.names));
+    assert.ok(Object.isFrozen(out.opts));
+    assert.ok(Object.isFrozen(out.echoed));
+    assert.ok(Object.isFrozen(out.echoed[0]));
+    // Mutating caller's original arrays must NOT affect frozen boundary output
+    inputNames.push("mutated");
+    inputRecs[0]!.tag = "mutated";
+    assert.deepEqual(out.names, ["alice", "bob"]);
+    assert.deepEqual(out.echoed, [{ tag: "x", count: 3n }]);
+
+    const listCheck = boundary([Shape.list(Shape.str)], (xs): List<string> => xs);
+    assert.deepEqual(listCheck([]), []);
+    assert.ok(Object.isFrozen(listCheck([])));
+
+    // Rejects non-arrays, array-like objects, subclassed arrays, sparse holes, extra props, symbols, getters, cycles, bad elems
+    assert.throws(() => listCheck(null as unknown as List<string>), TypeError);
+    assert.throws(() => listCheck({} as unknown as List<string>), TypeError);
+    assert.throws(() => listCheck("abc" as unknown as List<string>), TypeError);
+    assert.throws(() => listCheck({ 0: "a", length: 1 } as unknown as List<string>), TypeError);
+
+    class SubArr extends Array<string> {}
+    const sub = new SubArr();
+    sub.push("a");
+    assert.throws(() => listCheck(sub), TypeError);
+
+    // Sparse arrays (holes)
+    const sparse1 = new Array<string>(2);
+    assert.throws(() => listCheck(sparse1), TypeError);
+    const sparse2: string[] = [];
+    sparse2[1] = "a";
+    assert.throws(() => listCheck(sparse2), TypeError);
+
+    // Extra non-index property
+    const withExtra = Object.assign(["a"], { extra: 1 });
+    assert.throws(() => listCheck(withExtra), TypeError);
+
+    // Symbol property
+    const withSym = Object.assign(["a"], { [Symbol("k")]: 1 });
+    assert.throws(() => listCheck(withSym), TypeError);
+
+    // Accessor / getter index
+    const withGetter: string[] = [];
+    Object.defineProperty(withGetter, 0, { get: () => "a", enumerable: true });
+    assert.throws(() => listCheck(withGetter), TypeError);
+
+    // Cyclic array
+    const cyclic: unknown[] = [];
+    cyclic.push(cyclic);
+    assert.throws(() => listCheck(cyclic as unknown as List<string>), TypeError);
+
+    // Invalid element & failed list refinement
+    assert.throws(() => listCheck(["ok", 123 as unknown as string]), TypeError);
+    assert.throws(() => listCheck(["\uD800"]), TypeError);
+    assert.throws(() => summarize([], [], []), TypeError);
+    assert.throws(() => summarize(["ok"], [], [{ tag: "bad", count: -1n }]), TypeError);
+
+    // cloneAndFreezeValue also rejects sparse/extra-prop/cyclic arrays returned from boundary body
+    const badReturnSparse = boundary([Shape.str], (_x) => new Array<string>(1));
+    assert.throws(() => badReturnSparse("x"), TypeError);
+    const badReturnExtra = boundary([Shape.str], (_x) => Object.assign(["x"], { sneaky: true }));
+    assert.throws(() => badReturnExtra("x"), TypeError);
+    const badReturnCycle = boundary([Shape.str], (_x) => {
+      const a: unknown[] = [];
+      a.push(a);
+      return a;
+    });
+    assert.throws(() => badReturnCycle("x"), TypeError);
+  });
+
+  it("executes Eff.forEach coldly, sequentially, fail-fast, with Eff.bracket release and frozen outputs", async () => {
+    const order: string[] = [];
+    let factoryCalls = 0;
+
+    const work = Eff.capability("work", Shape.str, async (item: string) => {
+      order.push(`start:${item}`);
+      // Delay item 0 slightly longer than item 1 to prove sequential execution (not parallel!)
+      if (item === "first") {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (item === "boom") {
+        throw new Error("item-boom");
+      }
+      order.push(`end:${item}`);
+      return `done:${item}`;
+    });
+
+    const db = Eff.resource(
+      "db",
+      Shape.str,
+      (k: string) => `h:${k}`,
+      (h: string) => {
+        order.push(`rel:${h}`);
+      },
+    );
+
+    const prog = Eff.forEach(["first", "second"], (item) => {
+      factoryCalls += 1;
+      return work(item);
+    });
+    // 100% Cold: constructing Eff.forEach invokes neither fn nor capabilities!
+    assert.equal(factoryCalls, 0);
+    assert.deepEqual(order, []);
+
+    const r1 = await Eff.runTraced(prog);
+    assert.equal(factoryCalls, 2);
+    assert.deepEqual(r1.outcome, { kind: "ok", value: ["done:first", "done:second"] });
+    assert.ok(r1.outcome.kind === "ok" && Object.isFrozen(r1.outcome.value));
+    assert.deepEqual(order, ["start:first", "end:first", "start:second", "end:second"]);
+    assert.deepEqual(r1.trace, [
+      { kind: "ext", name: "work", arg: "first", resp: "done:first" },
+      { kind: "ext", name: "work", arg: "second", resp: "done:second" },
+    ]);
+
+    // Cold repeatability: running the same Eff.forEach again runs cleanly a second time
+    const r2 = await Eff.run(prog);
+    assert.equal(factoryCalls, 4);
+    assert.deepEqual(r2, { kind: "ok", value: ["done:first", "done:second"] });
+
+    // Empty list produces frozen [] with 0 trace events
+    const rEmpty = await Eff.runTraced(Eff.forEach([] as List<string>, (x) => work(x)));
+    assert.deepEqual(rEmpty.outcome, { kind: "ok", value: [] });
+    assert.ok(rEmpty.outcome.kind === "ok" && Object.isFrozen(rEmpty.outcome.value));
+    assert.deepEqual(rEmpty.trace, []);
+
+    // Fail-fast short-circuit + Eff.bracket release on item 2: item 3 MUST NEVER be called!
+    const seen: string[] = [];
+    const rFail = await Eff.runTraced(
+      Eff.forEach(["ok1", "boom", "never3"], (item) => {
+        seen.push(item);
+        return Eff.bracket(db, item, (_h) => work(item));
+      }),
+    );
+    assert.deepEqual(rFail.outcome, { kind: "err", reason: "item-boom" });
+    assert.deepEqual(seen, ["ok1", "boom"]);
+    assert.deepEqual(rFail.trace, [
+      { kind: "acquire", resource: "db", handle: "h:ok1" },
+      { kind: "ext", name: "work", arg: "ok1", resp: "done:ok1" },
+      { kind: "release", resource: "db", handle: "h:ok1" },
+      { kind: "acquire", resource: "db", handle: "h:boom" },
+      { kind: "release", resource: "db", handle: "h:boom" },
+    ]);
+
+    // Rejects non-array and sparse array inputs
+    assert.throws(() => Eff.forEach(null as unknown as List<string>, (x) => Eff.pure(x)), TypeError);
+    assert.throws(() => Eff.forEach(new Array<string>(2), (x) => Eff.pure(x)), TypeError);
   });
 });

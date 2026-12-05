@@ -35,7 +35,63 @@ inductive TsVal : Type where
   | pair (a b : TsVal)
   | inl  (v : TsVal)
   | inr  (v : TsVal)
-  deriving DecidableEq, Repr
+  | list (elems : List TsVal)
+  deriving Repr
+
+mutual
+  def TsVal.decEq : (a b : TsVal) → Decidable (a = b)
+    | .str s₁, .str s₂ =>
+        match _root_.decEq s₁ s₂ with
+        | isTrue h => isTrue (congrArg TsVal.str h)
+        | isFalse h => isFalse (fun heq => h (TsVal.str.inj heq))
+    | .big n₁, .big n₂ =>
+        match _root_.decEq n₁ n₂ with
+        | isTrue h => isTrue (congrArg TsVal.big h)
+        | isFalse h => isFalse (fun heq => h (TsVal.big.inj heq))
+    | .bool b₁, .bool b₂ =>
+        match _root_.decEq b₁ b₂ with
+        | isTrue h => isTrue (congrArg TsVal.bool h)
+        | isFalse h => isFalse (fun heq => h (TsVal.bool.inj heq))
+    | .unit, .unit => isTrue rfl
+    | .pair a₁ b₁, .pair a₂ b₂ =>
+        match TsVal.decEq a₁ a₂, TsVal.decEq b₁ b₂ with
+        | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
+        | isFalse h, _ => isFalse (fun heq => h (TsVal.pair.inj heq).1)
+        | _, isFalse h => isFalse (fun heq => h (TsVal.pair.inj heq).2)
+    | .inl v₁, .inl v₂ =>
+        match TsVal.decEq v₁ v₂ with
+        | isTrue h => isTrue (congrArg TsVal.inl h)
+        | isFalse h => isFalse (fun heq => h (TsVal.inl.inj heq))
+    | .inr v₁, .inr v₂ =>
+        match TsVal.decEq v₁ v₂ with
+        | isTrue h => isTrue (congrArg TsVal.inr h)
+        | isFalse h => isFalse (fun heq => h (TsVal.inr.inj heq))
+    | .list xs₁, .list xs₂ =>
+        match TsVal.listDecEq xs₁ xs₂ with
+        | isTrue h => isTrue (congrArg TsVal.list h)
+        | isFalse h => isFalse (fun heq => h (TsVal.list.inj heq))
+    | .str _,     .big _      | .str _,     .bool _     | .str _,     .unit       | .str _,     .pair _ _   | .str _,     .inl _      | .str _,     .inr _      | .str _,     .list _
+    | .big _,     .str _      | .big _,     .bool _     | .big _,     .unit       | .big _,     .pair _ _   | .big _,     .inl _      | .big _,     .inr _      | .big _,     .list _
+    | .bool _,    .str _      | .bool _,    .big _      | .bool _,    .unit       | .bool _,    .pair _ _   | .bool _,    .inl _      | .bool _,    .inr _      | .bool _,    .list _
+    | .unit,      .str _      | .unit,      .big _      | .unit,      .bool _     | .unit,      .pair _ _   | .unit,      .inl _      | .unit,      .inr _      | .unit,      .list _
+    | .pair _ _,  .str _      | .pair _ _,  .big _      | .pair _ _,  .bool _     | .pair _ _,  .unit       | .pair _ _,  .inl _      | .pair _ _,  .inr _      | .pair _ _,  .list _
+    | .inl _,     .str _      | .inl _,     .big _      | .inl _,     .bool _     | .inl _,     .unit       | .inl _,     .pair _ _   | .inl _,     .inr _      | .inl _,     .list _
+    | .inr _,     .str _      | .inr _,     .big _      | .inr _,     .bool _     | .inr _,     .unit       | .inr _,     .pair _ _   | .inr _,     .inl _      | .inr _,     .list _
+    | .list _,    .str _      | .list _,    .big _      | .list _,    .bool _     | .list _,    .unit       | .list _,    .pair _ _   | .list _,    .inl _      | .list _,    .inr _ =>
+        isFalse (fun h => by cases h)
+
+  def TsVal.listDecEq : (xs ys : List TsVal) → Decidable (xs = ys)
+    | [], [] => isTrue rfl
+    | [], _ :: _ => isFalse (fun h => by cases h)
+    | _ :: _, [] => isFalse (fun h => by cases h)
+    | x :: xs, y :: ys =>
+        match TsVal.decEq x y, TsVal.listDecEq xs ys with
+        | isTrue h₁, isTrue h₂ => isTrue (by subst h₁; subst h₂; rfl)
+        | isFalse h, _ => isFalse (fun heq => h (List.cons.inj heq).1)
+        | _, isFalse h => isFalse (fun heq => h (List.cons.inj heq).2)
+end
+
+instance : DecidableEq TsVal := TsVal.decEq
 
 abbrev TsEff := ValEff String String TsVal
 
@@ -67,6 +123,11 @@ private def transportOptWith {ρ₁ ρ₂ : String → Type} :
   | true,  _, f, .inl x => .inl (f x)
   | true,  _, _, .inr y => .inr y
 
+private theorem list_map_inv {α β : Type} (f : α → β) (g : β → α) (h : ∀ x, g (f x) = x) :
+    ∀ xs : List α, (xs.map f).map g = xs
+  | [] => rfl
+  | x :: xs => by simp [h x, list_map_inv f g h xs]
+
 mutual
   def transportBase {ρ₁ ρ₂ : String → Type} :
       (b : BaseTy) → SemTy ρ₁ b.toRTy → SemTy ρ₂ b.toRTy
@@ -74,6 +135,7 @@ mutual
     | .big, n => n
     | .bool, b => b
     | .strEnum ls, v => transportStrEnum ls v
+    | .list opt b, xs => xs.map (transportOptWith opt (transportBase b))
     | .record fs, v => transportFields fs v
     | .union _ vs, v => transportVariants vs v
     | .brand _ c, v => transportBase c v
@@ -115,6 +177,9 @@ mutual
     | .big, _ => rfl
     | .bool, _ => rfl
     | .strEnum ls, v => transportStrEnum_inv ls v
+    | .list opt b, xs =>
+        list_map_inv (transportOptWith opt (transportBase b)) (transportOptWith opt (transportBase b))
+          (transportOptWith_inv opt (transportBase b) (transportBase b) (transportBase_inv b)) xs
     | .record fs, v => transportFields_inv fs v
     | .union _ vs, v => transportVariants_inv vs v
     | .brand _ c, v => transportBase_inv c v
@@ -205,6 +270,7 @@ mutual
     | .big, n => .big n
     | .bool, b => .bool b
     | .strEnum ls, v => encodeStrEnum ls v
+    | .list opt b, xs => .list (xs.map (encodeOptWith opt (encodeBaseVal b)))
     | .record fs, v => encodeFieldsVal fs v
     | .union _ vs, v => encodeVariantsVal vs v
     | .brand _ c, v => encodeBaseVal c v
@@ -233,6 +299,8 @@ mutual
     | .bool, .bool b => b
     | .bool, _ => false
     | .strEnum ls, v => decodeStrEnum ls v
+    | .list opt b, .list xs => xs.map (decodeOptWith opt (decodeBaseVal b))
+    | .list _ _, _ => []
     | .record fs, v => decodeFieldsVal fs v
     | .union _ vs, v => decodeVariantsVal vs v
     | .brand _ c, v => decodeBaseVal c v
@@ -282,6 +350,10 @@ mutual
     | .big, _ => rfl
     | .bool, _ => rfl
     | .strEnum ls, v => decodeStrEnum_encodeStrEnum ls v
+    | .list opt b, xs =>
+        list_map_inv (encodeOptWith opt (encodeBaseVal b)) (decodeOptWith opt (decodeBaseVal b))
+          (decodeOptWith_encodeOptWith opt (encodeBaseVal b) (decodeBaseVal b)
+            (decodeBaseVal_encodeBaseVal b)) xs
     | .record fs, v => decodeFieldsVal_encodeFieldsVal fs v
     | .union _ vs, v => decodeVariantsVal_encodeVariantsVal vs v
     | .brand _ c, v => decodeBaseVal_encodeBaseVal c v
@@ -336,6 +408,11 @@ mutual
     | .bool => rfl
     | .strEnum ls => by
         simp [BaseTy.toRTy, strEnumToRTy_noEffFirstOrder, strEnumToRTy_firstOrderBoxPred]
+    | .list opt b => by
+        have hb := BaseTy.toRTy_noEffFirstOrder_eq_boxPred pubTag b
+        cases opt <;>
+          simp [BaseTy.toRTy, optRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred, RTy.firstOrderPred] at hb ⊢ <;>
+          exact hb
     | .record fs => fieldsToRTy_noEffFirstOrder_eq_boxPred pubTag fs
     | .union _ vs => variantsToRTy_noEffFirstOrder_eq_boxPred pubTag vs
     | .brand t c => by
@@ -382,6 +459,8 @@ mutual
     | .big => rfl
     | .bool => rfl
     | .strEnum ls => strEnumToRTy_noEffFirstOrder (fun _ => true) ls
+    | .list opt b => by
+        cases opt <;> simp [BaseTy.toRTy, optRTy, RTy.noEffFirstOrder, BaseTy.toRTy_noEffFirstOrder_all b]
     | .record fs => fieldsToRTy_noEffFirstOrder_all fs
     | .union _ vs => variantsToRTy_noEffFirstOrder_all vs
     | .brand _ c => by simp [BaseTy.toRTy, RTy.noEffFirstOrder, BaseTy.toRTy_noEffFirstOrder_all c]
@@ -424,41 +503,95 @@ structure ResSpec where
   handleTy : DataTy
   deriving DecidableEq
 
+/-- Sequential fail-fast effect traversal over a list, built purely from `ValEff.pure` and `ValEff.bind`. -/
+def valEffForEach (dA dB : DataTy)
+    (f : SemTy tsEffTypeEnv dA.toRTy → TsEff) :
+    List (SemTy tsEffTypeEnv dA.toRTy) → TsEff
+  | [] => ValEff.pure (.list [])
+  | a :: rest =>
+      ValEff.bind (f a) fun vb =>
+        ValEff.bind (valEffForEach dA dB f rest) fun vr =>
+          match vr with
+          | .list ys => ValEff.pure (.list (vb :: ys))
+          | _        => ValEff.pure (.list [vb])
+
+theorem valEffForEach_usesOnly (allowedCaps allowedRes : List String)
+    (dA dB : DataTy) (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
+    (hf : ∀ a, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (f a)) :
+    ∀ xs, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (valEffForEach dA dB f xs)
+  | [] => .pure
+  | a :: rest =>
+      .bind (hf a) fun _ =>
+        .bind (valEffForEach_usesOnly allowedCaps allowedRes dA dB f hf rest) fun vr => by
+          cases vr <;> exact .pure
+
+private theorem valEffForEach_congr (dA dB : DataTy)
+    {f₁ f₂ : SemTy tsEffTypeEnv dA.toRTy → TsEff}
+    (hf : ∀ a, f₁ a = f₂ a) :
+    ∀ xs, valEffForEach dA dB f₁ xs = valEffForEach dA dB f₂ xs
+  | [] => rfl
+  | a :: rest => by
+      simp only [valEffForEach, hf a, valEffForEach_congr dA dB hf rest]
+
+theorem valEffForEach_valEffRel
+    (isSecretTag : Tag → Prop) (extObs resObs : String → Prop)
+    (dA dB : DataTy)
+    {f₁ f₂ : SemTy tsEffTypeEnv dA.toRTy → TsEff}
+    (hf : ∀ a₁ a₂,
+      Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
+        (NegBoxRelSet isSecretTag) dA.toRTy a₁ a₂ →
+      ValEffRel extObs resObs Eq (f₁ a₁) (f₂ a₂)) :
+    ∀ {xs₁ xs₂ : List (SemTy tsEffTypeEnv dA.toRTy)},
+      ListRel (Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
+        (NegBoxRelSet isSecretTag) dA.toRTy) xs₁ xs₂ →
+      ValEffRel extObs resObs Eq (valEffForEach dA dB f₁ xs₁) (valEffForEach dA dB f₂ xs₂)
+  | [], [], .nil => .pure rfl
+  | _ :: _, _ :: _, .cons ha hrest =>
+      .bind (hf _ _ ha) fun v₁ v₂ hv => by
+        subst hv
+        exact .bind (valEffForEach_valEffRel isSecretTag extObs resObs dA dB hf hrest) fun vr₁ vr₂ hvr => by
+          subst hvr
+          cases vr₁ <;> exact .pure rfl
+
 inductive EffSlot where
-  | pure (d : DataTy)
+  | pure    (d : DataTy)
   | fail
-  | bind (d : DataTy)
+  | bind    (d : DataTy)
   | par
-  | cap  (s : CapSpec)
-  | res  (s : ResSpec)
+  | forEach (dA dB : DataTy)
+  | cap     (s : CapSpec)
+  | res     (s : ResSpec)
   deriving DecidableEq
 
 @[reducible] def EffSlot.toRTy : EffSlot → RTy tsPrimSig
-  | .pure d => .arr d.toRTy (.tvar "Eff")
-  | .fail   => .arr (.base .str) (.tvar "Eff")
-  | .bind d => .arr (.tvar "Eff") (.arr (.arr d.toRTy (.tvar "Eff")) (.tvar "Eff"))
-  | .par    => .arr (.tvar "Eff") (.arr (.tvar "Eff") (.tvar "Eff"))
-  | .cap s  => .arr s.argTy.toRTy (.tvar "Eff")
-  | .res s  => .arr s.argTy.toRTy (.arr (.arr s.handleTy.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .pure d        => .arr d.toRTy (.tvar "Eff")
+  | .fail          => .arr (.base .str) (.tvar "Eff")
+  | .bind d        => .arr (.tvar "Eff") (.arr (.arr d.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .par           => .arr (.tvar "Eff") (.arr (.tvar "Eff") (.tvar "Eff"))
+  | .forEach dA _  => .arr (.list dA.toRTy) (.arr (.arr dA.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .cap s         => .arr s.argTy.toRTy (.tvar "Eff")
+  | .res s         => .arr s.argTy.toRTy (.arr (.arr s.handleTy.toRTy (.tvar "Eff")) (.tvar "Eff"))
 
 /-- Computable denotation of an effect combinator/capability/resource slot into `TsEff`.
     `Eff.par` pairs branch outputs into `{ left, right }` (`fieldsToRTy` canonical pair). -/
 def EffSlot.eval : (s : EffSlot) → SemTy tsEffTypeEnv s.toRTy
-  | .pure d => fun x => ValEff.pure (encodeDataVal d x)
-  | .fail   => fun msg => ValEff.fail (.str msg)
-  | .bind d => fun m k => ValEff.bind m (fun v => k (decodeDataVal d v))
-  | .par    => fun e₁ e₂ => ValEff.par e₁ e₂ (fun v₁ v₂ => .pair v₁ (.pair v₂ .unit))
-  | .cap s  => fun x => ValEff.perform s.capName (encodeDataVal s.argTy x)
-  | .res s  => fun x use => ValEff.bracket s.resName (encodeDataVal s.argTy x)
-                 (fun h => use (decodeDataVal s.handleTy h))
+  | .pure d        => fun x => ValEff.pure (encodeDataVal d x)
+  | .fail          => fun msg => ValEff.fail (.str msg)
+  | .bind d        => fun m k => ValEff.bind m (fun v => k (decodeDataVal d v))
+  | .par           => fun e₁ e₂ => ValEff.par e₁ e₂ (fun v₁ v₂ => .pair v₁ (.pair v₂ .unit))
+  | .forEach dA dB => fun xs f => valEffForEach dA dB f xs
+  | .cap s         => fun x => ValEff.perform s.capName (encodeDataVal s.argTy x)
+  | .res s         => fun x use => ValEff.bracket s.resName (encodeDataVal s.argTy x)
+                        (fun h => use (decodeDataVal s.handleTy h))
 
 def EffSlot.allowedIn (allowedCaps allowedRes : List String) : EffSlot → Prop
-  | .pure _ => True
-  | .fail   => True
-  | .bind _ => True
-  | .par    => True
-  | .cap s  => s.capName ∈ allowedCaps
-  | .res s  => s.resName ∈ allowedRes
+  | .pure _      => True
+  | .fail        => True
+  | .bind _      => True
+  | .par         => True
+  | .forEach _ _ => True
+  | .cap s       => s.capName ∈ allowedCaps
+  | .res s       => s.resName ∈ allowedRes
 
 def evalEffSlots : (slots : List EffSlot) → SemEnv tsEffTypeEnv (slots.map EffSlot.toRTy)
   | []        => ()
@@ -569,6 +702,24 @@ private theorem evalEffSlots_valCapPreserves
       | par =>
           exact valCap_parWith (sig := tsPrimSig) (fun _ => Unit) (· ∈ allowedCaps) (· ∈ allowedRes)
             (fun v₁ v₂ : TsVal => TsVal.pair v₁ (TsVal.pair v₂ TsVal.unit))
+      | forEach dA dB =>
+          intro xs₁ xs₂ hxs f₁ f₂ hf
+          have hListNoEff : (RTy.list dA.toRTy).noEffFirstOrder (fun _ => true) = true := by
+            simpa [RTy.noEffFirstOrder] using DataTy.toRTy_noEffFirstOrder_all dA
+          have hxsEq : xs₁ = xs₂ :=
+            valEff_rel_eq_of_noEff (fun _ => Unit) _ (fun _ _ inner => inner) (fun _ => true)
+              (fun _ _ _ _ _ _ hi => hi) hListNoEff hxs
+          subst hxsEq
+          have hfPoint : ∀ a, f₁ a = f₂ a ∧ UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (f₁ a) := by
+            intro a
+            have hRefl := valEff_rel_refl_of_noEff (fun _ => Unit)
+              (fun x y => x = y ∧ UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) x)
+              (fun _ _ inner => inner) (fun _ _ _ _ hv => hv)
+              (DataTy.toRTy_noEffFirstOrder_all dA) a
+            exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a a hRefl)
+          exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
+            ⟨valEffForEach_congr dA dB (fun a => (hfPoint a).1) xs₁,
+             valEffForEach_usesOnly allowedCaps allowedRes dA dB f₁ (fun a => (hfPoint a).2) xs₁⟩
       | cap spec =>
           exact valCap_perform (fun _ => Unit) (· ∈ allowedCaps) (· ∈ allowedRes)
             spec.capName hs (DataTy.toRTy_noEffFirstOrder_all spec.argTy) (encodeDataVal spec.argTy)
@@ -684,6 +835,11 @@ theorem evalEffSlots_valEffRel
       | par =>
           exact valEffRel_parWith_eq (sig := tsPrimSig) (fun _ => Unit) isSecretTag extObs resObs
             (fun v₁ v₂ : TsVal => TsVal.pair v₁ (TsVal.pair v₂ TsVal.unit))
+      | forEach dA dB =>
+          intro xs₁ xs₂ hxs f₁ f₂ hf
+          exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
+            (valEffForEach_valEffRel isSecretTag extObs resObs dA dB
+              (fun a₁ a₂ ha => (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a₁ a₂ ha)) hxs)
       | cap spec =>
           cases hBox : spec.argTy.toRTy.firstOrderBoxPred isOwnedTag with
           | true =>

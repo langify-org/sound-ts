@@ -30,14 +30,16 @@ def elabFail {α : Type} (fp code msg : String) (sp : Span := {}) : ElabM α :=
 
 def rawSpan : RawExpr → Span
   | .strLit _ sp | .bigLit _ sp | .boolLit _ sp | .undefLit sp | .var _ sp
-  | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .prop _ _ sp | .ite _ _ _ sp
+  | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .arrLit _ sp | .prop _ _ sp
+  | .listLen _ sp | .listMap _ _ _ _ _ sp | .listFilter _ _ _ _ _ sp
+  | .listReduce _ _ _ _ _ _ _ _ sp | .strStartsWith _ _ sp | .ite _ _ _ sp
   | .call _ _ sp | .methodCall _ _ _ sp | .wrap _ _ sp | .unwrap _ _ sp
   | .effPure _ sp | .effFail _ sp | .effBind _ _ _ _ sp | .effPar _ _ sp
-  | .effBracket _ _ _ _ _ sp | .effDo _ sp | .effForbidden _ sp => sp
+  | .effBracket _ _ _ _ _ sp | .effDo _ sp | .effForEach _ _ _ _ sp | .effForbidden _ sp => sp
 
 def reservedIdents : List String :=
   ["undefined", "this", "arguments", "eval", "Brand", "Opaque", "Secret", "Shape", "boundary",
-   "Eff", "Capability", "Resource"]
+   "Eff", "Capability", "Resource", "BigInt"]
 
 def checkValidIdent (fp name : String) (sp : Span) : ElabM Unit :=
   if name.isEmpty || name.contains '<' || name.contains '>' || reservedIdents.contains name then
@@ -191,6 +193,7 @@ structure TypeResCtx (pol : BoundaryPolicy) where
   pass1Names      : List String := []
   pass1ShapeNames : List String := []
   hasDataImport   : Bool := false
+  hasListImport   : Bool := false
   hasEffImport    : Bool := false
   hasCapImport    : Bool := false
   hasResImport    : Bool := false
@@ -210,6 +213,7 @@ structure ElabEnv (brands : List BrandMeta) where
   tagScope        : List (String × TagInfo)
   effFnNames      : List String := []
   hasDataImport   : Bool := false
+  hasListImport   : Bool := false
   hasEffImport    : Bool := false
   hasCapImport    : Bool := false
   hasResImport    : Bool := false
@@ -233,6 +237,7 @@ def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     pass1Names      := env.pass1TypeNames
     pass1ShapeNames := env.pass1ShapeNames
     hasDataImport   := env.hasDataImport
+    hasListImport   := env.hasListImport
     hasEffImport    := env.hasEffImport
     hasCapImport    := env.hasCapImport
     hasResImport    := env.hasResImport
@@ -248,6 +253,7 @@ def unwrapRawData : RawType → RawType
 mutual
   def rawTypeUsesData : RawType → Bool
     | .data _             => true
+    | .list elem _        => rawTypeUsesData elem
     | .record fs          => rawFieldsUseData fs
     | .union ms           => rawListUsesData ms
     | .refined b _ _      => rawTypeUsesData b
@@ -271,6 +277,7 @@ mutual
     | .eff _ _ | .capability _ _ _ | .resource _ _ _ => true
     | .ref name        => capTypeNames.contains name
     | .data inner      => rawTypeMentionsEff capTypeNames inner
+    | .list elem _     => rawTypeMentionsEff capTypeNames elem
     | .record fs       => rawFieldsMentionEff capTypeNames fs
     | .union ms        => rawListMentionEff capTypeNames ms
     | .refined b _ _   => rawTypeMentionsEff capTypeNames b
@@ -522,6 +529,16 @@ mutual
     | .data inner => do
         checkDataImport fp tctx.hasDataImport sp
         resolveRawType fp tctx sp inner
+    | .list elem fromAlias => do
+        if fromAlias && !tctx.hasListImport then
+          elabFail fp "E_UNKNOWN_TYPE"
+            "Type 'List<T>' requires 'import type { List } from \"sound-ts\"'." sp
+        if rawTypeMentionsEff (tctx.capTypeEnv.map (·.1)) elem then
+          elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
+            "'Eff', 'Capability', and 'Resource' cannot appear inside 'List<T>' / 'readonly T[]' (first-order data only)." sp
+        let elemRef ← resolveRawType fp tctx sp elem
+        pure ⟨.plain (.list elemRef.erased.opt elemRef.erased.base),
+              ⟨.list elemRef.erased.opt elemRef.base elemRef.optRefs [], []⟩⟩
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
@@ -708,6 +725,14 @@ mutual
             elabFail fp "E_NESTED_OPTIONAL" "Nested 'Shape.opt(Shape.opt(...))' is not allowed." sp
         | ⟨⟨false, b⟩, ⟨rb, _⟩⟩ =>
             pure { ty := ⟨.optional b, ⟨rb, []⟩⟩, hasRefined := res.hasRefined, topRefined := false }
+    | .list elem => do
+        let elemRes ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp elem
+        pure {
+          ty := ⟨.plain (.list elemRes.ty.erased.opt elemRes.ty.erased.base),
+                 ⟨.list elemRes.ty.erased.opt elemRes.ty.base elemRes.ty.optRefs [], []⟩⟩
+          hasRefined := elemRes.hasRefined
+          topRefined := false
+        }
     | .secret sName =>
         match lookupAssoc tagScope sName with
         | some ⟨tag, car, .secret⟩ => pure { ty := RefDataTy.plain (.plain (.brand tag car)) }

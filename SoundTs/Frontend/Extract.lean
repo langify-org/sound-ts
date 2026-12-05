@@ -281,6 +281,15 @@ mutual
                     omega
                   pure (.data (← extractType fp innerNode true))
               | _ => fail fp "E_SYNTAX" "Data<...> requires exactly 1 type argument: 'Data<T>'." sp
+            else if isIdentRaw "List" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "List"
+              match hTA : typeArgs with
+              | [elemNode] =>
+                  have : sizeOf elemNode < sizeOf argsNode := by
+                    have h1 : sizeOf elemNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  pure (.list (← extractType fp elemNode allowMutable) true)
+              | _ => fail fp "E_SYNTAX" "List<...> requires exactly 1 type argument: 'List<T>'." sp
             else if isIdentRaw "Refined" fnIdent then
               let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Refined"
               match hTA : typeArgs with
@@ -353,7 +362,27 @@ mutual
                     "Resource<...> requires exactly 3 type arguments: 'Resource<\"Name\", ArgTy, HandleTy>'." sp
             else
               fail fp "E_SYNTAX"
-                "Generic type references are only supported for 'Data<T>', 'Infer<typeof ...>', 'InferShape<typeof ...>', 'Refined<T, typeof ens | undefined, typeof req?>', 'Eff<Cap, A>', 'Capability<Cap, Arg, Res>', and 'Resource<Res, Arg, Handle>'." sp
+                "Generic type references are only supported for 'Data<T>', 'List<T>', 'Infer<typeof ...>', 'InferShape<typeof ...>', 'Refined<T, typeof ens | undefined, typeof req?>', 'Eff<Cap, A>', 'Capability<Cap, Arg, Res>', and 'Resource<Res, Arg, Handle>'." sp
+        | "TypeOperator", [opTok, innerNode] => do
+            guardSyntax (isTok "ReadonlyKeyword" "readonly" opTok)
+              fp "Only 'readonly T[]' type operator is supported." sp
+            match hInner : innerNode with
+            | .branch "ArrayType" _ [elemNode, lb, rb] =>
+                guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+                  fp "Malformed 'readonly T[]' array type." sp
+                have : sizeOf elemNode < sizeOf innerNode := by rw [hInner]; simp; omega
+                pure (.list (← extractType fp elemNode allowMutable) false)
+            | other =>
+                fail fp "E_SYNTAX"
+                  s!"'readonly' type operator is only supported on array types 'readonly T[]', got '{other.kind}'." other.span
+        | "ArrayType", [elemNode, lb, rb] => do
+            guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+              fp "Malformed array type." sp
+            if allowMutable then
+              pure (.list (← extractType fp elemNode true) false)
+            else
+              fail fp "E_MUTABLE_ARRAY"
+                "Mutable array type 'T[]' is forbidden; use 'List<T>', 'readonly T[]', or wrap with 'Data<...>'." sp
         | "FunctionType", [lp, paramsNode, rp, arrow, retNode] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
               isTok "EqualsGreaterThanToken" "=>" arrow)
@@ -485,6 +514,7 @@ mutual
                         pure (.strEnum lits)
                     | other => fail fp "E_SYNTAX" "Shape.enum(...) requires an array literal of string literals." other.span
                 | "opt"    => pure (.opt (← extractShape fp a))
+                | "list"   => pure (.list (← extractShape fp a))
                 | "secret" => pure (.secret (← expectIdent fp (unwrapParens a).1 "Shape.secret"))
                 | "record" =>
                     let ⟨a', ha'⟩ := unwrapParens a
@@ -586,6 +616,34 @@ private def extractParam (fp : String) (requireType : Bool) (label : String) (p 
       pure (name, some (← extractType fp tyNode))
   | other => fail fp "E_SYNTAX" badParamMsg other.span
 
+private def isLengthCmpOp (op : String) : Bool :=
+  op == "===" || op == "!==" || op == "<" || op == "<=" || op == ">" || op == ">="
+
+private def parseNonNegNatLit? (n : TsCstNode) : Option Int :=
+  match (unwrapParens n).1 with
+  | .leaf "NumericLiteral" _ raw none false =>
+      let body := raw.toList
+      if body.isEmpty || body.head? == some '_' || body.getLast? == some '_' ||
+          hasAdjacentUnderscore body || !body.all (fun c => isAsciiDigit c || c == '_') then
+        none
+      else
+        let digits := body.filter isAsciiDigit
+        if digits.isEmpty || (digits.length > 1 && digits.head? == some '0') then none
+        else some (Int.ofNat (digits.foldl (fun acc c => acc * 10 + (c.toNat - '0'.toNat)) 0))
+  | _ => none
+
+private def matchLengthProp? (n : TsCstNode) : Option { t : TsCstNode // sizeOf t < sizeOf n } :=
+  let ⟨u, hu⟩ := unwrapParens n
+  match u, hu with
+  | .branch "PropertyAccessExpression" sp [target, dot, propNode], hu =>
+      if isTok "DotToken" "." dot && isIdentRaw "length" propNode then
+        some ⟨target, by
+          have h1 : sizeOf target < sizeOf (TsCstNode.branch "PropertyAccessExpression" sp [target, dot, propNode]) := by
+            simp; omega
+          omega⟩
+      else none
+  | _, _ => none
+
 mutual
   private def extractExpr (fp : String) (n : TsCstNode) : ExtractM RawExpr :=
     match n with
@@ -623,13 +681,33 @@ mutual
             else fail fp "E_SYNTAX" s!"Unsupported unary operator ({opNode.kind})." sp
         | "BinaryExpression", [lhs, opNode, rhs] =>
             match binOpOfToken opNode with
-            | some op => do pure (.bin op (← extractExpr fp lhs) (← extractExpr fp rhs) (toSpan sp))
+            | some op =>
+                if isLengthCmpOp op then
+                  match matchLengthProp? lhs, parseNonNegNatLit? rhs with
+                  | some ⟨target, hT⟩, some k => do
+                      have : sizeOf target < sizeOf lhs := hT
+                      pure (.bin op (.listLen (← extractExpr fp target) (toSpan lhs.span))
+                        (.bigLit k (toSpan rhs.span)) (toSpan sp))
+                  | _, _ =>
+                      match parseNonNegNatLit? lhs, matchLengthProp? rhs with
+                      | some k, some ⟨target, hT⟩ => do
+                          have : sizeOf target < sizeOf rhs := hT
+                          pure (.bin op (.bigLit k (toSpan lhs.span))
+                            (.listLen (← extractExpr fp target) (toSpan rhs.span)) (toSpan sp))
+                      | _, _ => do pure (.bin op (← extractExpr fp lhs) (← extractExpr fp rhs) (toSpan sp))
+                else do
+                  pure (.bin op (← extractExpr fp lhs) (← extractExpr fp rhs) (toSpan sp))
             | none => fail fp "E_SYNTAX" s!"Unsupported binary operator ({opNode.kind})." sp
         | "ObjectLiteralExpression", [lb, propsNode, rb] => do
             guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
               fp "Malformed object literal." sp
             let ⟨props, _⟩ ← splitCommaList fp true propsNode "ObjectLiteralExpression"
             pure (.obj (← extractObjFields fp props) (toSpan sp))
+        | "ArrayLiteralExpression", [lb, elsNode, rb] => do
+            guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+              fp "Malformed array literal." sp
+            let ⟨els, _⟩ ← splitCommaList fp true elsNode "ArrayLiteralExpression"
+            pure (.arrLit (← extractExprList fp els) (toSpan sp))
         | "PropertyAccessExpression", [target, dot, propNode] => do
             guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
             let field ← expectIdent fp propNode "Property access"
@@ -642,13 +720,15 @@ mutual
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
               fp "Optional or generic calls are not supported in v0.1." sp
             let ⟨argsNodes, ha⟩ ← splitCommaList fp true argsNode "CallExpression"
-            let callee := (unwrapParens calleeRaw).1
-            match callee with
+            let ⟨callee, hCallee⟩ := unwrapParens calleeRaw
+            match hC : callee with
             | .branch "PropertyAccessExpression" _ [objNode, dot, methNode] => do
                 guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
-                let bName ← expectIdent fp objNode "Method receiver"
+                have hObj : sizeOf objNode < sizeOf calleeRaw := by
+                  have h1 : sizeOf objNode < sizeOf callee := by rw [hC]; simp; omega
+                  omega
                 let meth ← expectIdent fp methNode "Method name"
-                if bName == "Eff" then
+                if isIdentRaw "Eff" objNode then
                   match meth, hA : argsNodes with
                   | "pure", [argNode] =>
                       have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
@@ -691,6 +771,18 @@ mutual
                       match arrowParams with
                       | [(hName, hTy?)] => pure (.effBracket resExpr argExpr hName hTy? body (toSpan sp))
                       | _ => fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.bracket callback must take exactly 1 handle parameter." sp
+                  | "forEach", [xsNode, cbNode] =>
+                      have : sizeOf xsNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf xsNode < sizeOf argsNode := by omega
+                      have : sizeOf cbNode < sizeOf argsNode := by omega
+                      let xsExpr ← extractExpr fp xsNode
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let (arrowParams, _, body) ← extractArrow fp "Eff.forEach" cbUnw
+                      match arrowParams with
+                      | [(itemName, itemTy?)] => pure (.effForEach xsExpr itemName itemTy? body (toSpan sp))
+                      | _ => fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.forEach callback must take exactly 1 parameter." sp
                   | "do", [genNode] =>
                       have : sizeOf genNode < sizeOf argsNodes := by rw [hA]; simp; omega
                       let ⟨genUnw, hGenU⟩ := unwrapParens genNode
@@ -714,29 +806,92 @@ mutual
                       pure (.effForbidden meth (toSpan sp))
                   | _, _ =>
                       fail fp "E_EFF_UNSUPPORTED_STMT" s!"Unsupported or malformed 'Eff.{meth}(...)' call." sp
-                else if meth == "wrap" then
+                else if meth == "map" then
                   match hA : argsNodes with
-                  | [argNode] =>
-                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
-                      have : sizeOf argNode < sizeOf argsNode := by omega
-                      pure (.wrap bName (← extractExpr fp argNode) (toSpan sp))
-                  | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
-                else if meth == "unwrap" then
+                  | [cbNode] =>
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let targetExpr ← extractExpr fp objNode
+                      let (arrowParams, retTy?, body) ← extractArrow fp ".map" cbUnw
+                      match arrowParams with
+                      | [(pName, pTy?)] => pure (.listMap targetExpr pName pTy? retTy? body (toSpan sp))
+                      | _ => fail fp "E_SYNTAX" ".map callback must take exactly 1 parameter." sp
+                  | _ => fail fp "E_SYNTAX" ".map(...) requires exactly 1 arrow callback argument." sp
+                else if meth == "filter" then
                   match hA : argsNodes with
-                  | [argNode] =>
-                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
-                      have : sizeOf argNode < sizeOf argsNode := by omega
-                      pure (.unwrap bName (← extractExpr fp argNode) (toSpan sp))
-                  | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
-                else if meth == "trySeal" || meth == "seal" then
-                  fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                  | [cbNode] =>
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let targetExpr ← extractExpr fp objNode
+                      let (arrowParams, retTy?, body) ← extractArrow fp ".filter" cbUnw
+                      match arrowParams with
+                      | [(pName, pTy?)] => pure (.listFilter targetExpr pName pTy? retTy? body (toSpan sp))
+                      | _ => fail fp "E_SYNTAX" ".filter callback must take exactly 1 parameter." sp
+                  | _ => fail fp "E_SYNTAX" ".filter(...) requires exactly 1 arrow callback argument." sp
+                else if meth == "reduce" then
+                  match hA : argsNodes with
+                  | [cbNode, initNode] =>
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf initNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      have : sizeOf initNode < sizeOf argsNode := by omega
+                      let targetExpr ← extractExpr fp objNode
+                      let (arrowParams, retTy?, body) ← extractArrow fp ".reduce" cbUnw
+                      let initExpr ← extractExpr fp initNode
+                      match arrowParams with
+                      | [(accName, accTy?), (itemName, itemTy?)] =>
+                          pure (.listReduce targetExpr accName accTy? itemName itemTy? retTy? body initExpr (toSpan sp))
+                      | _ => fail fp "E_SYNTAX" ".reduce callback must take exactly 2 parameters '(acc, item) => ...'." sp
+                  | _ =>
+                      fail fp "E_SYNTAX"
+                        ".reduce(...) requires an arrow callback and a mandatory initial value: 'xs.reduce((acc, item) => ..., init)'." sp
+                else if meth == "startsWith" then
+                  match hA : argsNodes with
+                  | [prefNode] =>
+                      have : sizeOf prefNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf prefNode < sizeOf argsNode := by omega
+                      pure (.strStartsWith (← extractExpr fp objNode) (← extractExpr fp prefNode) (toSpan sp))
+                  | _ => fail fp "E_SYNTAX" ".startsWith(...) requires exactly 1 prefix argument." sp
                 else
-                  pure (.methodCall bName meth (← extractExprList fp argsNodes) (toSpan sp))
+                  let bName ← expectIdent fp objNode "Method receiver"
+                  if meth == "wrap" then
+                    match hA : argsNodes with
+                    | [argNode] =>
+                        have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                        have : sizeOf argNode < sizeOf argsNode := by omega
+                        pure (.wrap bName (← extractExpr fp argNode) (toSpan sp))
+                    | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                  else if meth == "unwrap" then
+                    match hA : argsNodes with
+                    | [argNode] =>
+                        have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                        have : sizeOf argNode < sizeOf argsNode := by omega
+                        pure (.unwrap bName (← extractExpr fp argNode) (toSpan sp))
+                    | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                  else if meth == "trySeal" || meth == "seal" then
+                    fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                  else
+                    pure (.methodCall bName meth (← extractExprList fp argsNodes) (toSpan sp))
             | .leaf "Identifier" _ _ none false => do
                 let fnName ← expectIdent fp callee "Call target"
-                guardSyntax (fnName != "contract") fp
-                  "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
-                pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
+                if fnName == "BigInt" then
+                  match hA : argsNodes with
+                  | [argNode] =>
+                      match matchLengthProp? argNode with
+                      | some ⟨target, hT⟩ =>
+                          have hArg : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                          have : sizeOf target < sizeOf argsNode := by omega
+                          pure (.listLen (← extractExpr fp target) (toSpan sp))
+                      | none =>
+                          fail fp "E_SYNTAX" "BigInt(...) is only supported as 'BigInt(xs.length)'." sp
+                  | _ => fail fp "E_SYNTAX" "BigInt(...) is only supported as 'BigInt(xs.length)'." sp
+                else
+                  guardSyntax (fnName != "contract") fp
+                    "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
+                  pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
             | _ => fail fp "E_SYNTAX" "Only direct calls to named functions, capabilities, or Brand/Opaque .wrap/.unwrap are supported." sp
         | "CallExpression", _ =>
             fail fp "E_SYNTAX" "Optional or generic calls are not supported in v0.1." sp

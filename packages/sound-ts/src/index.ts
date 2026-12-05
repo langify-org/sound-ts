@@ -3,7 +3,7 @@
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
 // All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `record`, `union`, `secret`, `refined`).
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `list`, `record`, `union`, `secret`, `refined`).
 // - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
 // - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
@@ -108,6 +108,8 @@ export type Refined<
   _Req extends PrePred<T> = PrePred<T>,
 > = T;
 
+export type List<T> = readonly T[];
+
 export type Data<T> =
   T extends
     | { readonly [BRAND_TAG]: unknown }
@@ -168,6 +170,7 @@ type ShapeNode =
   | { readonly kind: "bool" }
   | { readonly kind: "enum"; readonly lits: ReadonlySet<string> }
   | { readonly kind: "opt"; readonly inner: ShapeNode }
+  | { readonly kind: "list"; readonly elem: ShapeNode }
   | { readonly kind: "record"; readonly fields: readonly (readonly [string, ShapeNode])[] }
   | {
       readonly kind: "union";
@@ -206,7 +209,12 @@ type EffNode =
       readonly arg: unknown;
       readonly use: (handle: unknown) => Eff<string, unknown>;
     }
-  | { readonly kind: "gen"; readonly factory: () => Generator<Eff<string, unknown>, unknown, any> };
+  | { readonly kind: "gen"; readonly factory: () => Generator<Eff<string, unknown>, unknown, any> }
+  | {
+      readonly kind: "forEach";
+      readonly items: readonly unknown[];
+      readonly fn: (item: unknown) => Eff<string, unknown>;
+    };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
 const secretVault = new WeakMap<object, ShapeNode>();
@@ -259,6 +267,31 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
         : FAIL;
     case "opt":
       return input === undefined ? undefined : validateAndFreeze(node.inner, input, active);
+    case "list": {
+      if (
+        !Array.isArray(input) ||
+        Object.getPrototypeOf(input) !== Array.prototype ||
+        active.has(input)
+      ) {
+        return FAIL;
+      }
+      if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
+      if (Object.getOwnPropertyNames(input).length !== input.length + 1) return FAIL;
+      active.add(input);
+      try {
+        const out: unknown[] = [];
+        for (let i = 0; i < input.length; i++) {
+          const desc = Object.getOwnPropertyDescriptor(input, i);
+          if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
+          const v = validateAndFreeze(node.elem, desc.value, active);
+          if (v === FAIL) return FAIL;
+          defineFrozenProp(out, String(i), v);
+        }
+        return Object.freeze(out);
+      } finally {
+        active.delete(input);
+      }
+    }
     case "record": {
       if (!isPlainObject(input) || active.has(input)) return FAIL;
       if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
@@ -323,6 +356,34 @@ function cloneAndFreezeValue(input: unknown, active: WeakSet<object>): unknown {
       throw new TypeError("SoundTS runtime: string contains lone UTF-16 surrogates.");
     }
     return input;
+  }
+  if (Array.isArray(input)) {
+    if (Object.getPrototypeOf(input) !== Array.prototype) {
+      throw new TypeError("SoundTS runtime: array subclasses are not allowed.");
+    }
+    if (active.has(input)) {
+      throw new TypeError("SoundTS runtime: cyclic array is not allowed.");
+    }
+    if (Object.getOwnPropertySymbols(input).length > 0) {
+      throw new TypeError("SoundTS runtime: symbol properties are not allowed on arrays.");
+    }
+    if (Object.getOwnPropertyNames(input).length !== input.length + 1) {
+      throw new TypeError("SoundTS runtime: sparse or extra-property arrays are not allowed.");
+    }
+    active.add(input);
+    try {
+      const out: unknown[] = [];
+      for (let i = 0; i < input.length; i++) {
+        const desc = Object.getOwnPropertyDescriptor(input, i);
+        if (!desc || !("value" in desc) || !desc.enumerable) {
+          throw new TypeError(`SoundTS runtime: non-data or non-enumerable array element [${i}].`);
+        }
+        defineFrozenProp(out, String(i), cloneAndFreezeValue(desc.value, active));
+      }
+      return Object.freeze(out);
+    } finally {
+      active.delete(input);
+    }
   }
   if (isPlainObject(input)) {
     if (active.has(input)) {
@@ -389,6 +450,11 @@ export const Shape = Object.freeze({
       throw new TypeError("Shape.opt: nested Shape.opt(Shape.opt(...)) is not allowed.");
     }
     return registerShape<T | undefined>({ kind: "opt", inner: innerNode });
+  },
+
+  list<T>(elem: Shape<T>): Shape<readonly T[]> {
+    const elemNode = getShapeNode(elem, "Shape.list");
+    return registerShape<readonly T[]>({ kind: "list", elem: elemNode });
   },
 
   record<const Fields extends Record<string, Shape<any>>>(
@@ -853,6 +919,21 @@ async function execEff(
       }
       return { kind: "ok", value: step.value };
     }
+    case "forEach": {
+      const results: unknown[] = [];
+      for (let i = 0; i < node.items.length; i++) {
+        let stepEff: Eff<string, unknown>;
+        try {
+          stepEff = node.fn(node.items[i]);
+        } catch (err) {
+          return { kind: "err", reason: errorReason(err) };
+        }
+        const res = await execEff(stepEff, trace, mode);
+        if (res.kind === "err") return res;
+        defineFrozenProp(results, String(i), res.value);
+      }
+      return { kind: "ok", value: Object.freeze(results) };
+    }
   }
 }
 
@@ -934,6 +1015,36 @@ export const Eff = Object.freeze({
     return makeEff<EffYield<Y>, R>({
       kind: "gen",
       factory: fn as () => Generator<Eff<string, unknown>, unknown, any>,
+    });
+  },
+
+  forEach<A, C extends string, const B>(
+    xs: readonly A[],
+    fn: (item: A) => Eff<C, B>,
+  ): Eff<C, readonly B[]> {
+    if (
+      !Array.isArray(xs) ||
+      Object.getPrototypeOf(xs) !== Array.prototype ||
+      Object.getOwnPropertySymbols(xs).length > 0 ||
+      Object.getOwnPropertyNames(xs).length !== xs.length + 1
+    ) {
+      throw new TypeError("Eff.forEach: first argument must be a dense plain array.");
+    }
+    if (typeof fn !== "function") {
+      throw new TypeError("Eff.forEach: second argument must be a function.");
+    }
+    const snapshot: unknown[] = [];
+    for (let i = 0; i < xs.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(xs, i);
+      if (!desc || !("value" in desc) || !desc.enumerable) {
+        throw new TypeError(`Eff.forEach: element ${i} must be an enumerable data property.`);
+      }
+      defineFrozenProp(snapshot, String(i), desc.value);
+    }
+    return makeEff<C, readonly B[]>({
+      kind: "forEach",
+      items: Object.freeze(snapshot),
+      fn: fn as (item: unknown) => Eff<string, unknown>,
     });
   },
 

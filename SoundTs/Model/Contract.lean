@@ -99,6 +99,11 @@ mutual
     | strEnum (lits : List String)
               (refs : List (PredRef pol (BaseTy.strEnum lits).toRTy)) :
               RefBaseTy pol (.strEnum lits)
+    | list    (opt : Bool) {b : BaseTy}
+              (elemBase : RefBaseTy pol b)
+              (elemOptRefs : List (PredRef pol (optRTy opt b.toRTy)))
+              (refs : List (PredRef pol (BaseTy.list opt b).toRTy)) :
+              RefBaseTy pol (.list opt b)
     | record  {fs : List (String × Bool × BaseTy)}
               (fields : RefFields pol fs)
               (refs : List (PredRef pol (BaseTy.record fs).toRTy)) :
@@ -165,8 +170,9 @@ mutual
     | .str        => .str []
     | .big        => .big []
     | .bool       => .bool []
-    | .strEnum ls => .strEnum ls []
-    | .record fs  => .record (RefFields.plain fs) []
+    | .strEnum ls  => .strEnum ls []
+    | .list opt b  => .list opt (RefBaseTy.plain b) [] []
+    | .record fs   => .record (RefFields.plain fs) []
     | .union d vs => .union d (RefVariants.plain vs) []
     | .brand t c  => .brand t (RefBaseTy.plain c) []
 
@@ -197,6 +203,7 @@ def RefBaseTy.topRefs {pol : BoundaryPolicy} :
   | _, .big refs         => refs
   | _, .bool refs        => refs
   | _, .strEnum _ refs   => refs
+  | _, .list _ _ _ refs  => refs
   | _, .record _ refs    => refs
   | _, .union _ _ refs   => refs
   | _, .brand _ _ refs   => refs
@@ -206,8 +213,9 @@ def RefBaseTy.addRef {pol : BoundaryPolicy} :
   | _, .str refs,          pr => .str (refs ++ [pr])
   | _, .big refs,          pr => .big (refs ++ [pr])
   | _, .bool refs,         pr => .bool (refs ++ [pr])
-  | _, .strEnum ls refs,   pr => .strEnum ls (refs ++ [pr])
-  | _, .record fs refs,    pr => .record fs (refs ++ [pr])
+  | _, .strEnum ls refs,    pr => .strEnum ls (refs ++ [pr])
+  | _, .list opt eb eo refs, pr => .list opt eb eo (refs ++ [pr])
+  | _, .record fs refs,     pr => .record fs (refs ++ [pr])
   | _, .union d vs refs,   pr => .union d vs (refs ++ [pr])
   | _, .brand t inner refs, pr => .brand t inner (refs ++ [pr])
 
@@ -225,8 +233,9 @@ mutual
     | _, .str refs          => !refs.isEmpty
     | _, .big refs          => !refs.isEmpty
     | _, .bool refs         => !refs.isEmpty
-    | _, .strEnum _ refs    => !refs.isEmpty
-    | _, .record fs refs    => !refs.isEmpty || RefFields.hasRefs fs
+    | _, .strEnum _ refs     => !refs.isEmpty
+    | _, .list _ eb eo refs  => !refs.isEmpty || !eo.isEmpty || eb.hasRefs
+    | _, .record fs refs     => !refs.isEmpty || RefFields.hasRefs fs
     | _, .union _ vs refs   => !refs.isEmpty || RefVariants.hasRefs vs
     | _, .brand _ inner refs => !refs.isEmpty || inner.hasRefs
 
@@ -257,8 +266,10 @@ mutual
     | _, .str refs          => .str (refs.map (·.pinSelf modIdx))
     | _, .big refs          => .big (refs.map (·.pinSelf modIdx))
     | _, .bool refs         => .bool (refs.map (·.pinSelf modIdx))
-    | _, .strEnum ls refs   => .strEnum ls (refs.map (·.pinSelf modIdx))
-    | _, .record fs refs    => .record (RefFields.pinSelf modIdx fs) (refs.map (·.pinSelf modIdx))
+    | _, .strEnum ls refs    => .strEnum ls (refs.map (·.pinSelf modIdx))
+    | _, .list opt eb eo refs =>
+        .list opt (eb.pinSelf modIdx) (eo.map (·.pinSelf modIdx)) (refs.map (·.pinSelf modIdx))
+    | _, .record fs refs     => .record (RefFields.pinSelf modIdx fs) (refs.map (·.pinSelf modIdx))
     | _, .union d vs refs   => .union d (RefVariants.pinSelf modIdx vs) (refs.map (·.pinSelf modIdx))
     | _, .brand t inner refs => .brand t (inner.pinSelf modIdx) (refs.map (·.pinSelf modIdx))
 
@@ -291,8 +302,9 @@ mutual
     | _, .str refs          => refs.map (·.predMod)
     | _, .big refs          => refs.map (·.predMod)
     | _, .bool refs         => refs.map (·.predMod)
-    | _, .strEnum _ refs    => refs.map (·.predMod)
-    | _, .record fs refs    => refs.map (·.predMod) ++ RefFields.predMods fs
+    | _, .strEnum _ refs     => refs.map (·.predMod)
+    | _, .list _ eb eo refs  => refs.map (·.predMod) ++ eo.map (·.predMod) ++ eb.predMods
+    | _, .record fs refs     => refs.map (·.predMod) ++ RefFields.predMods fs
     | _, .union _ vs refs   => refs.map (·.predMod) ++ RefVariants.predMods vs
     | _, .brand _ inner refs => refs.map (·.predMod) ++ inner.predMods
 
@@ -328,6 +340,8 @@ mutual
     | .big, .big r₁, .big r₂ => predIdsCover r₁ r₂
     | .bool, .bool r₁, .bool r₂ => predIdsCover r₁ r₂
     | .strEnum _, .strEnum _ r₁, .strEnum _ r₂ => predIdsCover r₁ r₂
+    | .list _ _, .list _ eb₁ eo₁ r₁, .list _ eb₂ eo₂ r₂ =>
+        predIdsCover r₁ r₂ && predIdsCover eo₁ eo₂ && RefBaseTy.coversRefs eb₁ eb₂
     | .record _, .record fs₁ r₁, .record fs₂ r₂ =>
         predIdsCover r₁ r₂ && RefFields.coversRefs fs₁ fs₂
     | .union _ _, .union _ vs₁ r₁, .union _ vs₂ r₂ =>
@@ -378,6 +392,9 @@ mutual
     | .big,        .big refs,           v => PredRef.allValidAt resolveEnv refs v
     | .bool,       .bool refs,          v => PredRef.allValidAt resolveEnv refs v
     | .strEnum _,  .strEnum _ refs,     v => PredRef.allValidAt resolveEnv refs v
+    | .list opt _, .list _ eb eo refs,  xs =>
+        xs.all (validOptWith resolveEnv opt (RefBaseTy.validAt resolveEnv eb) eo) &&
+          PredRef.allValidAt resolveEnv refs xs
     | .record _,   .record fs refs,     v =>
         RefFields.validAt resolveEnv fs v && PredRef.allValidAt resolveEnv refs v
     | .union _ _,  .union _ vs refs,    v =>
@@ -437,6 +454,18 @@ mutual
     | .big, _        => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
     | .bool, _       => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
     | .strEnum _, _  => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
+    | .list opt b, xs => by
+        simp only [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt_nil, Bool.and_true]
+        dsimp [BaseTy.toRTy, SemTy] at xs
+        rw [List.all_eq_true]
+        intro x _
+        cases opt with
+        | false =>
+            simp [validOptWith, RefBaseTy.plain_validAt resolveEnv b x, PredRef.allValidAt]
+        | true =>
+            cases x with
+            | inl a => simp [validOptWith, RefBaseTy.plain_validAt resolveEnv b a, PredRef.allValidAt]
+            | inr _ => simp [validOptWith, PredRef.allValidAt]
     | .record fs, v  => by
         simp [RefBaseTy.plain, RefBaseTy.validAt, RefFields.plain_validAt resolveEnv fs v,
           PredRef.allValidAt_nil]
