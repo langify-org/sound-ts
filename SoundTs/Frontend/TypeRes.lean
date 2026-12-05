@@ -30,8 +30,9 @@ def elabFail {α : Type} (fp code msg : String) (sp : Span := {}) : ElabM α :=
 
 def rawSpan : RawExpr → Span
   | .strLit _ sp | .bigLit _ sp | .boolLit _ sp | .undefLit sp | .var _ sp
-  | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .arrLit _ sp | .prop _ _ sp
+  | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .objSpread _ _ sp | .arrLit _ sp | .prop _ _ sp
   | .listLen _ sp | .listMap _ _ _ _ _ sp | .listFilter _ _ _ _ _ sp
+  | .listSome _ _ _ _ _ sp | .listEvery _ _ _ _ _ sp | .listIncludes _ _ sp
   | .listReduce _ _ _ _ _ _ _ _ sp | .strStartsWith _ _ sp | .ite _ _ _ sp
   | .call _ _ sp | .methodCall _ _ _ sp | .wrap _ _ sp | .unwrap _ _ sp
   | .effPure _ sp | .effFail _ sp | .effBind _ _ _ _ sp | .effPar _ _ sp
@@ -388,6 +389,8 @@ def listToRefVariants {pol : BoundaryPolicy} :
 def refFieldsToVariantList {pol : BoundaryPolicy} :
     ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → List (String × RefVariantFieldTy pol)
   | _, .nil => []
+  | _, .cons k false (.strEnum [s] []) [] tl =>
+      (k, .strLit s) :: refFieldsToVariantList tl
   | _, .cons k opt hb hOpt tl =>
       (k, .data ⟨⟨opt, _⟩, ⟨hb, hOpt⟩⟩) :: refFieldsToVariantList tl
 
@@ -400,9 +403,9 @@ private def extractVariantPayload {pol : BoundaryPolicy} (fp disc : String) (sp 
         | .data τ => do
             let rs ← extractVariantPayload fp disc sp rest
             pure ((k, τ) :: rs)
-        | .strLit _ =>
-            elabFail fp "E_STRLIT_OUTSIDE_UNION"
-              s!"String literal type on non-discriminant field '{k}' is not supported." sp
+        | .strLit val => do
+            let rs ← extractVariantPayload fp disc sp rest
+            pure ((k, RefDataTy.plain (.plain (.strEnum [val]))) :: rs)
 
 private def buildDiscUnion {pol : BoundaryPolicy} (fp : String) (sp : Span)
     (members : List (List (String × RefVariantFieldTy pol))) :
@@ -554,9 +557,8 @@ mutual
         else
           elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
             "'Resource<...>' cannot appear inside data types, pure functions, or refinement predicates." sp
-    | .strLit _ =>
-        elabFail fp "E_STRLIT_OUTSIDE_UNION"
-          "String literal types are only allowed as discriminant fields in discriminated union variants." sp
+    | .strLit s =>
+        pure (RefDataTy.plain (.plain (.strEnum [s])))
     | .ref name =>
         match lookupAssoc tctx.typeEnv name with
         | some τ => pure τ
@@ -718,8 +720,12 @@ mutual
               | some vfs => pure vfs
               | none =>
                   match lookupAssoc tctx.typeEnv name with
-                  | some ⟨⟨false, .record _⟩, ⟨.record rfs _, _⟩⟩ =>
-                      pure (refFieldsToVariantList rfs)
+                  | some ⟨⟨false, .record _⟩, ⟨.record rfs refs, _⟩⟩ =>
+                      if !refs.isEmpty then
+                        elabFail fp "E_UNSUPPORTED_UNION"
+                          s!"Discriminated union member '{name}' cannot have a top-level record refinement." sp
+                      else
+                        pure (refFieldsToVariantList rfs)
                   | some τ =>
                       elabFail fp "E_UNSUPPORTED_UNION"
                         s!"Discriminated union member '{name}' has non-record type '{τ.erased.pretty}' (nested unions without 'undefined' are not allowed)." sp
@@ -729,6 +735,26 @@ mutual
                           s!"Type '{name}' is referenced before its declaration in source order." sp
                       else
                         elabFail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+          | .inferShape shapeName =>
+              match lookupAssoc tctx.shapeScope shapeName with
+              | some si =>
+                  match si.ty with
+                  | ⟨⟨false, .record _⟩, ⟨.record rfs refs, _⟩⟩ =>
+                      if !refs.isEmpty then
+                        elabFail fp "E_UNSUPPORTED_UNION"
+                          s!"Discriminated union member 'InferShape<typeof {shapeName}>' cannot have a top-level record refinement." sp
+                      else
+                        pure (refFieldsToVariantList rfs)
+                  | _ =>
+                      elabFail fp "E_UNSUPPORTED_UNION"
+                        s!"Discriminated union member 'InferShape<typeof {shapeName}>' has non-record type '{si.ty.erased.pretty}'." sp
+              | none =>
+                  if tctx.pass1ShapeNames.contains shapeName then
+                    elabFail fp "E_SHAPE_CYCLE"
+                      s!"Shape '{shapeName}' is referenced before its declaration in source order." sp
+                  else
+                    elabFail fp "E_UNKNOWN_SHAPE"
+                      s!"Unknown Shape '{shapeName}' in InferShape<typeof {shapeName}>." sp
           | _ =>
               elabFail fp "E_UNSUPPORTED_UNION"
                 "Discriminated union members must be record types (or 'T | undefined' for optional types)." sp
@@ -736,6 +762,9 @@ mutual
         pure (mFs :: rs)
   termination_by ms => sizeOf ms
 end
+
+private def dedupList (xs : List String) : List String :=
+  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
 
 mutual
   /-- Unified `RawShape` resolver (data Shapes only; strictly rejects `Shape.cap`/`Shape.res`/`Shape.capRecord`):
@@ -778,12 +807,40 @@ mutual
             else
               elabFail fp "E_UNKNOWN_SHAPE"
                 s!"Unknown runtime Shape '{name}' (must be declared earlier or value-imported; type-only imports are not values)." sp
+    | .strLit lit =>
+        if lit.isEmpty then
+          elabFail fp "E_UNSUPPORTED_SHAPE" "Shape.literal requires a non-empty string literal." sp
+        else
+          pure { ty := RefDataTy.plain (.plain (.strEnum [lit])) }
     | .strEnum lits   => do
         if lits.length < 2 then
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.enum requires at least 2 distinct string literals." sp
         if hasDuplicateNames lits then
           elabFail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate string literal in Shape.enum." sp
         pure { ty := RefDataTy.plain (.plain (.strEnum (sortStrings lits))) }
+    | .enumUnion rawShapes => do
+        if rawShapes.length < 2 then
+          elabFail fp "E_UNSUPPORTED_UNION" "Shape.enumUnion requires at least 2 enum or literal Shapes." sp
+        let allLits ← resolveRawShapeEnumUnion fp tagScope shapeScope capShapeScope allShapeNames mode sp rawShapes
+        let deduped := sortStrings (dedupList allLits)
+        if deduped.isEmpty then
+          elabFail fp "E_UNSUPPORTED_UNION" "Shape.enumUnion produced an empty literal set." sp
+        pure { ty := RefDataTy.plain (.plain (.strEnum deduped)) }
+    | .flags inner => do
+        let si ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp inner
+        if si.hasRefined then
+          elabFail fp "E_UNSUPPORTED_SHAPE" "Shape.flags requires an unrefined enum or literal Shape." sp
+        match si.ty with
+        | ⟨⟨false, .strEnum lits⟩, _⟩ =>
+            for k in lits do
+              checkValidFieldName fp k sp
+            let boolRef : RefDataTy pol := RefDataTy.plain (.plain .bool)
+            let fieldList := sortFields (lits.map fun k => (k, boolRef))
+            let ⟨rfs, rrfs⟩ := listToRefFields fieldList
+            pure { ty := ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩, hasRefined := false, topRefined := false }
+        | _ =>
+            elabFail fp "E_UNSUPPORTED_SHAPE"
+              s!"Shape.flags requires an enum or literal Shape, got '{si.ty.erased.pretty}'." sp
     | .opt inner => do
         let res ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp inner
         match res.ty with
@@ -842,6 +899,26 @@ mutual
                 else
                   elabFail fp "E_CONTRACT_TYPE_MISMATCH"
                     s!"Shape.refined predicate '{predName}' expects '{entry.carrierTy.pretty}', got '{innerRes.ty.erased.pretty}'." sp
+
+  def resolveRawShapeEnumUnion {pol : BoundaryPolicy} (fp : String)
+      (tagScope : List (String × TagInfo))
+      (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol) (sp : Span) :
+      List RawShape → ElabM (List String)
+    | [] => pure []
+    | s :: rest => do
+        let si ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp s
+        if si.hasRefined then
+          elabFail fp "E_UNSUPPORTED_SHAPE" "Shape.enumUnion requires unrefined enum or literal Shapes." sp
+        match si.ty with
+        | ⟨⟨false, .strEnum lits⟩, _⟩ =>
+            let tailLits ← resolveRawShapeEnumUnion fp tagScope shapeScope capShapeScope allShapeNames mode sp rest
+            pure (lits ++ tailLits)
+        | _ =>
+            elabFail fp "E_UNSUPPORTED_SHAPE"
+              s!"Shape.enumUnion arguments must be enum or literal Shapes, got '{si.ty.erased.pretty}'." sp
 
   def resolveRawShapeFields {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
@@ -1092,9 +1169,6 @@ where
         let tl ← collectCapRowList fp tctx sp rest
         pure (h ++ tl)
   termination_by ms => sizeOf ms
-
-private def dedupList (xs : List String) : List String :=
-  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
 
 def resolveCapRow {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span)
     (rawRow : RawType) : ElabM (List String) := do

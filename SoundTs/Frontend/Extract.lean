@@ -504,10 +504,24 @@ mutual
                 "'Shape.safeParse(...)' is only allowed in outer JS/TS, never inside '*.sound.ts'." sp
             else
             let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
+            if method == "enumUnion" then
+              if args.length < 2 then
+                fail fp "E_UNSUPPORTED_UNION"
+                  "Shape.enumUnion(...) requires at least 2 enum or literal Shape arguments." sp
+              else
+                have : sizeOf args < sizeOf (TsCstNode.branch "CallExpression" sp [callee, lp, argsNode, rp]) := by
+                  simp; omega
+                pure (.enumUnion (← extractShapeList fp args))
+            else
             match hArgs : args with
             | [a] =>
                 have hlt : sizeOf a < sizeOf args := by rw [hArgs]; simp; omega
                 match method with
+                | "literal" =>
+                    let lit ← expectStringLit fp (unwrapParens a).1 "Shape.literal"
+                    pure (.strLit lit)
+                | "flags" =>
+                    pure (.flags (← extractShape fp a))
                 | "enum"   =>
                     let ⟨a', _⟩ := unwrapParens a
                     match a' with
@@ -582,6 +596,12 @@ mutual
     | other =>
         fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." other.span
   termination_by sizeOf n
+
+  private def extractShapeList (fp : String) :
+      (ns : List TsCstNode) → ExtractM (List RawShape)
+    | [] => pure []
+    | a :: rest => do pure ((← extractShape fp a) :: (← extractShapeList fp rest))
+  termination_by ns => sizeOf ns
 
   private def extractShapeFields (fp ctx : String) :
       (ns : List TsCstNode) → ExtractM (List (String × RawShape))
@@ -669,6 +689,42 @@ private def matchLengthProp? (n : TsCstNode) : Option { t : TsCstNode // sizeOf 
       else none
   | _, _ => none
 
+private def isUnlabeledBreak : TsCstNode → Bool
+  | .branch "BreakStatement" _ cs =>
+      match stripOptSemi cs with
+      | [kw] => isTok "BreakKeyword" "break" kw
+      | _    => false
+  | _ => false
+
+private def isTerminatingControlStmt : TsCstNode → Bool
+  | .branch "SwitchStatement" _ _ => true
+  | .branch "IfStatement" _ _     => true
+  | .branch "Block" _ [_, .branch "SyntaxList" _ stmts, _] =>
+      match stmts.getLast? with
+      | some last => last.kind == "SwitchStatement" || last.kind == "IfStatement"
+      | none      => false
+  | _ => false
+
+private def stripTrailingSwitchBreak : List TsCstNode → List TsCstNode
+  | [] => []
+  | [x] => [x]
+  | [prev, last] =>
+      if isTerminatingControlStmt prev && isUnlabeledBreak last then [prev]
+      else [prev, last]
+  | x :: y :: rest => x :: stripTrailingSwitchBreak (y :: rest)
+
+private theorem sizeOf_stripTrailingSwitchBreak_le :
+    ∀ (cs : List TsCstNode), sizeOf (stripTrailingSwitchBreak cs) ≤ sizeOf cs
+  | [] => Nat.le_refl _
+  | [_] => Nat.le_refl _
+  | [prev, last] => by
+      simp only [stripTrailingSwitchBreak]
+      split <;> simp <;> omega
+  | x :: y :: z :: rest => by
+      have ih := sizeOf_stripTrailingSwitchBreak_le (y :: z :: rest)
+      simp only [stripTrailingSwitchBreak, List.cons.sizeOf_spec] at ih ⊢
+      omega
+
 mutual
   private def extractExpr (fp : String) (n : TsCstNode) : ExtractM RawExpr :=
     match n with
@@ -726,8 +782,30 @@ mutual
         | "ObjectLiteralExpression", [lb, propsNode, rb] => do
             guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
               fp "Malformed object literal." sp
-            let ⟨props, _⟩ ← splitCommaList fp true propsNode "ObjectLiteralExpression"
-            pure (.obj (← extractObjFields fp props) (toSpan sp))
+            let ⟨props, hProps⟩ ← splitCommaList fp true propsNode "ObjectLiteralExpression"
+            match hP : props with
+            | (.branch "SpreadAssignment" psp [dots, baseNode]) :: tail => do
+                guardSyntax (isTok "DotDotDotToken" "..." dots) fp "Malformed object spread." psp
+                if let some extraSp := tail.find? (fun p => p.kind == "SpreadAssignment") then
+                  fail fp "E_SPREAD_UNSUPPORTED"
+                    "Multiple object spreads in one object literal are not supported; use a single leading '{ ...rec, ... }'." extraSp.span
+                else
+                  have hBase : sizeOf baseNode < sizeOf (TsCstNode.branch "ObjectLiteralExpression" sp [lb, propsNode, rb]) := by
+                    have h1 : sizeOf baseNode < sizeOf (TsCstNode.branch "SpreadAssignment" psp [dots, baseNode]) := by simp; omega
+                    have h2 : sizeOf (TsCstNode.branch "SpreadAssignment" psp [dots, baseNode]) < sizeOf props := by rw [hP]; simp; omega
+                    simp; omega
+                  have hTail : sizeOf tail < sizeOf (TsCstNode.branch "ObjectLiteralExpression" sp [lb, propsNode, rb]) := by
+                    have h2 : sizeOf tail < sizeOf props := by rw [hP]; simp; omega
+                    simp; omega
+                  pure (.objSpread (← extractExpr fp baseNode) (← extractObjFields fp tail) (toSpan sp))
+            | (.branch "SpreadAssignment" psp _) :: _ =>
+                fail fp "E_SYNTAX" "Malformed object spread." psp
+            | _ =>
+                if let some lateSp := props.find? (fun p => p.kind == "SpreadAssignment") then
+                  fail fp "E_SPREAD_UNSUPPORTED"
+                    "Object spread must appear first as '{ ...rec, field: value }'; trailing spreads are not supported." lateSp.span
+                else
+                  pure (.obj (← extractObjFields fp props) (toSpan sp))
         | "ArrayLiteralExpression", [lb, elsNode, rb] => do
             guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
               fp "Malformed array literal." sp
@@ -736,6 +814,12 @@ mutual
         | "PropertyAccessExpression", [target, dot, propNode] => do
             guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
             let field ← expectIdent fp propNode "Property access"
+            pure (.prop (← extractExpr fp target) field (toSpan sp))
+        | "ElementAccessExpression", [target, lb, keyNode, rb] => do
+            guardSyntax (isTok "OpenBracketToken" "[" lb && isTok "CloseBracketToken" "]" rb)
+              fp "Optional or malformed element access is not supported." sp
+            let field ← expectStringLit fp (unwrapParens keyNode).1
+              "Dynamic element access is not supported; only static string-literal property access 'obj[\"key\"]'"
             pure (.prop (← extractExpr fp target) field (toSpan sp))
         | "ConditionalExpression", [cond, q, thn, col, els] => do
             guardSyntax (isTok "QuestionToken" "?" q && isTok "ColonToken" ":" col)
@@ -858,6 +942,37 @@ mutual
                       | [(pName, pTy?)] => pure (.listFilter targetExpr pName pTy? retTy? body (toSpan sp))
                       | _ => fail fp "E_SYNTAX" ".filter callback must take exactly 1 parameter." sp
                   | _ => fail fp "E_SYNTAX" ".filter(...) requires exactly 1 arrow callback argument." sp
+                else if meth == "some" then
+                  match hA : argsNodes with
+                  | [cbNode] =>
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let targetExpr ← extractExpr fp objNode
+                      let (arrowParams, retTy?, body) ← extractArrow fp ".some" cbUnw
+                      match arrowParams with
+                      | [(pName, pTy?)] => pure (.listSome targetExpr pName pTy? retTy? body (toSpan sp))
+                      | _ => fail fp "E_SYNTAX" ".some callback must take exactly 1 parameter." sp
+                  | _ => fail fp "E_SYNTAX" ".some(...) requires exactly 1 arrow callback argument." sp
+                else if meth == "every" then
+                  match hA : argsNodes with
+                  | [cbNode] =>
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let targetExpr ← extractExpr fp objNode
+                      let (arrowParams, retTy?, body) ← extractArrow fp ".every" cbUnw
+                      match arrowParams with
+                      | [(pName, pTy?)] => pure (.listEvery targetExpr pName pTy? retTy? body (toSpan sp))
+                      | _ => fail fp "E_SYNTAX" ".every callback must take exactly 1 parameter." sp
+                  | _ => fail fp "E_SYNTAX" ".every(...) requires exactly 1 arrow callback argument." sp
+                else if meth == "includes" then
+                  match hA : argsNodes with
+                  | [argNode] =>
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      pure (.listIncludes (← extractExpr fp objNode) (← extractExpr fp argNode) (toSpan sp))
+                  | _ => fail fp "E_SYNTAX" ".includes(...) requires exactly 1 search argument." sp
                 else if meth == "reduce" then
                   match hA : argsNodes with
                   | [cbNode, initNode] =>
@@ -982,29 +1097,37 @@ mutual
                 "'default:' clause must be the last clause in a 'switch' statement." csp
             let lit ← expectSwitchCaseLit fp exprNode
             let ⟨rawStmts, hS⟩ ← expectSyntaxList fp stmtsNode "CaseClause"
-            match hRS : rawStmts with
+            let trimmed := stripTrailingSwitchBreak rawStmts
+            have hTrim : sizeOf trimmed ≤ sizeOf rawStmts := sizeOf_stripTrailingSwitchBreak_le rawStmts
+            match hTr : trimmed with
             | [] =>
                 let nextSp := if pending.isEmpty then csp else pendingSp
                 extractSwitchClauses fp inEffDo (lit :: pending) nextSp false rest
-            | [.branch "Block" bsp bcs] =>
-                have : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf (clause :: rest) := by
-                  have h1 : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf rawStmts := by
-                    rw [hRS]; simp; omega
+            | [.branch "Block" bsp [lb, bStmtsNode, rb]] =>
+                guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                  fp "Malformed block statement." bsp
+                let ⟨bStmts, hBS⟩ ← expectSyntaxList fp bStmtsNode "Block"
+                let bTrim := stripTrailingSwitchBreak bStmts
+                have hBTrim : sizeOf bTrim ≤ sizeOf bStmts := sizeOf_stripTrailingSwitchBreak_le bStmts
+                have : sizeOf bTrim < sizeOf (clause :: rest) := by
+                  have h1 : sizeOf bStmtsNode < sizeOf trimmed := by rw [hTr]; simp; omega
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
                   omega
-                let body ← extractBlock fp inEffDo (.branch "Block" bsp bcs)
+                let body ← extractStmtList fp inEffDo bTrim
                 if body.isEmpty then
                   fail fp "E_SWITCH_FALLTHROUGH"
                     "Empty block in 'switch' case clause is not allowed (fallthrough is forbidden)." bsp
                 let caseSp := if pending.isEmpty then csp else pendingSp
                 let tail ← extractSwitchClauses fp inEffDo [] csp false rest
                 pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
+            | [.branch "Block" bsp _] =>
+                fail fp "E_SYNTAX" "Malformed block statement." bsp
             | _ =>
-                have : sizeOf rawStmts < sizeOf (clause :: rest) := by
+                have : sizeOf trimmed < sizeOf (clause :: rest) := by
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   simp; omega
-                let body ← extractStmtList fp inEffDo rawStmts
+                let body ← extractStmtList fp inEffDo trimmed
                 let caseSp := if pending.isEmpty then csp else pendingSp
                 let tail ← extractSwitchClauses fp inEffDo [] csp false rest
                 pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
@@ -1018,28 +1141,36 @@ mutual
               fail fp "E_SWITCH_FALLTHROUGH"
                 "Switch 'case' clause cannot fall through into 'default:'." pendingSp
             let ⟨rawStmts, hS⟩ ← expectSyntaxList fp stmtsNode "DefaultClause"
-            match hRS : rawStmts with
+            let trimmed := stripTrailingSwitchBreak rawStmts
+            have hTrim : sizeOf trimmed ≤ sizeOf rawStmts := sizeOf_stripTrailingSwitchBreak_le rawStmts
+            match hTr : trimmed with
             | [] =>
                 fail fp "E_SWITCH_FALLTHROUGH"
                   "Empty 'default:' clause in 'switch' statement is not allowed." dsp
-            | [.branch "Block" bsp bcs] =>
-                have : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf (clause :: rest) := by
-                  have h1 : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf rawStmts := by
-                    rw [hRS]; simp; omega
+            | [.branch "Block" bsp [lb, bStmtsNode, rb]] =>
+                guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                  fp "Malformed block statement." bsp
+                let ⟨bStmts, hBS⟩ ← expectSyntaxList fp bStmtsNode "Block"
+                let bTrim := stripTrailingSwitchBreak bStmts
+                have hBTrim : sizeOf bTrim ≤ sizeOf bStmts := sizeOf_stripTrailingSwitchBreak_le bStmts
+                have : sizeOf bTrim < sizeOf (clause :: rest) := by
+                  have h1 : sizeOf bStmtsNode < sizeOf trimmed := by rw [hTr]; simp; omega
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
                   omega
-                let body ← extractBlock fp inEffDo (.branch "Block" bsp bcs)
+                let body ← extractStmtList fp inEffDo bTrim
                 if body.isEmpty then
                   fail fp "E_SWITCH_FALLTHROUGH"
                     "Empty block in 'default:' clause is not allowed." bsp
                 let tail ← extractSwitchClauses fp inEffDo [] dsp true rest
                 pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
+            | [.branch "Block" bsp _] =>
+                fail fp "E_SYNTAX" "Malformed block statement." bsp
             | _ =>
-                have : sizeOf rawStmts < sizeOf (clause :: rest) := by
+                have : sizeOf trimmed < sizeOf (clause :: rest) := by
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   simp; omega
-                let body ← extractStmtList fp inEffDo rawStmts
+                let body ← extractStmtList fp inEffDo trimmed
                 let tail ← extractSwitchClauses fp inEffDo [] dsp true rest
                 pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
         | other =>

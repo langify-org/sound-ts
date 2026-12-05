@@ -196,8 +196,6 @@ export const runCli = boundary(
                   const lines = formatDiagnostics(outcome.diagnostics);
                   if (err !== undefined) {
                     yield* caps.io({ channel: "stderr", text: formatErrorLine(err) });
-                    yield* Eff.forEach(lines, (line) => caps.io({ channel: "stderr", text: line }));
-                    return exitCodeFor("checkFail");
                   }
                   yield* Eff.forEach(lines, (line) => caps.io({ channel: "stderr", text: line }));
                   return exitCodeFor("checkFail");

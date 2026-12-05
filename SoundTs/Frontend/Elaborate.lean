@@ -204,24 +204,9 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
             capTypeEnv := (name, resolvedCap) :: capTypeEnv
             if exported then exportedCapTypes := (name, resolvedCap) :: exportedCapTypes
           else
-            match unwrapRawData rawTy with
-            | .record fs =>
-                if rawTypeUsesData rawTy then
-                  checkDataImport f.filePath hasDataImport sp
-                if hasStrLitField fs then
-                  if hasDuplicateNames (fs.map (·.1)) then
-                    elabFail f.filePath "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
-                  let vfs ← resolveRawVariantFields f.filePath tctx sp fs
-                  varEnv := (name, vfs) :: varEnv
-                  if exported then exportedVarEnv := (name, vfs) :: exportedVarEnv
-                else
-                  let resolved ← resolveRawType f.filePath tctx sp rawTy
-                  typeEnv := (name, resolved) :: typeEnv
-                  if exported then exportedTypes := (name, resolved) :: exportedTypes
-            | _ =>
-                let resolved ← resolveRawType f.filePath tctx sp rawTy
-                typeEnv := (name, resolved) :: typeEnv
-                if exported then exportedTypes := (name, resolved) :: exportedTypes
+            let resolved ← resolveRawType f.filePath tctx sp rawTy
+            typeEnv := (name, resolved) :: typeEnv
+            if exported then exportedTypes := (name, resolved) :: exportedTypes
     | .brandDecl isOpaque exported name tag shape sp =>
         checkValidIdent f.filePath name sp
         if tag.isEmpty then
@@ -443,6 +428,8 @@ end
 
 mutual
   private def collectRawShapePreds : (s : RawShape) → List String
+    | .enumUnion ss => collectRawShapeListPreds ss
+    | .flags inner => collectRawShapePreds inner
     | .opt inner => collectRawShapePreds inner
     | .list elem => collectRawShapePreds elem
     | .record fs => collectRawShapeFieldsPreds fs
@@ -453,6 +440,11 @@ mutual
     | .capRecord fs => collectRawShapeFieldsPreds fs
     | _ => []
   termination_by s => sizeOf s
+
+  private def collectRawShapeListPreds : (ss : List RawShape) → List String
+    | [] => []
+    | s :: rest => collectRawShapePreds s ++ collectRawShapeListPreds rest
+  termination_by ss => sizeOf ss
 
   private def collectRawShapeFieldsPreds : (fs : List (String × RawShape)) → List String
     | [] => []
@@ -492,11 +484,15 @@ mutual
     | .bin _ l r _                => exprWrapsBrand bName l || exprWrapsBrand bName r
     | .un _ a _                   => exprWrapsBrand bName a
     | .obj fs _                   => fieldExprsWrapsBrand bName fs
+    | .objSpread base ovs _       => exprWrapsBrand bName base || fieldExprsWrapsBrand bName ovs
     | .arrLit els _               => exprsWrapsBrand bName els
     | .prop t _ _                 => exprWrapsBrand bName t
     | .listLen t _                => exprWrapsBrand bName t
     | .listMap t _ _ _ body _     => exprWrapsBrand bName t || stmtsWrapsBrand bName body
     | .listFilter t _ _ _ body _  => exprWrapsBrand bName t || stmtsWrapsBrand bName body
+    | .listSome t _ _ _ body _    => exprWrapsBrand bName t || stmtsWrapsBrand bName body
+    | .listEvery t _ _ _ body _   => exprWrapsBrand bName t || stmtsWrapsBrand bName body
+    | .listIncludes t a _         => exprWrapsBrand bName t || exprWrapsBrand bName a
     | .listReduce t _ _ _ _ _ body init _ =>
         exprWrapsBrand bName t || exprWrapsBrand bName init || stmtsWrapsBrand bName body
     | .strStartsWith t p _        => exprWrapsBrand bName t || exprWrapsBrand bName p
@@ -682,6 +678,8 @@ mutual
   private def collectRawShapeIdents : (s : RawShape) → List String
     | .ref name             => [name]
     | .secret secretName    => [secretName]
+    | .enumUnion ss         => collectRawShapeListIdents ss
+    | .flags inner          => collectRawShapeIdents inner
     | .opt inner            => collectRawShapeIdents inner
     | .list elem            => collectRawShapeIdents elem
     | .record fs            => collectRawShapeFieldsIdents fs
@@ -692,6 +690,11 @@ mutual
     | .capRecord fs         => collectRawShapeFieldsIdents fs
     | _                     => []
   termination_by s => sizeOf s
+
+  private def collectRawShapeListIdents : (ss : List RawShape) → List String
+    | [] => []
+    | s :: rest => collectRawShapeIdents s ++ collectRawShapeListIdents rest
+  termination_by ss => sizeOf ss
 
   private def collectRawShapeFieldsIdents : (fs : List (String × RawShape)) → List String
     | [] => []
@@ -710,6 +713,7 @@ mutual
     | .bin _ l r _                         => collectRawExprIdents l ++ collectRawExprIdents r
     | .un _ a _                            => collectRawExprIdents a
     | .obj fs _                            => collectRawFieldExprsIdents fs
+    | .objSpread base ovs _                => collectRawExprIdents base ++ collectRawFieldExprsIdents ovs
     | .arrLit els _                        => collectRawExprsIdents els
     | .prop t _ _                          => collectRawExprIdents t
     | .listLen t _                         => collectRawExprIdents t
@@ -719,6 +723,13 @@ mutual
     | .listFilter t _ pTy? rTy? body _     =>
         collectRawExprIdents t ++ collectOptRawTypeIdents pTy? ++
         collectOptRawTypeIdents rTy? ++ collectRawStmtsIdents body
+    | .listSome t _ pTy? rTy? body _       =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents pTy? ++
+        collectOptRawTypeIdents rTy? ++ collectRawStmtsIdents body
+    | .listEvery t _ pTy? rTy? body _      =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents pTy? ++
+        collectOptRawTypeIdents rTy? ++ collectRawStmtsIdents body
+    | .listIncludes t a _                  => collectRawExprIdents t ++ collectRawExprIdents a
     | .listReduce t _ aTy? _ iTy? rTy? body init _ =>
         collectRawExprIdents t ++ collectOptRawTypeIdents aTy? ++
         collectOptRawTypeIdents iTy? ++ collectOptRawTypeIdents rTy? ++
@@ -988,36 +999,13 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               else tailRes.exportedCapTypes
             pure { tailRes with exportedCapTypes := expCaps }
           else
-            match unwrapRawData rawTy with
-            | .record fs =>
-                if rawTypeUsesData rawTy then
-                  checkDataImport env.fp env.hasDataImport sp
-                if hasStrLitField fs then
-                  if hasDuplicateNames (fs.map (·.1)) then
-                    elabFail env.fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
-                  let vfs ← resolveRawVariantFields env.fp env.typeResCtx sp fs
-                  let env' := { env with refVarEnv := (name, vfs) :: env.refVarEnv }
-                  let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
-                  let expVars :=
-                    if exported then (name, vfs) :: tailRes.exportedRefVars
-                    else tailRes.exportedRefVars
-                  pure { tailRes with exportedRefVars := expVars }
-                else
-                  let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
-                  let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
-                  let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
-                  let expTypes :=
-                    if exported then (name, resolved) :: tailRes.exportedRefTypes
-                    else tailRes.exportedRefTypes
-                  pure { tailRes with exportedRefTypes := expTypes }
-            | _ =>
-                let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
-                let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
-                let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
-                let expTypes :=
-                  if exported then (name, resolved) :: tailRes.exportedRefTypes
-                  else tailRes.exportedRefTypes
-                pure { tailRes with exportedRefTypes := expTypes }
+            let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
+            let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
+            let expTypes :=
+              if exported then (name, resolved) :: tailRes.exportedRefTypes
+              else tailRes.exportedRefTypes
+            pure { tailRes with exportedRefTypes := expTypes }
       | .valDecl exported name rawTy init sp => do
           checkFreshBind env ctx name sp
           checkNoEffPredRefs env.fp env.effFnNames (collectRawTypePreds rawTy) sp

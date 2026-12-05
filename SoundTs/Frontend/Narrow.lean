@@ -995,65 +995,204 @@ private def emitRefIntroOf {pol : BoundaryPolicy} {m : Mod}
   if r₁.coversRefs r₂ then []
   else emitRefIntroOpt octx sp pf d.opt r₁.base r₁.optRefs r₂.base r₂.optRefs (octx.lc.closeSmart extra t)
 
-/-- Coerce `actual` to `expected` base type (stripping outer transparent `Brand`s and widening
-    string-literal enums), returning the coerced term AND the resulting `RefBaseTy` for `expected`. -/
-private def coerceRefBase {brands : List BrandMeta} {m : Mod} :
-    {Γ : List (RTy tsPrimSig)} →
-    {actual : BaseTy} → (actualRef : RefBaseTy (projectPol brands) actual) →
-    (expected : BaseTy) → Term tsPrimSig (projectPol brands) m Γ actual.toRTy →
-    Option (RefBaseTy (projectPol brands) expected × Term tsPrimSig (projectPol brands) m Γ expected.toRTy)
-  | Γ, actual, actualRef, expected, t =>
-      if h : actual = expected then some (h ▸ actualRef, h ▸ t)
-      else match actual, actualRef, t with
-        | .strEnum ls, _, t =>
-            match expected with
-            | .str        => some (RefBaseTy.plain .str, strEnumToStringTerm ls t)
-            | .strEnum l₂ => (widenStrEnumTerm ls l₂ t).map fun t' => (RefBaseTy.plain (.strEnum l₂), t')
-            | _           => none
-        | .list opt₁ b₁, .list _ eb₁ _ _, t =>
-            match expected with
-            | .list opt₂ b₂ =>
-                match opt₁, opt₂ with
-                | false, false =>
-                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
-                      let elemInStep : Term tsPrimSig (projectPol brands) m (.list b₂.toRTy :: b₁.toRTy :: Γ) b₂.toRTy :=
-                        elemT.rename memPushUnder
-                      let step : Term tsPrimSig (projectPol brands) m Γ
-                          (.arr b₁.toRTy (.arr (.list b₂.toRTy) (.list b₂.toRTy))) :=
-                        .lam (.lam (.cons elemInStep (.var .here)))
-                      (.list false eb' [] [], .foldr step .nil t)
-                | false, true =>
-                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
-                      let elemInStep : Term tsPrimSig (projectPol brands) m
-                          (.list (optRTy true b₂.toRTy) :: b₁.toRTy :: Γ) b₂.toRTy :=
-                        elemT.rename memPushUnder
-                      let step : Term tsPrimSig (projectPol brands) m Γ
-                          (.arr b₁.toRTy (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
-                        .lam (.lam (.cons (.inl elemInStep) (.var .here)))
-                      (.list true eb' [] [], .foldr step .nil t)
-                | true, true =>
-                    (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ b₂ (.var .here)).map fun (eb', elemT) =>
-                      let elemInCase : Term tsPrimSig (projectPol brands) m
-                          (b₁.toRTy :: .list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) b₂.toRTy :=
-                        elemT.rename memSkip2
-                      let mappedElem : Term tsPrimSig (projectPol brands) m
-                          (.list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) (optRTy true b₂.toRTy) :=
-                        .caseSum (.var (.there .here)) (.inl elemInCase) (.inr (.var .here))
-                      let step : Term tsPrimSig (projectPol brands) m Γ
-                          (.arr (optRTy true b₁.toRTy) (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
-                        .lam (.lam (.cons mappedElem (.var .here)))
-                      (.list true eb' [] [], .foldr step .nil t)
-                | true, false => none
+def lookupRefVariant {pol : BoundaryPolicy} (targetTag : String) :
+    {vs : List (String × List (String × Bool × BaseTy))} → RefVariants pol vs →
+    Option (Σ fs : List (String × Bool × BaseTy), RefFields pol fs)
+  | [], .nil => none
+  | (t, fs) :: _, .cons _ rfs rest =>
+      if t == targetTag then some ⟨fs, rfs⟩
+      else lookupRefVariant targetTag rest
+
+def injectVariantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (targetTag : String) :
+    (vs : List (String × List (String × Bool × BaseTy))) →
+    (targetFs : List (String × Bool × BaseTy)) →
+    Term tsPrimSig pol m Γ (fieldsToRTy targetFs) →
+    Option (Term tsPrimSig pol m Γ (variantsToRTy vs))
+  | [], _, _ => none
+  | [(t, fs)], targetFs, payload =>
+      if t == targetTag then
+        if h : fs = targetFs then some (h ▸ payload) else none
+      else none
+  | (t, fs) :: v :: rest, targetFs, payload =>
+      if t == targetTag then
+        if h : fs = targetFs then some (.inl (h ▸ payload)) else none
+      else
+        (injectVariantTerm targetTag (v :: rest) targetFs payload).map .inr
+
+private structure ExtractedDiscPayload (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig))
+    (origFs : List (String × Bool × BaseTy)) where
+  tag         : String
+  payloadFs   : List (String × Bool × BaseTy)
+  payloadRfs  : RefFields pol payloadFs
+  payloadTerm : Term tsPrimSig pol m Γ (fieldsToRTy payloadFs)
+  hSizeLt     : sizeOf payloadFs < sizeOf origFs
+
+private def extractSingletonDiscField {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (disc : String) :
+    {fs : List (String × Bool × BaseTy)} → RefFields (projectPol brands) fs →
+    Term tsPrimSig (projectPol brands) m Γ (fieldsToRTy fs) →
+    Option (ExtractedDiscPayload (projectPol brands) m Γ fs)
+  | [], .nil, _ => none
+  | (k, opt, b) :: rest, .cons _ _ hb hOpt restRfs, recT =>
+      if k == disc then
+        match opt with
+        | false =>
+            match unwrapTransparent (brands := brands) (m := m) hb (.fst recT) with
+            | ⟨.strEnum [tag], _, _⟩ =>
+                some ⟨tag, rest, restRfs, .snd recT, by simp; omega⟩
             | _ => none
-        | .brand tag _, .brand _ innerRef _, t =>
-            if hTrans : isTransparentBrand brands tag = true then
-              coerceRefBase innerRef expected (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
+        | true => none
+      else
+        match extractSingletonDiscField disc restRfs (.snd recT) with
+        | none => none
+        | some ⟨tag, pfs, prfs, pTerm, hLt⟩ =>
+            some ⟨tag, (k, opt, b) :: pfs, .cons k opt hb hOpt prfs, .pair (.fst recT) pTerm, by simp; omega⟩
+
+private def replaceVariantRefFields {pol : BoundaryPolicy} (targetTag : String)
+    {targetFs : List (String × Bool × BaseTy)} (targetRfs : RefFields pol targetFs) :
+    ∀ {vs : List (String × List (String × Bool × BaseTy))},
+      RefVariants pol vs → RefVariants pol vs
+  | [], .nil => .nil
+  | (t, fs) :: _, .cons _ rfs rest =>
+      if t == targetTag then
+        if h : targetFs = fs then .cons t (h ▸ targetRfs) rest
+        else .cons t rfs rest
+      else
+        .cons t rfs (replaceVariantRefFields targetTag targetRfs rest)
+
+mutual
+  /-- Coerce `actual` to `expected` base type (stripping outer transparent `Brand`s, widening
+      string-literal enums, widening record fields covariantly, and injecting standalone
+      singleton-tagged records into discriminated unions), returning the coerced term AND
+      the resulting `RefBaseTy` for `expected`. -/
+  private def coerceRefBase {brands : List BrandMeta} {m : Mod} :
+      {Γ : List (RTy tsPrimSig)} →
+      {actual : BaseTy} → (actualRef : RefBaseTy (projectPol brands) actual) →
+      {expected : BaseTy} → (expectedRef : RefBaseTy (projectPol brands) expected) →
+      Term tsPrimSig (projectPol brands) m Γ actual.toRTy →
+      Option (RefBaseTy (projectPol brands) expected × Term tsPrimSig (projectPol brands) m Γ expected.toRTy)
+    | Γ, actual, actualRef, expected, expectedRef, t =>
+        if h : actual = expected then some (h ▸ actualRef, h ▸ t)
+        else match actual, actualRef, t with
+          | .strEnum ls, _, t =>
+              match expected with
+              | .str        => some (RefBaseTy.plain .str, strEnumToStringTerm ls t)
+              | .strEnum l₂ => (widenStrEnumTerm ls l₂ t).map fun t' => (RefBaseTy.plain (.strEnum l₂), t')
+              | _           => none
+          | .list opt₁ b₁, .list _ eb₁ _ _, t =>
+              match expected, expectedRef with
+              | .list opt₂ b₂, .list _ eb₂ _ _ =>
+                  match opt₁, opt₂ with
+                  | false, false =>
+                      (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
+                        let elemInStep : Term tsPrimSig (projectPol brands) m (.list b₂.toRTy :: b₁.toRTy :: Γ) b₂.toRTy :=
+                          elemT.rename memPushUnder
+                        let step : Term tsPrimSig (projectPol brands) m Γ
+                            (.arr b₁.toRTy (.arr (.list b₂.toRTy) (.list b₂.toRTy))) :=
+                          .lam (.lam (.cons elemInStep (.var .here)))
+                        (.list false eb' [] [], .foldr step .nil t)
+                  | false, true =>
+                      (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
+                        let elemInStep : Term tsPrimSig (projectPol brands) m
+                            (.list (optRTy true b₂.toRTy) :: b₁.toRTy :: Γ) b₂.toRTy :=
+                          elemT.rename memPushUnder
+                        let step : Term tsPrimSig (projectPol brands) m Γ
+                            (.arr b₁.toRTy (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
+                          .lam (.lam (.cons (.inl elemInStep) (.var .here)))
+                        (.list true eb' [] [], .foldr step .nil t)
+                  | true, true =>
+                      (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
+                        let elemInCase : Term tsPrimSig (projectPol brands) m
+                            (b₁.toRTy :: .list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) b₂.toRTy :=
+                          elemT.rename memSkip2
+                        let mappedElem : Term tsPrimSig (projectPol brands) m
+                            (.list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) (optRTy true b₂.toRTy) :=
+                          .caseSum (.var (.there .here)) (.inl elemInCase) (.inr (.var .here))
+                        let step : Term tsPrimSig (projectPol brands) m Γ
+                            (.arr (optRTy true b₁.toRTy) (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
+                          .lam (.lam (.cons mappedElem (.var .here)))
+                        (.list true eb' [] [], .foldr step .nil t)
+                  | true, false => none
+              | _, _ => none
+          | .record fs₁, .record rfs₁ _, t =>
+              match expected, expectedRef with
+              | .record _, .record rfs₂ _ =>
+                  (coerceRefFields (Γ := fieldsToRTy fs₁ :: Γ) rfs₁ rfs₂ (.var .here)).map fun (rfs', bodyT) =>
+                    (.record rfs' [], termLetIn t bodyT)
+              | .union disc vs, .union _ rvs _ =>
+                  match extractSingletonDiscField (brands := brands) (m := m) (Γ := fieldsToRTy fs₁ :: Γ) disc rfs₁ (.var .here) with
+                  | none => none
+                  | some ⟨tag, pfs, prfs, pTerm, hSzLt⟩ =>
+                      match lookupRefVariant tag rvs with
+                      | none => none
+                      | some ⟨expFs, expRfs⟩ =>
+                          have : sizeOf pfs < sizeOf (BaseTy.record fs₁) := by simp; omega
+                          match coerceRefFields (Γ := fieldsToRTy fs₁ :: Γ) prfs expRfs pTerm with
+                          | none => none
+                          | some (coercedRfs, coercedPayloadT) =>
+                              match injectVariantTerm tag vs expFs coercedPayloadT with
+                              | none => none
+                              | some injT =>
+                                  let resRvs := replaceVariantRefFields tag coercedRfs rvs
+                                  some (.union disc resRvs [], termLetIn t injT)
+              | _, _ => none
+          | .brand tag _, .brand _ innerRef _, t =>
+              if hTrans : isTransparentBrand brands tag = true then
+                coerceRefBase innerRef expectedRef (.unwrap tag (canElim_of_isTransparent brands tag m hTrans) t)
+              else none
+          | _, _, _ => none
+  termination_by _ actual _ _ _ _ => (sizeOf actual, 0)
+
+  private def coerceRefOpt {brands : List BrandMeta} {m : Mod}
+      {Γ : List (RTy tsPrimSig)}
+      (opt₁ : Bool) {b₁ : BaseTy} (rb₁ : RefBaseTy (projectPol brands) b₁)
+      (o₁ : List (PredRef (projectPol brands) (optRTy opt₁ b₁.toRTy)))
+      (opt₂ : Bool) {b₂ : BaseTy} (rb₂ : RefBaseTy (projectPol brands) b₂)
+      (t : Term tsPrimSig (projectPol brands) m Γ (optRTy opt₁ b₁.toRTy)) :
+      Option (RefBaseTy (projectPol brands) b₂ ×
+              List (PredRef (projectPol brands) (optRTy opt₂ b₂.toRTy)) ×
+              Term tsPrimSig (projectPol brands) m Γ (optRTy opt₂ b₂.toRTy)) :=
+    match opt₁, opt₂ with
+    | false, false =>
+        if h : b₁ = b₂ then some (h ▸ rb₁, h ▸ o₁, h ▸ t)
+        else (coerceRefBase rb₁ rb₂ t).map fun (rb', t') => (rb', [], t')
+    | false, true =>
+        (coerceRefBase rb₁ rb₂ t).map fun (rb', t') => (rb', [], .inl t')
+    | true, true =>
+        if h : b₁ = b₂ then some (h ▸ rb₁, h ▸ o₁, h ▸ t)
+        else (coerceRefBase (Γ := b₁.toRTy :: Γ) rb₁ rb₂ (.var .here)).map fun (rb', bodyT) =>
+          (rb', [], .caseSum t (.inl bodyT) (.inr (.var .here)))
+    | true, false => none
+  termination_by (sizeOf b₁, 1)
+
+  private def coerceRefFields {brands : List BrandMeta} {m : Mod}
+      {Γ : List (RTy tsPrimSig)} :
+      {fs₁ : List (String × Bool × BaseTy)} → RefFields (projectPol brands) fs₁ →
+      {fs₂ : List (String × Bool × BaseTy)} → RefFields (projectPol brands) fs₂ →
+      Term tsPrimSig (projectPol brands) m Γ (fieldsToRTy fs₁) →
+      Option (RefFields (projectPol brands) fs₂ × Term tsPrimSig (projectPol brands) m Γ (fieldsToRTy fs₂))
+    | [], .nil, fs₂, rfs₂, _ =>
+        match fs₂, rfs₂ with
+        | [], .nil => some (.nil, .lit .unit)
+        | _ :: _, .cons _ _ _ _ _ => none
+    | (k₁, opt₁, b₁) :: _, .cons _ _ hb₁ o₁ tl₁, fs₂, rfs₂, t =>
+        match fs₂, rfs₂ with
+        | [], .nil => none
+        | (k₂, opt₂, b₂) :: _, .cons _ _ hb₂ _ tl₂ =>
+            if k₁ == k₂ then
+              match coerceRefOpt opt₁ hb₁ o₁ opt₂ hb₂ (.fst t),
+                    coerceRefFields tl₁ tl₂ (.snd t) with
+              | some (hb', o', headT), some (tl', tailT) =>
+                  some (.cons k₂ opt₂ hb' o' tl', .pair headT tailT)
+              | _, _ => none
             else none
-        | _, _, _ => none
-termination_by _ actual _ _ _ => sizeOf actual
+  termination_by fs₁ _ _ _ _ => (sizeOf fs₁, 2)
+end
 
 /-- Single audited `RefTerm` coercion funnel (`subtyping_orthogonal`):
-    allows transparent `Brand` unwrapping, `strEnum` widening, and `T → T | undefined` widening,
+    allows transparent `Brand` unwrapping, `strEnum` widening, record field widening,
+    standalone tagged record → union variant injection, and `T → T | undefined` widening,
     preserving all existing `rt.obls` and emitting Refinement Intro `CallObl`s for every predicate
     required by `expected` that is not already guaranteed by `actual`. -/
 def coerceRefTerm {brands : List BrandMeta} {m : Mod}
@@ -1066,14 +1205,14 @@ def coerceRefTerm {brands : List BrandMeta} {m : Mod}
     (sp : Span := {}) :
     Option (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys expected) :=
   match actual, expected, rt with
-  | ⟨⟨false, _⟩, ⟨arb, _⟩⟩, ⟨⟨false, eb⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
-      (coerceRefBase arb eb t).map fun (rb', t') =>
+  | ⟨⟨false, _⟩, ⟨arb, _⟩⟩, ⟨⟨false, _⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
+      (coerceRefBase arb erb t).map fun (rb', t') =>
         let newObs :=
           if rb'.coversRefs erb && eopt.isEmpty then []
           else emitRefIntroOpt octx sp pf false rb' [] erb eopt (octx.lc.closeSmart extra t')
         ⟨t', obls ++ newObs⟩
   | ⟨⟨false, _⟩, ⟨arb, _⟩⟩, ⟨⟨true, eb⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
-      (coerceRefBase arb eb t).map fun (rb', t') =>
+      (coerceRefBase arb erb t).map fun (rb', t') =>
         let baseObs :=
           if rb'.coversRefs erb then []
           else emitRefIntroBase octx sp pf rb' erb (octx.lc.closeSmart extra t')
@@ -1089,7 +1228,12 @@ def coerceRefTerm {brands : List BrandMeta} {m : Mod}
         let aopt' : List (PredRef (projectPol brands) (optRTy true eb.toRTy)) := h ▸ aopt
         let newObs := emitRefIntroOf octx pf (d := ⟨true, eb⟩) ⟨arb', aopt'⟩ ⟨erb, eopt⟩ t' sp
         some ⟨t', obls ++ newObs⟩
-      else none
+      else
+        (coerceRefBase (Γ := ab.toRTy :: (extra ++ Γ_mod)) arb erb (.var .here)).map fun (rb', bodyT) =>
+          let optT : Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) (optRTy true eb.toRTy) :=
+            .caseSum t (.inl bodyT) (.inr (.var .here))
+          let newObs := emitRefIntroOf octx pf (d := ⟨true, eb⟩) ⟨rb', []⟩ ⟨erb, eopt⟩ optT sp
+          ⟨optT, obls ++ newObs⟩
   | ⟨⟨true, _⟩, _⟩, ⟨⟨false, _⟩, _⟩, _ => none
 
 /-- Monadic wrapper around `coerceRefTerm` raising `E_TYPE_MISMATCH` on incompatible shapes. -/
@@ -1118,31 +1262,6 @@ def projectRefField {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
   | (k, opt, b) :: _, .cons _ _ hb hOpt rest, e =>
       if k == target then some ⟨⟨⟨opt, b⟩, ⟨hb, hOpt⟩⟩, .fst e⟩
       else projectRefField target rest (.snd e)
-
-def lookupRefVariant {pol : BoundaryPolicy} (targetTag : String) :
-    {vs : List (String × List (String × Bool × BaseTy))} → RefVariants pol vs →
-    Option (Σ fs : List (String × Bool × BaseTy), RefFields pol fs)
-  | [], .nil => none
-  | (t, fs) :: _, .cons _ rfs rest =>
-      if t == targetTag then some ⟨fs, rfs⟩
-      else lookupRefVariant targetTag rest
-
-def injectVariantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
-    (targetTag : String) :
-    (vs : List (String × List (String × Bool × BaseTy))) →
-    (targetFs : List (String × Bool × BaseTy)) →
-    Term tsPrimSig pol m Γ (fieldsToRTy targetFs) →
-    Option (Term tsPrimSig pol m Γ (variantsToRTy vs))
-  | [], _, _ => none
-  | [(t, fs)], targetFs, payload =>
-      if t == targetTag then
-        if h : fs = targetFs then some (h ▸ payload) else none
-      else none
-  | (t, fs) :: v :: rest, targetFs, payload =>
-      if t == targetTag then
-        if h : fs = targetFs then some (.inl (h ▸ payload)) else none
-      else
-        (injectVariantTerm targetTag (v :: rest) targetFs payload).map .inr
 
 def readDiscriminantTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
     (vs : List (String × List (String × Bool × BaseTy))) →
@@ -1547,11 +1666,15 @@ mutual
     | .bin _ l r _ => exprWeight l + exprWeight r
     | .un _ a _ => exprWeight a
     | .obj fs _ => fieldExprsWeight fs
+    | .objSpread base ovs _ => exprWeight base + fieldExprsWeight ovs
     | .arrLit es _ => exprsWeight es
     | .prop t _ _ => exprWeight t
     | .listLen t _ => exprWeight t
     | .listMap t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
     | .listFilter t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
+    | .listSome t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
+    | .listEvery t _ _ _ body _ => exprWeight t + 1 + stmtsWeight body
+    | .listIncludes t a _ => exprWeight t + exprWeight a
     | .listReduce t _ _ _ _ _ body init _ => exprWeight t + exprWeight init + 1 + stmtsWeight body
     | .strStartsWith t p _ => exprWeight t + exprWeight p
     | .ite c t e _ => exprWeight c + exprWeight t + exprWeight e
@@ -1818,6 +1941,193 @@ def finishAndBranch {brands : List BrandMeta} {m : Mod}
         Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
       let elsRt ← elabEls pfEls ctxEls
       pure ⟨.caseSum bundleT thnRt.term elsRt.term, condObs ++ thnRt.obls ++ elsRt.obls⟩
+
+def mergeSynthBranches {pol : BoundaryPolicy} {m : Mod} {Γ₁ Γ₂ impTys : List (RTy tsPrimSig)}
+    (fp : String) (sp : Span)
+    (r₁ : Σ τ : RefDataTy pol, RefTerm pol m Γ₁ impTys τ)
+    (r₂ : Σ τ : RefDataTy pol, RefTerm pol m Γ₂ impTys τ) :
+    ElabM (Σ τ : RefDataTy pol,
+      Term tsPrimSig pol m Γ₁ τ.erased.toRTy ×
+      Term tsPrimSig pol m Γ₂ τ.erased.toRTy ×
+      List (CallObl pol impTys)) :=
+  let ⟨τ₁, rt₁⟩ := r₁
+  let ⟨τ₂, rt₂⟩ := r₂
+  if hEq : τ₁.erased = τ₂.erased then
+    let r₂' : RefOf pol τ₁.erased := hEq ▸ τ₂.ref
+    let t₂' : Term tsPrimSig pol m Γ₂ τ₁.erased.toRTy := hEq ▸ rt₂.term
+    let refJoin : RefOf pol τ₁.erased :=
+      if r₂'.coversRefs τ₁.ref then τ₁.ref
+      else if τ₁.ref.coversRefs r₂' then r₂'
+      else (RefDataTy.plain τ₁.erased).ref
+    pure ⟨⟨τ₁.erased, refJoin⟩, rt₁.term, t₂', rt₁.obls ++ rt₂.obls⟩
+  else
+    elabFail fp "E_ITE_NEEDS_TYPE"
+      s!"Ternary expression arms have incompatible types '{τ₁.erased.pretty}' and '{τ₂.erased.pretty}' and require an expected type." sp
+
+def elabSingleNarrowBranchSynth {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)}
+    (env : ElabEnv brands)
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx (projectPol brands) (extra ++ Γ_mod)) (cond : RawExpr) (sp : Span)
+    (elabCond : ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys (RefDataTy.plain (.plain .bool))))
+    (elabThn : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ))
+    (elabEls : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
+    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
+  match findUndefNarrow ctx cond with
+  | some ⟨vName, base, baseRef, isEqUndef, mem⟩ =>
+      let scrutC := octx.lc.closeSmart extra (.var mem)
+      let pfVal := pf.append (.assumeInl scrutC .nil)
+      let pfUndef := pf.append (.assumeInr scrutC .nil)
+      let ctxVal : Ctx (projectPol brands) ((base.toRTy :: extra) ++ Γ_mod) :=
+        Ctx.cons vName (.val ⟨.plain base, ⟨baseRef, []⟩⟩) ctx
+      let ctxUndef : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
+        Ctx.cons "<undef>" (.val (RefDataTy.plain (.plain .bool))) ctx
+      if isEqUndef then
+        let elsR ← elabEls pfVal ctxVal
+        let thnR ← elabThn pfUndef ctxUndef
+        let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
+        pure ⟨τ, ⟨.caseSum (.var mem) elsT thnT, obs⟩⟩
+      else
+        let thnR ← elabThn pfVal ctxVal
+        let elsR ← elabEls pfUndef ctxUndef
+        let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
+        pure ⟨τ, ⟨.caseSum (.var mem) thnT elsT, obs⟩⟩
+  | none =>
+      match findDiscNarrow (brands := brands) (m := m) ctx cond with
+      | some ⟨vName, disc, tag, isEq, origBase, origRef,
+              ⟨targetFs, targetRefFs, remVs, remRefVs, hRemNe, splitTerm⟩⟩ =>
+          let splitC := octx.lc.closeSmart extra splitTerm
+          let pfHit := pf.append (.assumeInl splitC .nil)
+          let pfMiss := pf.append (.assumeInr splitC .nil)
+          let ctxHit : Ctx (projectPol brands) ((fieldsToRTy targetFs :: extra) ++ Γ_mod) :=
+            Ctx.cons vName (.narrowedSingle disc tag targetRefFs origBase origRef) ctx
+          let ctxMiss : Ctx (projectPol brands) ((variantsToRTy remVs :: extra) ++ Γ_mod) :=
+            match remVs, remRefVs, hRemNe with
+            | [], _, hNe => False.elim (hNe rfl)
+            | [(otherTag, _)], .cons _ otherRefFs .nil, _ =>
+                Ctx.cons vName (.narrowedSingle disc otherTag otherRefFs origBase origRef) ctx
+            | _ :: _ :: _, rvs, _ =>
+                Ctx.cons vName (.narrowedSub disc rvs origBase origRef) ctx
+          if isEq then
+            let thnR ← elabThn pfHit ctxHit
+            let elsR ← elabEls pfMiss ctxMiss
+            let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
+            pure ⟨τ, ⟨.caseSum splitTerm thnT elsT, obs⟩⟩
+          else
+            let thnR ← elabThn pfMiss ctxMiss
+            let elsR ← elabEls pfHit ctxHit
+            let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
+            pure ⟨τ, ⟨.caseSum splitTerm elsT thnT, obs⟩⟩
+      | none =>
+          match findStrEnumNarrow (brands := brands) (m := m) ctx cond with
+          | some ⟨vName, lit, isEq, origBase, origRef, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
+              let splitC := octx.lc.closeSmart extra splitTerm
+              let pfHit := pf.append (.assumeInl splitC .nil)
+              let pfMiss := pf.append (.assumeInr splitC .nil)
+              let ctxHit : Ctx (projectPol brands) ((.base .unit :: extra) ++ Γ_mod) :=
+                Ctx.cons vName (.narrowedStrLit lit origBase origRef) ctx
+              let ctxMiss : Ctx (projectPol brands) ((strEnumToRTy remLits :: extra) ++ Γ_mod) :=
+                match remLits, hRemNe with
+                | [], hNe => False.elim (hNe rfl)
+                | [otherLit], _ =>
+                    Ctx.cons vName (.narrowedStrLit otherLit origBase origRef) ctx
+                | l₁ :: l₂ :: rest, _ =>
+                    Ctx.cons vName (.narrowedStrEnum (l₁ :: l₂ :: rest) origBase origRef) ctx
+              if isEq then
+                let thnR ← elabThn pfHit ctxHit
+                let elsR ← elabEls pfMiss ctxMiss
+                let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
+                pure ⟨τ, ⟨.caseSum splitTerm thnT elsT, obs⟩⟩
+              else
+                let thnR ← elabThn pfMiss ctxMiss
+                let elsR ← elabEls pfHit ctxHit
+                let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
+                pure ⟨τ, ⟨.caseSum splitTerm elsT thnT, obs⟩⟩
+          | none =>
+              let condRt ← elabCond
+              let condC := octx.lc.closeSmart extra condRt.term
+              let (ctxThn, ctxEls) := match findPredNarrow env ctx cond with
+                | some ⟨vName, true, _, pr⟩  => (ctx.refineVar vName pr, ctx)
+                | some ⟨vName, false, _, pr⟩ => (ctx, ctx.refineVar vName pr)
+                | none                       => (ctx, ctx)
+              let thnR ← elabThn (pf.append (.assumeTrue condC .nil)) ctxThn
+              let elsR ← elabEls (pf.append (.assumeFalse condC .nil)) ctxEls
+              let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
+              pure ⟨τ, ⟨.ite condRt.term thnT elsT, condRt.obls ++ obs⟩⟩
+
+private def unpackAndBundleSynth {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod : List (RTy tsPrimSig)}
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod) :
+    (remBindings : List (String × CtxEntry (projectPol brands))) →
+    {extraBase : List (RTy tsPrimSig)} →
+    PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
+      ((bundleRTy remBindings :: extraBase) ++ impTys) →
+    Ctx (projectPol brands) ((bundleRTy remBindings :: extraBase) ++ Γ_mod) →
+    (∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) →
+    ElabM (Σ τ : RefDataTy (projectPol brands),
+      RefTerm (projectPol brands) m ((bundleRTy remBindings :: extraBase) ++ Γ_mod) impTys τ)
+  | [], _, pfCur, ctxCur, k => k pfCur ctxCur
+  | (vName, entry) :: rest, extraBase, pfCur, ctxCur, k => do
+      let pf1 := pfCur.append (.bindLet (.fst (.var .here)) .nil)
+      let ctx1 : Ctx (projectPol brands) ((entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
+        Ctx.cons vName entry ctxCur
+      let pf2 := pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
+      let ctx2 : Ctx (projectPol brands) ((bundleRTy rest :: entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
+        Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
+      let ⟨τ, innerRt⟩ ←
+        unpackAndBundleSynth (extraBase := entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase)
+          octx rest pf2 ctx2 k
+      pure ⟨τ, ⟨termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRt.term), innerRt.obls⟩⟩
+
+def finishAndBranchSynth {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)}
+    (fp : String) (sp : Span)
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx (projectPol brands) (extra ++ Γ_mod))
+    (andRes : AndRes (projectPol brands) m (extra ++ Γ_mod))
+    (condObs : List (CallObl (projectPol brands) impTys))
+    (elabThn : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ))
+    (elabEls : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
+    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
+  match andRes with
+  | .plain condT refs =>
+      let condC := octx.lc.closeSmart extra condT
+      let thnR ← elabThn (pf.append (.assumeTrue condC .nil)) (applyRefinedVars ctx refs)
+      let elsR ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
+      let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches fp sp thnR elsR
+      pure ⟨τ, ⟨.ite condT thnT elsT, condObs ++ obs⟩⟩
+  | .narrow bindings refs bundleT =>
+      let bundleC := octx.lc.closeSmart extra bundleT
+      let pfThn0 := match bundleT with
+        | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
+        | _      => pf.append (.assumeInl bundleC .nil)
+      let ctxThn0 : Ctx (projectPol brands) ((bundleRTy bindings :: extra) ++ Γ_mod) :=
+        Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
+      let thnR ← unpackAndBundleSynth octx bindings pfThn0 ctxThn0 fun pf' ctx' =>
+        elabThn pf' (applyRefinedVars ctx' refs)
+      let pfEls := pf.append (.assumeInr bundleC .nil)
+      let ctxEls : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
+        Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
+      let elsR ← elabEls pfEls ctxEls
+      let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches fp sp thnR elsR
+      pure ⟨τ, ⟨.caseSum bundleT thnT elsT, condObs ++ obs⟩⟩
 
 /-! ## 6. Algebraic Effect Context, Renamings, `EffTermRes`, & Branch Narrowing Helpers -/
 

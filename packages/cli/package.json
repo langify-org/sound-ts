@@ -21,6 +21,10 @@
     "./baseline": {
       "types": "./dist/baseline.d.ts",
       "default": "./dist/baseline.js"
+    },
+    "./eslint": {
+      "types": "./dist/eslint-config.d.ts",
+      "default": "./dist/eslint-config.js"
     }
   },
   "bin": {

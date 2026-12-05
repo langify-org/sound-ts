@@ -733,6 +733,55 @@ export const Shape = Object.freeze({
     return registerShape<Lits[number]>({ kind: "enum", lits: set });
   },
 
+  literal<const S extends string>(lit: S): Shape<S> {
+    if (typeof lit !== "string" || lit.length === 0 || !lit.isWellFormed()) {
+      throw new TypeError("Shape.literal: requires a non-empty well-formed string literal.");
+    }
+    return registerShape<S>({ kind: "enum", lits: new Set([lit]) });
+  },
+
+  enumUnion<
+    const Shapes extends readonly [Shape<string>, Shape<string>, ...Shape<string>[]],
+  >(...shapes: Shapes): Shape<InferShape<Shapes[number]>> {
+    if (shapes.length < 2) {
+      throw new TypeError("Shape.enumUnion: requires at least 2 enum or literal Shape arguments.");
+    }
+    const merged = new Set<string>();
+    for (let i = 0; i < shapes.length; i++) {
+      const node = getShapeNode(shapes[i], `Shape.enumUnion[${i}]`);
+      if (node.kind !== "enum") {
+        throw new TypeError(
+          `Shape.enumUnion: argument ${i} must be an enum or literal Shape (not '${node.kind}').`,
+        );
+      }
+      for (const lit of node.lits) {
+        merged.add(lit);
+      }
+    }
+    const sorted = [...merged].sort();
+    return registerShape<InferShape<Shapes[number]>>({ kind: "enum", lits: new Set(sorted) });
+  },
+
+  flags<E extends string>(enumShape: Shape<E>): Shape<{ readonly [K in E]: boolean }> {
+    const node = getShapeNode(enumShape, "Shape.flags");
+    if (node.kind !== "enum") {
+      throw new TypeError(
+        `Shape.flags: expected an enum or literal Shape (not '${node.kind}').`,
+      );
+    }
+    const entries: [string, ShapeNode][] = [];
+    for (const key of [...node.lits].sort()) {
+      if (key === "__proto__") {
+        throw new TypeError("Shape.flags: '__proto__' field is forbidden.");
+      }
+      entries.push([key, { kind: "bool" }]);
+    }
+    return registerShape<{ readonly [K in E]: boolean }>({
+      kind: "record",
+      fields: Object.freeze(entries),
+    });
+  },
+
   opt<T>(inner: Shape<T>): Shape<T | undefined> {
     const innerNode = getShapeNode(inner, "Shape.opt");
     if (unwrapRefinedNode(innerNode).kind === "opt") {

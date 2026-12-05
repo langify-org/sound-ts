@@ -288,6 +288,25 @@ private def checkEffImportVal (fp : String) (hasEffImport : Bool) (sp : Span) : 
   else pure ()
 
 mutual
+  private def stmtHasReturn : RawStmt → Bool
+    | .ret _ _ | .retYield _ _ => true
+    | .ifStmt _ t e _ => stmtsHasReturn t || stmtsHasReturn e
+    | .switchStmt _ cs _ => switchCasesHasReturn cs
+    | _ => false
+  termination_by s => sizeOf s
+
+  private def stmtsHasReturn : List RawStmt → Bool
+    | [] => false
+    | s :: rest => stmtHasReturn s || stmtsHasReturn rest
+  termination_by ss => sizeOf ss
+
+  private def switchCasesHasReturn : List RawSwitchCase → Bool
+    | [] => false
+    | ⟨_, ss, _⟩ :: rest => stmtsHasReturn ss || switchCasesHasReturn rest
+  termination_by cs => sizeOf cs
+end
+
+mutual
   def elabEffExpr {brands : List BrandMeta}
       {impTys Γ_mod loc effΓ : List (RTy tsPrimSig)}
       {allowedCaps allowedRes : List String}
@@ -512,7 +531,9 @@ mutual
   termination_by raw => (sizeOf raw, 0)
 
   /-- Unified statement-block elaborator for both `Eff.do(function* () { ... })` (`inDo := true`)
-      and effectful function / `Eff.bind` / `Eff.bracket` blocks (`inDo := false`). -/
+      and effectful function / `Eff.bind` / `Eff.bracket` blocks (`inDo := false`).
+      When `unitMode := true` (inside a fallthrough unit-valued `if` join point in `Eff.do`),
+      reaching `[]` emits `Eff.pure({})` and `return` statements are rejected. -/
   def elabEffStmts {brands : List BrandMeta}
       {impTys Γ_mod loc effΓ : List (RTy tsPrimSig)}
       {allowedCaps allowedRes : List String}
@@ -525,16 +546,22 @@ mutual
       (ctx : Ctx (projectPol brands) ((loc ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod))
       (effVars : EffVarCtx (projectPol brands) effΓ)
       (expected? : Option (RefDataTy (projectPol brands)))
-      (stmts : List RawStmt) (spFallback : Span) :
+      (stmts : List RawStmt) (spFallback : Span) (unitMode : Bool := false) :
       ElabM (EffTermRes (projectPol brands) env.modName
         (loc ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes) :=
     match stmts with
     | [] =>
-        elabFail env.fp "E_MISSING_RETURN"
-          (if inDo then "Control path reaches end of 'Eff.do' block without returning."
-           else "Control path reaches end of effectful function without returning.") spFallback
-    | [.ret expr _] =>
-        if inDo then do
+        if inDo && unitMode then
+          pure (mkPureEffRes (RefDataTy.plain (.plain (.record []))) ⟨.lit .unit, []⟩)
+        else
+          elabFail env.fp "E_MISSING_RETURN"
+            (if inDo then "Control path reaches end of 'Eff.do' block without returning."
+             else "Control path reaches end of effectful function without returning.") spFallback
+    | [.ret expr sp] =>
+        if unitMode then
+          elabFail env.fp "E_TRAILING_STMT"
+            "Cannot return from inside a fallthrough 'if' block when statements follow the 'if'." sp
+        else if inDo then do
           match expected? with
           | some exp =>
               let rt ← checkExpr env octx pf ctx exp expr
@@ -545,7 +572,10 @@ mutual
         else
           elabEffExpr env capScope octx pf ctx effVars expected? expr
     | [.retYield effExpr sp] =>
-        if inDo then
+        if unitMode then
+          elabFail env.fp "E_TRAILING_STMT"
+            "Cannot return from inside a fallthrough 'if' block when statements follow the 'if'." sp
+        else if inDo then
           elabEffExpr env capScope octx pf ctx effVars expected? effExpr
         else
           elabFail env.fp "E_EFF_UNSUPPORTED_STMT"
@@ -576,7 +606,7 @@ mutual
           match ty? with
           | none =>
               let ctx' := Ctx.insertParam loc name effRes.retTy ctx
-              let kRes ← elabEffStmts true env capScope octx' pf' ctx' effVars expected? rest sp
+              let kRes ← elabEffStmts true env capScope octx' pf' ctx' effVars expected? rest sp unitMode
               let kLam : Term tsPrimSig (projectPol brands) env.modName
                   ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
                   (.arr a.toRTy (.tvar "Eff")) :=
@@ -598,7 +628,7 @@ mutual
               let ctxRaw := Ctx.insertParam loc "<yield-raw>" effRes.retTy ctx
               let ctxNext : Ctx (projectPol brands) (((annTy.erased.toRTy :: loc) ++ octx'.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
                 .cons name (.val annTy) ctxRaw
-              let kRes ← elabEffStmts true (loc := annTy.erased.toRTy :: loc) env capScope octx' pfNext ctxNext effVars expected? rest sp
+              let kRes ← elabEffStmts true (loc := annTy.erased.toRTy :: loc) env capScope octx' pfNext ctxNext effVars expected? rest sp unitMode
               let rhsLift := liftPureTermToEff extra' effΓ kRes.slots coercedRt.term
               let letWrapped := termLetIn rhsLift kRes.term
               let kLam : Term tsPrimSig (projectPol brands) env.modName
@@ -612,7 +642,7 @@ mutual
             "'yield*' is only allowed inside 'Eff.do(function* () { ... })'." sp
         else
           let effRes ← elabEffExpr env capScope octx pf ctx effVars none effExpr
-          let kRes ← elabEffStmts true env capScope octx pf ctx effVars expected? rest sp
+          let kRes ← elabEffStmts true env capScope octx pf ctx effVars expected? rest sp unitMode
           let kLam : Term tsPrimSig (projectPol brands) env.modName
               ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
               (.arr effRes.retTy.erased.toRTy (.tvar "Eff")) :=
@@ -632,7 +662,7 @@ mutual
                       s!"Effect binding '{name}' must have an 'Eff<...>' type annotation." sp
             | none => pure none
           let rhsRes ← elabEffExpr env capScope octx pf ctx effVars annRet? init
-          let bodyRes ← elabEffStmts inDo env capScope octx pf ctx (.cons name rhsRes.retTy effVars) expected? rest sp
+          let bodyRes ← elabEffStmts inDo env capScope octx pf ctx (.cons name rhsRes.retTy effVars) expected? rest sp unitMode
           let extra := loc ++ octx.paramTys.map DataTy.toRTy
           let rhsW := rhsRes.weakenSlotsRight bodyRes.slots
           let bodyW := bodyRes.weakenSlotsLeft rhsRes.slots
@@ -651,7 +681,7 @@ mutual
           let pfNext := pf.append (.bindLet rhsC .nil)
           let ctxNext : Ctx (projectPol brands) (((τ.erased.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
             .cons name (.val τ) ctx
-          let bodyRes ← elabEffStmts inDo (loc := τ.erased.toRTy :: loc) env capScope octx pfNext ctxNext effVars expected? rest sp
+          let bodyRes ← elabEffStmts inDo (loc := τ.erased.toRTy :: loc) env capScope octx pfNext ctxNext effVars expected? rest sp unitMode
           let rhsLift := liftPureTermToEff extra effΓ bodyRes.slots rhsRt.term
           pure {
             retTy         := bodyRes.retTy
@@ -661,10 +691,34 @@ mutual
             obls          := rhsRt.obls ++ bodyRes.obls
           }
     | .ifStmt cond thn els sp :: rest => do
-        let ⟨elsStmts, _hEls, _hWEls⟩ ← splitIfElseStmts env.fp cond thn els rest sp
-        elabCondBranchEff env octx pf ctx cond sp
-          (fun pf' ctx' => elabEffStmts inDo env capScope octx pf' ctx' effVars expected? thn sp)
-          (fun pf' ctx' => elabEffStmts inDo env capScope octx pf' ctx' effVars expected? elsStmts sp)
+        if inDo && unitMode then
+          let branchRes ← elabCondBranchEff env octx pf ctx cond sp
+            (fun pf' ctx' => elabEffStmts true env capScope octx pf' ctx' effVars none thn sp true)
+            (fun pf' ctx' => elabEffStmts true env capScope octx pf' ctx' effVars none els sp true)
+          if rest.isEmpty then
+            pure branchRes
+          else
+            let kRes ← elabEffStmts true env capScope octx pf ctx effVars none rest sp true
+            let kLam : Term tsPrimSig (projectPol brands) env.modName
+                ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
+                (.arr branchRes.retTy.erased.toRTy (.tvar "Eff")) :=
+              .lam (kRes.term.rename Mem.there)
+            pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+        else if inDo && !rest.isEmpty && !stmtsHasReturn thn && !stmtsHasReturn els then
+          let branchRes ← elabCondBranchEff env octx pf ctx cond sp
+            (fun pf' ctx' => elabEffStmts true env capScope octx pf' ctx' effVars none thn sp true)
+            (fun pf' ctx' => elabEffStmts true env capScope octx pf' ctx' effVars none els sp true)
+          let kRes ← elabEffStmts true env capScope octx pf ctx effVars expected? rest sp false
+          let kLam : Term tsPrimSig (projectPol brands) env.modName
+              ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
+              (.arr branchRes.retTy.erased.toRTy (.tvar "Eff")) :=
+            .lam (kRes.term.rename Mem.there)
+          pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+        else
+          let ⟨elsStmts, _hEls, _hWEls⟩ ← splitIfElseStmts env.fp cond thn els rest sp
+          elabCondBranchEff env octx pf ctx cond sp
+            (fun pf' ctx' => elabEffStmts inDo env capScope octx pf' ctx' effVars expected? thn sp unitMode)
+            (fun pf' ctx' => elabEffStmts inDo env capScope octx pf' ctx' effVars expected? elsStmts sp unitMode)
     | .switchStmt scrut cases sp :: rest =>
         let toExtra := fun loc' : List (RTy tsPrimSig) => loc' ++ octx.paramTys.map DataTy.toRTy
         elabSwitchStmt toExtra (fun _ _ => rfl)
@@ -683,7 +737,7 @@ mutual
           })
           (fun pf' ctx' body hLt _ sp' =>
             have : sizeOf body < 1 + (1 + sizeOf scrut + sizeOf cases + sizeOf sp) + sizeOf rest := by omega
-            elabEffStmts inDo env capScope octx pf' ctx' effVars expected? body sp')
+            elabEffStmts inDo env capScope octx pf' ctx' effVars expected? body sp' unitMode)
   termination_by (sizeOf stmts, 1)
 end
 

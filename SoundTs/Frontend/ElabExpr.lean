@@ -75,6 +75,105 @@ private def memPushUnderLocal {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} 
   | _, .here    => .there .here
   | _, .there x => .there (.there x)
 
+private def memPushUnderTwo {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
+    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: c :: a :: Γ)
+  | _, .here    => .there (.there .here)
+  | _, .there x => .there (.there (.there x))
+
+private def mkQuantifierTerm {pol : BoundaryPolicy} {m : Mod}
+    {Γ : List (RTy tsPrimSig)} {elemRTy : RTy tsPrimSig}
+    (isSome : Bool)
+    (xsTerm : Term tsPrimSig pol m Γ (.list elemRTy))
+    (predInParam : Term tsPrimSig pol m (elemRTy :: Γ) .bool) :
+    Term tsPrimSig pol m Γ .bool :=
+  let predInStep := predInParam.rename memPushUnderTwo
+  let stepBody :=
+    if isSome then Term.ite (.var .here) (.litBool true) predInStep
+    else Term.ite (.var .here) predInStep (.litBool false)
+  let stepCps := Term.lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
+  Term.app (.foldr stepCps (.lam (.var .here)) xsTerm) (.litBool (!isSome))
+
+private def lookupRefFieldTy {pol : BoundaryPolicy} (target : String) :
+    {fs : List (String × Bool × BaseTy)} → RefFields pol fs → Option (RefDataTy pol)
+  | [], .nil => none
+  | (k, opt, b) :: _, .cons _ _ hb hOpt rest =>
+      if k == target then some ⟨⟨opt, b⟩, ⟨hb, hOpt⟩⟩ else lookupRefFieldTy target rest
+
+private def needsCheckedForField (baseTy : DataTy) : RawExpr → Bool
+  | .undefLit _ => true
+  | .arrLit [] _ => true
+  | .strLit _ _ => match baseTy.base with | .strEnum _ => true | _ => false
+  | .obj _ _ => match baseTy.base with | .union _ _ => true | _ => false
+  | .ite _ _ _ _ => baseTy.opt || match baseTy.base with | .strEnum _ | .union _ _ => true | _ => false
+  | _ => false
+
+private def asPlainRecord? {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    {b : BaseTy} → RefBaseTy pol b → Term tsPrimSig pol m Γ b.toRTy →
+    Option (Σ fs : List (String × Bool × BaseTy), RefFields pol fs × Term tsPrimSig pol m Γ (fieldsToRTy fs))
+  | .record fs, .record rfs _, t => some ⟨fs, rfs, t⟩
+  | .str, _, _ | .big, _, _ | .bool, _, _ | .strEnum _, _, _
+  | .list _ _, _, _ | .union _ _, _, _ | .brand _ _, _, _ => none
+
+private def assembleSynthSpreadFields {pol : BoundaryPolicy} {m : Mod}
+    {Γ : List (RTy tsPrimSig)} {recRTy : RTy tsPrimSig}
+    (ovMap : List (String × Σ τ : RefDataTy pol, Term tsPrimSig pol m Γ τ.erased.toRTy)) :
+    {baseFs : List (String × Bool × BaseTy)} → RefFields pol baseFs →
+    Term tsPrimSig pol m (recRTy :: Γ) (fieldsToRTy baseFs) →
+    (Σ resFs : List (String × Bool × BaseTy),
+      RefFields pol resFs × Term tsPrimSig pol m (recRTy :: Γ) (fieldsToRTy resFs))
+  | [], .nil, _ => ⟨[], .nil, .lit .unit⟩
+  | (k, opt, b) :: _, .cons _ _ hb hOpt restRfs, curRec =>
+      let ⟨tailFs, tailRfs, tailT⟩ := assembleSynthSpreadFields ovMap restRfs (.snd curRec)
+      match lookupAssoc ovMap k with
+      | some ⟨ovTy, ovT⟩ =>
+          ⟨(k, ovTy.erased.opt, ovTy.erased.base) :: tailFs,
+           .cons k ovTy.erased.opt ovTy.base ovTy.optRefs tailRfs,
+           .pair (ovT.rename .there) tailT⟩
+      | none =>
+          ⟨(k, opt, b) :: tailFs,
+           .cons k opt hb hOpt tailRfs,
+           .pair (.fst curRec) tailT⟩
+
+private def assembleCheckedSpreadFields {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)} {recRTy : RTy tsPrimSig}
+    (fp : String) (sp : Span)
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pfNext : PathFrame tsPrimSig (projectPol brands) m
+      (octx.paramTys.map DataTy.toRTy ++ impTys) ((recRTy :: extra) ++ impTys))
+    (ovMap : List (String × Σ τ : RefDataTy (projectPol brands),
+      Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) τ.erased.toRTy)) :
+    {baseFs : List (String × Bool × BaseTy)} → RefFields (projectPol brands) baseFs →
+    {expFs : List (String × Bool × BaseTy)} → RefFields (projectPol brands) expFs →
+    Term tsPrimSig (projectPol brands) m ((recRTy :: extra) ++ Γ_mod) (fieldsToRTy baseFs) →
+    ElabM (Term tsPrimSig (projectPol brands) m ((recRTy :: extra) ++ Γ_mod) (fieldsToRTy expFs) ×
+      List (CallObl (projectPol brands) impTys))
+  | [], .nil, expFs, expRfs, _ =>
+      match expFs, expRfs with
+      | [], .nil => pure (.lit .unit, [])
+      | _ :: _, .cons _ _ _ _ _ => elabFail fp "E_FIELD_MISMATCH" "Record spread field count mismatch." sp
+  | (bk, bOpt, bBase) :: _, .cons _ _ bHb bHOpt bRest, expFs, expRfs, curRec =>
+      match expFs, expRfs with
+      | [], .nil => elabFail fp "E_FIELD_MISMATCH" "Record spread field count mismatch." sp
+      | (ek, eOpt, eBase) :: _, .cons _ _ eHb eHOpt eRest => do
+          if bk != ek then
+            elabFail fp "E_FIELD_MISMATCH" s!"Record spread field '{bk}' does not match expected '{ek}'." sp
+          let (tailT, tailObs) ← assembleCheckedSpreadFields fp sp octx pfNext ovMap bRest eRest (.snd curRec)
+          let expFieldTy : RefDataTy (projectPol brands) := ⟨⟨eOpt, eBase⟩, ⟨eHb, eHOpt⟩⟩
+          match lookupAssoc ovMap ek with
+          | some ⟨ovTy, ovT⟩ =>
+              if hEq : ovTy.erased = expFieldTy.erased then
+                let headT : Term tsPrimSig (projectPol brands) m ((recRTy :: extra) ++ Γ_mod) expFieldTy.erased.toRTy :=
+                  (hEq ▸ ovT).rename .there
+                pure (.pair headT tailT, tailObs)
+              else
+                elabFail fp "E_TYPE_MISMATCH"
+                  s!"Spread override for '.{ek}' has type '{ovTy.erased.pretty}', expected '{expFieldTy.erased.pretty}'." sp
+          | none =>
+              let projRt : RefTerm (projectPol brands) m ((recRTy :: extra) ++ Γ_mod) impTys
+                  ⟨⟨bOpt, bBase⟩, ⟨bHb, bHOpt⟩⟩ := ⟨.fst curRec, []⟩
+              let coerced ← coerceRefTermM fp sp octx pfNext projRt expFieldTy
+              pure (.pair coerced.term tailT, coerced.obls ++ tailObs)
+
 private def memInsertCpsK {τB τA : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
     ∀ {σ}, Mem (sig := tsPrimSig) σ (τB :: τA :: Γ) →
       Mem (sig := tsPrimSig) σ (τB :: .arr τB τB :: τA :: Γ)
@@ -121,8 +220,10 @@ local macro "elab_dec" : tactic =>
       | exact lex3_of_eq_eq_lt (by omega)
       | (try simp only [exprWeight, exprsWeight, fieldExprsWeight, stmtsWeight, stmtWeight, switchCasesWeight,
            RawExpr.bin.sizeOf_spec, RawExpr.un.sizeOf_spec, RawExpr.obj.sizeOf_spec,
-           RawExpr.arrLit.sizeOf_spec, RawExpr.prop.sizeOf_spec, RawExpr.listLen.sizeOf_spec,
-           RawExpr.listMap.sizeOf_spec, RawExpr.listFilter.sizeOf_spec, RawExpr.listReduce.sizeOf_spec,
+           RawExpr.objSpread.sizeOf_spec, RawExpr.arrLit.sizeOf_spec, RawExpr.prop.sizeOf_spec,
+           RawExpr.listLen.sizeOf_spec, RawExpr.listMap.sizeOf_spec, RawExpr.listFilter.sizeOf_spec,
+           RawExpr.listSome.sizeOf_spec, RawExpr.listEvery.sizeOf_spec, RawExpr.listIncludes.sizeOf_spec,
+           RawExpr.listReduce.sizeOf_spec,
            RawExpr.strStartsWith.sizeOf_spec, RawExpr.ite.sizeOf_spec, RawExpr.call.sizeOf_spec,
            RawExpr.wrap.sizeOf_spec, RawExpr.unwrap.sizeOf_spec,
            RawStmt.constDecl.sizeOf_spec, RawStmt.ifStmt.sizeOf_spec, RawStmt.switchStmt.sizeOf_spec,
@@ -418,7 +519,7 @@ def elabSwitchStmt {brands : List BrandMeta}
       let bodyRes ← go (.var "<switch-scrut>" sp) rfl (cur := τ.erased.toRTy :: idx) pfNext ctxNext sw.items
       pure (wrapLet rhsRt bodyRes)
 
-set_option maxHeartbeats 600000 in
+set_option maxHeartbeats 1000000 in
 mutual
   def synthExpr {brands : List BrandMeta}
       {impTys Γ_mod extra : List (RTy tsPrimSig)}
@@ -523,6 +624,24 @@ mutual
         have : fieldExprsWeight sorted ≤ fieldExprsWeight fs := by rw [hW]; exact Nat.le_refl _
         let (⟨fields, rfs, t⟩, obs) ← synthRecordFields env octx pf ctx sorted
         pure ⟨⟨.plain (.record fields), ⟨.record rfs [], []⟩⟩, ⟨t, obs⟩⟩
+    | .objSpread base overrides sp => do
+        let ⟨baseTy, baseRt⟩ ← synthExpr env octx pf ctx base
+        match baseTy, baseRt with
+        | ⟨⟨true, b⟩, _⟩, _ =>
+            elabFail env.fp "E_SPREAD_UNSUPPORTED"
+              s!"Cannot spread optional type '{b.pretty} | undefined'; only plain non-optional records can be spread." sp
+        | ⟨⟨false, other⟩, ⟨rb, _⟩⟩, ⟨baseT, baseObs⟩ =>
+            match asPlainRecord? rb baseT with
+            | some ⟨baseFs, baseRfs, recT⟩ =>
+                let ⟨sortedOvs, hSz, hW⟩ ← checkValidRawFields env.fp overrides sp
+                have : sizeOf sortedOvs < 1 + sizeOf base + sizeOf overrides + sizeOf sp := by rw [hSz]; omega
+                have : fieldExprsWeight sortedOvs ≤ exprWeight base + fieldExprsWeight overrides := by rw [hW]; omega
+                let (ovMap, ovObs) ← elabSpreadOverrides false env octx pf ctx baseRfs sortedOvs sp
+                let ⟨resFs, resRfs, bodyT⟩ := assembleSynthSpreadFields (recRTy := fieldsToRTy baseFs) ovMap baseRfs (.var .here)
+                pure ⟨⟨.plain (.record resFs), ⟨.record resRfs [], []⟩⟩, ⟨termLetIn recT bodyT, baseObs ++ ovObs⟩⟩
+            | none =>
+                elabFail env.fp "E_SPREAD_UNSUPPORTED"
+                  s!"Object spread is only allowed on plain records, not '{other.pretty}' (Brand, Opaque, Secret, union, and list spreads are forbidden)." sp
     | .arrLit elems sp =>
         match elems with
         | [] =>
@@ -598,6 +717,94 @@ mutual
             | ⟨other, _, _⟩ =>
                 elabFail env.fp "E_TYPE_MISMATCH"
                   s!"'.filter' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+    | .listSome target pName pTy? retTy? body sp => do
+        let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
+        match xsTy, xsRt with
+        | ⟨⟨true, b⟩, _⟩, _ =>
+            elabFail env.fp "E_NULLABLE_DEREF"
+              s!"Cannot call '.some' on optional '{b.pretty} | undefined' before narrowing." sp
+        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
+            match unwrapTransparent rb t with
+            | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
+                checkFreshBind env ctx pName sp
+                let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
+                checkOptionalAnn env itemTy pTy? s!"'.some' parameter '{pName}'" sp
+                checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.some' return type" sp
+                withCallbackParam octx pf ctx pName itemTy fun sc => do
+                  let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
+                  pure ⟨RefDataTy.plain (.plain .bool),
+                        ⟨mkQuantifierTerm true xsTerm (sc.toHead predRt.term), obs ++ predRt.obls⟩⟩
+            | ⟨other, _, _⟩ =>
+                elabFail env.fp "E_TYPE_MISMATCH"
+                  s!"'.some' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+    | .listEvery target pName pTy? retTy? body sp => do
+        let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
+        match xsTy, xsRt with
+        | ⟨⟨true, b⟩, _⟩, _ =>
+            elabFail env.fp "E_NULLABLE_DEREF"
+              s!"Cannot call '.every' on optional '{b.pretty} | undefined' before narrowing." sp
+        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
+            match unwrapTransparent rb t with
+            | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
+                checkFreshBind env ctx pName sp
+                let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
+                checkOptionalAnn env itemTy pTy? s!"'.every' parameter '{pName}'" sp
+                checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.every' return type" sp
+                withCallbackParam octx pf ctx pName itemTy fun sc => do
+                  let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
+                  pure ⟨RefDataTy.plain (.plain .bool),
+                        ⟨mkQuantifierTerm false xsTerm (sc.toHead predRt.term), obs ++ predRt.obls⟩⟩
+            | ⟨other, _, _⟩ =>
+                elabFail env.fp "E_TYPE_MISMATCH"
+                  s!"'.every' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+    | .listIncludes target arg sp => do
+        let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
+        match xsTy, xsRt with
+        | ⟨⟨true, b⟩, _⟩, _ =>
+            elabFail env.fp "E_NULLABLE_DEREF"
+              s!"Cannot call '.includes' on optional '{b.pretty} | undefined' before narrowing." sp
+        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
+            let primErr := "'.includes' is only supported on lists of immutable primitives (string, bigint, boolean, string-literal enum, or transparent Brand over them) to preserve Lean ≡ V8 equality semantics."
+            match unwrapTransparent rb t with
+            | ⟨.list true _, _, _⟩ =>
+                elabFail env.fp "E_TYPE_MISMATCH" primErr sp
+            | ⟨.list false elemBase, .list _ elemRb _ _, xsTerm⟩ =>
+                let elemRTy := elemBase.toRTy
+                let itemVar : Term tsPrimSig (projectPol brands) env.modName
+                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
+                  .var (.there (.there .here))
+                let valVar : Term tsPrimSig (projectPol brands) env.modName
+                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
+                  .var (.there (.there (.there .here)))
+                let eqTerm? : Option (Term tsPrimSig (projectPol brands) env.modName
+                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool) :=
+                  match unwrapTransparent (brands := brands) (m := env.modName) elemRb itemVar,
+                        unwrapTransparent (brands := brands) (m := env.modName) elemRb valVar with
+                  | ⟨.str, _, iT⟩, ⟨.str, _, vT⟩ => some (.pred2 .strEq iT vT)
+                  | ⟨.big, _, iT⟩, ⟨.big, _, vT⟩ => some (.pred2 .bigEq iT vT)
+                  | ⟨.bool, _, iT⟩, ⟨.bool, _, vT⟩ =>
+                      some (.ite iT vT (.ite vT (.litBool false) (.litBool true)))
+                  | ⟨.strEnum lits, _, iT⟩, ⟨.strEnum lits₂, _, vT⟩ =>
+                      some (.pred2 .strEq (strEnumToStringTerm lits iT) (strEnumToStringTerm lits₂ vT))
+                  | _, _ => none
+                match eqTerm? with
+                | none => elabFail env.fp "E_TYPE_MISMATCH" primErr sp
+                | some eqTerm =>
+                    let valRt ← checkExpr env octx pf ctx (RefDataTy.plain (.plain elemBase)) arg
+                    let stepBody : Term tsPrimSig (projectPol brands) env.modName
+                        (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool :=
+                      .ite (.var .here) (.litBool true) eqTerm
+                    let stepCps : Term tsPrimSig (projectPol brands) env.modName
+                        (elemRTy :: (extra ++ Γ_mod))
+                        (.arr elemRTy (.arr (.arr .bool .bool) (.arr .bool .bool))) :=
+                      .lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
+                    let foldRes : Term tsPrimSig (projectPol brands) env.modName
+                        (elemRTy :: (extra ++ Γ_mod)) .bool :=
+                      .app (.foldr stepCps (.lam (.var .here)) (xsTerm.rename .there)) (.litBool false)
+                    pure ⟨RefDataTy.plain (.plain .bool), ⟨termLetIn valRt.term foldRes, obs ++ valRt.obls⟩⟩
+            | ⟨other, _, _⟩ =>
+                elabFail env.fp "E_TYPE_MISMATCH"
+                  s!"'.includes' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
     | .listReduce target accName accTy? itemName itemTy? retTy? body init sp =>
         elabListReduce env octx pf ctx none target accName accTy? itemName itemTy? retTy? body init sp
     | .prop target field sp => do
@@ -658,9 +865,26 @@ mutual
                     elabFail env.fp "E_NOT_RECORD" s!"Cannot read property '.{field}' on 'string'." sp
               | ⟨other, _, _⟩ =>
                   elabFail env.fp "E_NOT_RECORD" s!"Cannot read property '.{field}' on '{other.pretty}'." sp
-    | .ite _ _ _ sp =>
-        elabFail env.fp "E_ITE_NEEDS_TYPE"
-          "Ternary expression requires an expected type (return, typed const, argument, or typed field)." sp
+    | .ite c t e sp =>
+        have := rawExpr_sizeOf_pos c
+        have := rawExpr_sizeOf_pos t
+        have := rawExpr_sizeOf_pos e
+        match c with
+        | .bin "&&" l r spAnd => do
+            let ⟨es, hSz, hW⟩ := flattenAndPair l r spAnd
+            have : sizeOf es - es.length < 1 + (1 + sizeOf "&&" + sizeOf l + sizeOf r + sizeOf spAnd) + sizeOf t + sizeOf e + sizeOf sp := by
+              simp only [RawExpr.bin.sizeOf_spec] at hSz; omega
+            have : exprsWeight es ≤ exprWeight l + exprWeight r + exprWeight t + exprWeight e := by
+              simp only [exprWeight] at hW; omega
+            let (andRes, condObs) ← elabAndBundle env octx pf ctx es
+            finishAndBranchSynth env.fp sp octx pf ctx andRes condObs
+              (fun pf' ctx' => synthExpr env octx pf' ctx' t)
+              (fun pf' ctx' => synthExpr env octx pf' ctx' e)
+        | c' =>
+            elabSingleNarrowBranchSynth env octx pf ctx c' sp
+              (checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) c')
+              (fun pf' ctx' => synthExpr env octx pf' ctx' t)
+              (fun pf' ctx' => synthExpr env octx pf' ctx' e)
     | .call fnName args sp =>
         match ctx.lookup fnName with
         | some ⟨.fn sig paramRefs retRef, mem⟩ => do
@@ -1136,6 +1360,46 @@ mutual
   termination_by rawFs => (fieldExprsWeight rawFs, sizeOf rawFs, 0)
   decreasing_by elab_dec
 
+  private def elabSpreadOverrides {brands : List BrandMeta}
+      {impTys Γ_mod extra : List (RTy tsPrimSig)}
+      (isChecked : Bool)
+      (env : ElabEnv brands)
+      (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+      (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+      (ctx : Ctx (projectPol brands) (extra ++ Γ_mod))
+      {targetFs : List (String × Bool × BaseTy)} (targetRfs : RefFields (projectPol brands) targetFs) :
+      (ovs : List (String × RawExpr)) → Span →
+      ElabM (List (String × Σ τ : RefDataTy (projectPol brands),
+        Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod) τ.erased.toRTy) ×
+        List (CallObl (projectPol brands) impTys))
+    | [], _ => pure ([], [])
+    | (k, rawE) :: rest, sp => do
+        let some fieldTy := lookupRefFieldTy k targetRfs
+          | elabFail env.fp "E_UNKNOWN_FIELD"
+              s!"Cannot override unknown field '.{k}' in record spread (not in '{(BaseTy.record targetFs).pretty}')." sp
+        let ⟨ovTy, ovRt⟩ : Σ τ : RefDataTy (projectPol brands),
+            RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys τ ←
+          if isChecked then do
+            let rt ← checkExpr env octx pf ctx fieldTy rawE
+            pure ⟨fieldTy, rt⟩
+          else
+            let plainFieldTy := RefDataTy.plain fieldTy.erased
+            if needsCheckedForField fieldTy.erased rawE then do
+              let rt ← checkExpr env octx pf ctx plainFieldTy rawE
+              pure ⟨plainFieldTy, rt⟩
+            else do
+              let ⟨sTy, sRt⟩ ← synthExpr env octx pf ctx rawE
+              if sTy.erased == fieldTy.erased then
+                pure ⟨sTy, sRt⟩
+              else
+                let cRt ← coerceRefTermM env.fp (rawSpan rawE) octx pf sRt plainFieldTy
+                pure ⟨plainFieldTy, cRt⟩
+        let (restMap, restObs) ← elabSpreadOverrides isChecked env octx pf ctx targetRfs rest sp
+        pure ((k, ⟨ovTy, ovRt.term⟩) :: restMap, ovRt.obls ++ restObs)
+  termination_by ovs _ => (fieldExprsWeight ovs, sizeOf ovs, 0)
+  decreasing_by elab_dec
+
   def checkExpr {brands : List BrandMeta}
       {impTys Γ_mod extra : List (RTy tsPrimSig)}
       (env : ElabEnv brands)
@@ -1213,6 +1477,41 @@ mutual
               let rawUnion : RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys
                   ⟨.plain (.union disc variants), ⟨.union disc expRvs [], []⟩⟩ := ⟨unionT, obs⟩
               coerceRefTermM env.fp sp octx pf rawUnion expected
+        | _ => fallback
+    | .objSpread base overrides sp => do
+        match expected with
+        | ⟨⟨_, .record expFs⟩, ⟨.record expRfs _, _⟩⟩ =>
+            let ⟨baseTy, baseRt⟩ ← synthExpr env octx pf ctx base
+            match baseTy, baseRt with
+            | ⟨⟨true, b⟩, _⟩, _ =>
+                elabFail env.fp "E_SPREAD_UNSUPPORTED"
+                  s!"Cannot spread optional type '{b.pretty} | undefined'; only plain non-optional records can be spread." sp
+            | ⟨⟨false, other⟩, ⟨rb, _⟩⟩, ⟨baseT, baseObs⟩ =>
+                match asPlainRecord? rb baseT with
+                | some ⟨baseFs, baseRfs, recT⟩ =>
+                    let ⟨sortedOvs, hSz, hW⟩ ← checkValidRawFields env.fp overrides sp
+                    for (k, _) in sortedOvs do
+                      if (lookupRefFieldTy k baseRfs).isNone then
+                        elabFail env.fp "E_UNKNOWN_FIELD"
+                          s!"Cannot override unknown field '.{k}' in record spread (not in '{(BaseTy.record baseFs).pretty}')." sp
+                    if baseFs.map (·.1) != expFs.map (·.1) then
+                      elabFail env.fp "E_FIELD_MISMATCH"
+                        s!"Record spread keys [{String.intercalate ", " (baseFs.map (·.1))}] do not match expected [{String.intercalate ", " (expFs.map (·.1))}]." sp
+                    else
+                      have : sizeOf sortedOvs < 1 + sizeOf base + sizeOf overrides + sizeOf sp := by rw [hSz]; omega
+                      have : fieldExprsWeight sortedOvs ≤ exprWeight base + fieldExprsWeight overrides := by rw [hW]; omega
+                      let (ovMap, ovObs) ← elabSpreadOverrides true env octx pf ctx expRfs sortedOvs sp
+                      let baseC := octx.lc.closeSmart extra recT
+                      let pfNext := pf.append (.bindLet baseC .nil)
+                      let (bodyT, projObs) ← assembleCheckedSpreadFields (recRTy := fieldsToRTy baseFs)
+                        env.fp sp octx pfNext ovMap baseRfs expRfs (.var .here)
+                      let rawRec : RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys
+                          ⟨.plain (.record expFs), ⟨.record expRfs [], []⟩⟩ :=
+                        ⟨termLetIn recT bodyT, baseObs ++ ovObs ++ projObs⟩
+                      coerceRefTermM env.fp sp octx pf rawRec expected
+                | none =>
+                    elabFail env.fp "E_SPREAD_UNSUPPORTED"
+                      s!"Object spread is only allowed on plain records, not '{other.pretty}' (Brand, Opaque, Secret, union, and list spreads are forbidden)." sp
         | _ => fallback
     | .arrLit elems sp => do
         match expected with

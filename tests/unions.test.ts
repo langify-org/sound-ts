@@ -636,26 +636,29 @@ export function f(k: string): Res {
       "E_INVALID_DISCRIMINANT",
     );
 
-    // Bare string literal type outside union / standalone variant alias
+    // Singleton string literal mismatch is rejected
     assertRejectedCode(
       {
         "bad.sound.ts": `
 export type Lit = "ok";
+export function f(): Lit {
+  return "err";
+}
 `,
       },
-      "E_STRLIT_OUTSIDE_UNION",
+      "E_UNKNOWN_VARIANT",
     );
 
     assertRejectedCode(
       {
         "bad.sound.ts": `
 export type OnlyOk = { readonly kind: "ok"; readonly value: bigint };
-export function f(x: OnlyOk): bigint {
-  return 1n;
+export function f(): OnlyOk {
+  return { kind: "err", value: 1n };
 }
 `,
       },
-      "E_STRLIT_OUTSIDE_UNION",
+      "E_UNKNOWN_VARIANT",
     );
 
     // Shape.union rejections: < 2 variants, non-record variant, shadowed discriminant, Secret(Shape.union)
