@@ -1,15 +1,9 @@
 name: Release SoundTS Kernels & Packages
 
-# Blueprint release workflow building native Lean 4 `sound-ts-kernel` binaries into
-# platform-specific npm packages (`@sound-ts/kernel-{linux-x64,darwin-arm64,win32-x64}`)
-# resolved automatically by `@sound-ts/cli` (`findKernelBin()`).
-#
-# Each platform package ships:
-#   - `package.json` with exact matching `version`, `os`, `cpu`, `files`, and `exports`
-#   - `bin/sound-ts-kernel` (or `bin/sound-ts-kernel.exe` on win32)
-#
-# Note: `lakefile.toml` currently references `residual-verification`; ensure the
-# Lean dependency is reachable in CI (vendored or git URL) before enabling tag publishes.
+# Builds, audits, packages, smoke-tests, and publishes native Lean 4 `sound-ts-kernel`
+# platform packages (`@sound-ts/kernel-{linux-x64,linux-arm64,darwin-arm64,win32-x64}`)
+# using `scripts/package-kernel.mjs` as the single source of truth, then publishes
+# `sound-ts` followed by `@sound-ts/cli`.
 
 on:
   push:
@@ -28,8 +22,11 @@ permissions:
 
 jobs:
   build-kernels:
-    name: Build kernel (${{ matrix.target }})
+    name: Build & Package Kernel (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: sound-ts
     strategy:
       fail-fast: false
       matrix:
@@ -37,37 +34,78 @@ jobs:
           - target: linux-x64
             runner: ubuntu-latest
             pkg_name: "@sound-ts/kernel-linux-x64"
-            npm_os: linux
-            npm_cpu: x64
+            bin_name: sound-ts-kernel
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            pkg_name: "@sound-ts/kernel-linux-arm64"
             bin_name: sound-ts-kernel
           - target: darwin-arm64
-            runner: macos-14
+            runner: macos-15
             pkg_name: "@sound-ts/kernel-darwin-arm64"
-            npm_os: darwin
-            npm_cpu: arm64
             bin_name: sound-ts-kernel
           - target: win32-x64
             runner: windows-latest
             pkg_name: "@sound-ts/kernel-win32-x64"
-            npm_os: win32
-            npm_cpu: x64
             bin_name: sound-ts-kernel.exe
 
     steps:
-      - name: Checkout repository
+      - name: Checkout sound-ts
         uses: actions/checkout@v4
+        with:
+          path: sound-ts
 
-      - name: Setup Node.js
+      - name: Checkout sibling residual-verification
+        uses: actions/checkout@v4
+        with:
+          repository: langify-org/residual-verification
+          path: residual-verification
+          token: ${{ secrets.RESIDUAL_VERIFICATION_TOKEN || github.token }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.9.0"
+
+      - name: Setup Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: "22.12.0"
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+          cache-dependency-path: sound-ts/pnpm-lock.yaml
+
+      - name: Verify release tag matches package versions
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          node --input-type=module << 'EOF'
+          import fs from "node:fs";
+          const tag = process.env.GITHUB_REF_NAME;
+          const cliVer = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8")).version;
+          const rtVer = JSON.parse(fs.readFileSync("packages/sound-ts/package.json", "utf8")).version;
+          if (cliVer !== rtVer) {
+            throw new Error(`Version drift: sound-ts (${rtVer}) !== @sound-ts/cli (${cliVer})`);
+          }
+          if (tag !== `v${cliVer}`) {
+            throw new Error(`Tag ${tag} does not match package version v${cliVer}`);
+          }
+          console.log(`Release tag ${tag} matches sound-ts@${rtVer} and @sound-ts/cli@${cliVer}`);
+          EOF
 
       - name: Install Lean 4 via elan
         shell: bash
         run: |
           TOOLCHAIN="$(tr -d '\r\n' < lean-toolchain)"
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -o elan-init.ps1
+            powershell -ExecutionPolicy Bypass -File elan-init.ps1 -y --default-toolchain "$TOOLCHAIN"
+            rm -f elan-init.ps1
+            printf '%s\n' "${USERPROFILE}\\.elan\\bin" >> "$GITHUB_PATH"
+          else
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Build and audit sound-ts-kernel
         shell: bash
@@ -76,54 +114,56 @@ jobs:
           lake build sound-ts-kernel
           lake env lean --run scripts/audit_model.lean
 
-      - name: Smoke test kernel version protocol
+      - name: Package and verify ${{ matrix.pkg_name }} via scripts/package-kernel.mjs
         shell: bash
         run: |
-          BIN=".lake/build/bin/${{ matrix.bin_name }}"
-          OUT="$(printf '%s' '{"kind":"version"}' | "$BIN")"
-          echo "Kernel version response: $OUT"
-          node -e '
-            const res = JSON.parse(process.argv[1]);
-            if (typeof res.version !== "string" || res.schemaVersion !== 1) {
-              throw new Error("Unexpected kernel version payload: " + process.argv[1]);
-            }
-          ' "$OUT"
+          node scripts/package-kernel.mjs \
+            --binary ".lake/build/bin/${{ matrix.bin_name }}" \
+            --target "${{ matrix.target }}" \
+            --out-dir "dist-kernels/${{ matrix.target }}" \
+            --verify
 
-      - name: Assemble ${{ matrix.pkg_name }} package
+      - name: Build JS packages and pack tarballs
         shell: bash
         run: |
-          VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/cli/package.json", "utf8")).version')"
-          STAGE="dist-kernels/${{ matrix.target }}"
-          mkdir -p "$STAGE/bin"
-          cp ".lake/build/bin/${{ matrix.bin_name }}" "$STAGE/bin/${{ matrix.bin_name }}"
-          chmod +x "$STAGE/bin/${{ matrix.bin_name }}" || true
-          cp LICENSE "$STAGE/LICENSE"
-          node -e '
-            const fs = require("node:fs");
-            const [stage, name, version, os, cpu, binName] = process.argv.slice(1);
-            const pkg = {
-              name,
-              version,
-              description: `Prebuilt Lean 4 sound-ts-kernel binary for ${os}-${cpu}`,
-              license: "MIT",
-              os: [os],
-              cpu: [cpu],
-              files: [`bin/${binName}`, "LICENSE"],
-              exports: {
-                "./package.json": "./package.json",
-                [`./bin/${binName}`]: `./bin/${binName}`,
-              },
-            };
-            fs.writeFileSync(`${stage}/package.json`, JSON.stringify(pkg, null, 2) + "\n", "utf8");
-          ' "$STAGE" "${{ matrix.pkg_name }}" "$VERSION" "${{ matrix.npm_os }}" "${{ matrix.npm_cpu }}" "${{ matrix.bin_name }}"
+          pnpm install --frozen-lockfile
+          pnpm run build
+          mkdir -p dist-tarballs
+          TARBALL_DIR="$(node --input-type=module -e 'import path from "node:path"; console.log(path.resolve("dist-tarballs"));')"
+          npm pack "dist-kernels/${{ matrix.target }}" --pack-destination "$TARBALL_DIR"
+          pnpm --filter sound-ts pack --pack-destination "$TARBALL_DIR"
+          pnpm --filter @sound-ts/cli pack --pack-destination "$TARBALL_DIR"
 
-      - name: Upload packaged kernel artifact
+      - name: Smoke-test installed tarballs in fresh isolated temp directory
+        shell: bash
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          mkdir -p "$SMOKE_DIR/tarballs" "$SMOKE_DIR/examples/order-flow"
+          cp dist-tarballs/*.tgz "$SMOKE_DIR/tarballs/"
+          cp examples/order-flow/*.ts "$SMOKE_DIR/examples/order-flow/"
+          (
+            cd "$SMOKE_DIR"
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund ./tarballs/*.tgz
+            unset SOUND_TS_KERNEL
+            npx --no-install sound-ts --version
+            npx --no-install sound-ts check examples/order-flow --check-outer-imports
+          )
+
+      - name: Upload packaged kernel directory artifact
         uses: actions/upload-artifact@v4
         with:
           name: kernel-${{ matrix.target }}
-          path: dist-kernels/${{ matrix.target }}
+          path: sound-ts/dist-kernels/${{ matrix.target }}
 
-      - name: Publish ${{ matrix.pkg_name }} (or pack dry-run)
+      - name: Upload packaged kernel tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-tarball-${{ matrix.target }}
+          path: sound-ts/dist-tarballs/sound-ts-kernel-*.tgz
+
+      - name: Publish ${{ matrix.pkg_name }} (or skip on dry-run)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -132,25 +172,26 @@ jobs:
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
             npm publish "$STAGE" --access public --provenance
           else
-            npm pack "$STAGE"
+            echo "Dry-run complete for ${{ matrix.pkg_name }} (tarball packed and smoke-tested)."
           fi
 
   build-and-publish-js:
-    name: Build & publish sound-ts + @sound-ts/cli
+    name: Build & Publish sound-ts + @sound-ts/cli
     needs: build-kernels
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout sound-ts
         uses: actions/checkout@v4
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: "22.12.0"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
+          cache: pnpm
 
       - name: Download linux-x64 kernel artifact for verification
         uses: actions/download-artifact@v4
@@ -158,7 +199,7 @@ jobs:
           name: kernel-linux-x64
           path: dist-kernels/linux-x64
 
-      - name: Install, build single ESM dist/, and run TypeScript test suite
+      - name: Install, build single ESM dist/, and run full TypeScript test suite
         shell: bash
         env:
           SOUND_TS_KERNEL: ${{ github.workspace }}/dist-kernels/linux-x64/bin/sound-ts-kernel
@@ -166,8 +207,10 @@ jobs:
           chmod +x "$SOUND_TS_KERNEL"
           pnpm install --frozen-lockfile
           pnpm run test:ts
+          node packages/cli/dist/cli.js check packages/cli/src --check-outer-imports
+          node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports
 
-      - name: Publish sound-ts and @sound-ts/cli (or pack dry-run)
+      - name: Publish sound-ts then @sound-ts/cli (or pack dry-run)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -176,6 +219,7 @@ jobs:
             pnpm --filter sound-ts publish --access public --provenance --no-git-checks
             pnpm --filter @sound-ts/cli publish --access public --provenance --no-git-checks
           else
-            pnpm --filter sound-ts pack
-            pnpm --filter @sound-ts/cli pack
+            mkdir -p dist-tarballs
+            pnpm --filter sound-ts pack --pack-destination "$(pwd)/dist-tarballs"
+            pnpm --filter @sound-ts/cli pack --pack-destination "$(pwd)/dist-tarballs"
           fi
