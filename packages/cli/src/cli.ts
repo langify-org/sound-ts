@@ -7,6 +7,41 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { Eff } from "sound-ts";
+import {
+  CLI_USAGE_TEXT,
+  CliCheckOutcomeShape,
+  CliCommandShape,
+  CliDiagnosticShape,
+  FormatShape,
+  IoAckShape,
+  IoChannelShape,
+  NonEmptyTargetsShape,
+  TargetFilesShape,
+  countCollectedFiles,
+  exitCodeEns,
+  exitCodeFor,
+  firstTarget,
+  formatDiagnostic,
+  formatDiagnostics,
+  formatErrorLine,
+  isExitCode,
+  isNonEmptyTargets,
+  runCli,
+  type CliCaps,
+  type CliCheckOutcome,
+  type CliCommand,
+  type CliDiagnostic,
+  type CliOutcomeKind,
+  type ExitCode,
+  type IoChannel,
+  type IoMsg,
+  type KernelReq,
+  type NonEmptyTargets,
+  type OutputFormat,
+  type TargetFiles,
+} from "./cli.sound.ts";
 import {
   snapshotFiles,
   snapshotSource,
@@ -17,7 +52,46 @@ import {
   type TsSpan,
 } from "./snapshot.ts";
 
-export type { TsCstNode, TsFileSnapshot, TsParseError, TsProjectSnapshot, TsSpan };
+export {
+  CLI_USAGE_TEXT,
+  CliCheckOutcomeShape,
+  CliCommandShape,
+  CliDiagnosticShape,
+  FormatShape,
+  IoAckShape,
+  IoChannelShape,
+  NonEmptyTargetsShape,
+  TargetFilesShape,
+  countCollectedFiles,
+  exitCodeEns,
+  exitCodeFor,
+  firstTarget,
+  formatDiagnostic,
+  formatDiagnostics,
+  formatErrorLine,
+  isExitCode,
+  isNonEmptyTargets,
+  runCli,
+};
+export type {
+  CliCaps,
+  CliCheckOutcome,
+  CliCommand,
+  CliDiagnostic,
+  CliOutcomeKind,
+  ExitCode,
+  IoChannel,
+  IoMsg,
+  KernelReq,
+  NonEmptyTargets,
+  OutputFormat,
+  TargetFiles,
+  TsCstNode,
+  TsFileSnapshot,
+  TsParseError,
+  TsProjectSnapshot,
+  TsSpan,
+};
 
 export interface Diagnostic {
   readonly filePath: string;
@@ -347,40 +421,148 @@ export function checkSources(
   return runKernelCheck(snapshotSources(files), kernelBin);
 }
 
-function main(argv: readonly string[]): number {
-  const cmd = argv[0];
-  if (!cmd || cmd === "-h" || cmd === "--help") {
-    console.log("Usage: sound-ts check <dir-or-file...> [--json]");
-    return 0;
+export const CLI_COMMANDS = {
+  check: {
+    summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
+    usage: "sound-ts check <dir-or-file...> [--format text|json | --json]",
+  },
+  help: {
+    summary: "Show CLI usage information",
+    usage: "sound-ts help",
+  },
+} as const;
+
+export type CliCommandName = keyof typeof CLI_COMMANDS;
+
+export const CLI_FORMATS = ["text", "json"] as const;
+
+export const CLI_OPTIONS = {
+  help: { type: "boolean", short: "h", default: false },
+  json: { type: "boolean", default: false },
+  format: { type: "string", short: "f" },
+} as const;
+
+function isOutputFormat(value: string): value is OutputFormat {
+  return (CLI_FORMATS as readonly string[]).includes(value);
+}
+
+export function parseCliArgv(argv: readonly string[]): CliCommand {
+  let parsed: ReturnType<
+    typeof parseArgs<{
+      readonly options: typeof CLI_OPTIONS;
+      readonly allowPositionals: true;
+      readonly strict: true;
+    }>
+  >;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      options: CLI_OPTIONS,
+      allowPositionals: true,
+      strict: true,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { cmd: "usageError", message };
   }
-  if (cmd !== "check") {
-    console.error(`Unknown subcommand '${cmd}'. Usage: sound-ts check <dir-or-file...> [--json]`);
-    return 2;
+
+  const { values, positionals } = parsed;
+  if (values.help) {
+    return { cmd: "help" };
   }
-  const rest = argv.slice(1);
-  const asJson = rest.includes("--json");
-  const targets = rest.filter((a) => a !== "--json");
-  if (targets.length === 0) {
-    console.error("Error: provide at least one '*.sound.ts' file or directory.");
-    return 2;
-  }
-  const firstTarget = path.resolve(targets[0]!);
-  const rootDir = fs.statSync(firstTarget).isDirectory() ? firstTarget : path.dirname(firstTarget);
-  const res = runKernelCheck(snapshotProjectFromFiles(rootDir, collectSoundFiles(targets)));
-  if (asJson) {
-    console.log(JSON.stringify(res, null, 2));
-    return res.ok ? 0 : 1;
-  }
-  if (!res.ok) {
-    if (res.error) console.error(`ERROR: ${res.error}`);
-    for (const d of res.diagnostics ?? []) {
-      const loc = d.filePath ? `${d.filePath}:${d.span.line}:${d.span.col}` : "<project>";
-      console.error(`${loc} [${d.code}] ${d.message}`);
+
+  if (positionals.length === 0) {
+    if (values.json || values.format !== undefined) {
+      return {
+        cmd: "usageError",
+        message: "Missing subcommand. Expected one of: check, help.",
+      };
     }
+    return { cmd: "help" };
+  }
+
+  const subcmd = positionals[0]!;
+  if (!Object.hasOwn(CLI_COMMANDS, subcmd)) {
+    return { cmd: "usageError", message: `Unknown subcommand '${subcmd}'.` };
+  }
+
+  const commandName = subcmd as CliCommandName;
+  if (commandName === "help") {
+    return { cmd: "help" };
+  }
+
+  let format: OutputFormat = values.json ? "json" : "text";
+  if (values.format !== undefined) {
+    if (!isOutputFormat(values.format)) {
+      return {
+        cmd: "usageError",
+        message: `Invalid --format '${values.format}'. Expected one of: ${CLI_FORMATS.join(", ")}.`,
+      };
+    }
+    if (values.json && values.format !== "json") {
+      return {
+        cmd: "usageError",
+        message: `Conflicting output flags: --json cannot be combined with --format ${values.format}.`,
+      };
+    }
+    format = values.format;
+  }
+
+  const targets = positionals.slice(1);
+  if (targets.length === 0) {
+    return {
+      cmd: "usageError",
+      message: "Provide at least one '*.sound.ts' file or directory.",
+    };
+  }
+
+  return { cmd: "check", format, targets };
+}
+
+export async function main(argv: readonly string[]): Promise<number> {
+  const command = parseCliArgv(argv);
+  const liveCaps: CliCaps = {
+    fs: Eff.capability("fs", TargetFilesShape, (target) => collectSoundFiles([target])),
+    kernel: Eff.capability("kernel", CliCheckOutcomeShape, (req): CliCheckOutcome => {
+      const files = [...new Set(req.fileGroups.flat())].sort();
+      const resolvedRoot = path.resolve(req.rootTarget);
+      const rootDir = fs.statSync(resolvedRoot).isDirectory()
+        ? resolvedRoot
+        : path.dirname(resolvedRoot);
+      const res = runKernelCheck(snapshotProjectFromFiles(rootDir, files));
+      const jsonReport = JSON.stringify(res, null, 2);
+      if (res.ok) {
+        return { kind: "ok", manifest: res.manifest, jsonReport };
+      }
+      const diagnostics: CliDiagnostic[] = (res.diagnostics ?? []).map((d) => ({
+        filePath: d.filePath,
+        lineCol: `${d.span.line}:${d.span.col}`,
+        code: d.code,
+        message: d.message,
+      }));
+      return {
+        kind: "fail",
+        error: res.error,
+        diagnostics,
+        jsonReport,
+      };
+    }),
+    io: Eff.capability("io", IoAckShape, (msg) => {
+      if (msg.channel === "stdout") {
+        console.log(msg.text);
+      } else {
+        console.error(msg.text);
+      }
+      return "ok";
+    }),
+  };
+
+  const outcome = await Eff.run(runCli(command, liveCaps));
+  if (outcome.kind === "err") {
+    console.error(`ERROR: ${outcome.reason}`);
     return 1;
   }
-  console.log(res.manifest);
-  return 0;
+  return Number(outcome.value);
 }
 
 const isEntrypoint =
@@ -388,5 +570,5 @@ const isEntrypoint =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
-  process.exit(main(process.argv.slice(2)));
+  process.exit(await main(process.argv.slice(2)));
 }

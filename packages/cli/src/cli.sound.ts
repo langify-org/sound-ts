@@ -1,0 +1,186 @@
+// SoundTS Self-Hosted CLI Core & Effect Shell
+// Dogfoods Step 3a (List<T>, .map/.reduce, BigInt(xs.length), s.startsWith, Eff.forEach)
+// alongside Shape.union / Shape.enum / Shape.refined / Refined / boundary / Eff.do.
+
+import {
+  Eff,
+  Shape,
+  boundary,
+  type Capability,
+  type Data,
+  type InferShape,
+  type List,
+  type Refined,
+} from "sound-ts";
+
+// --- Single-Source-of-Truth Runtime & Static Shapes ---
+
+export const FormatShape = Shape.enum(["text", "json"]);
+export type OutputFormat = InferShape<typeof FormatShape>;
+
+export const isNonEmptyTargets = (xs: List<string>): boolean => xs.length > 0;
+export const NonEmptyTargetsShape = Shape.refined(Shape.list(Shape.str), isNonEmptyTargets);
+export type NonEmptyTargets = InferShape<typeof NonEmptyTargetsShape>;
+
+export const CliCommandShape = Shape.union("cmd", {
+  help: Shape.record({}),
+  usageError: Shape.record({ message: Shape.str }),
+  check: Shape.record({ format: FormatShape, targets: NonEmptyTargetsShape }),
+});
+export type CliCommand = InferShape<typeof CliCommandShape>;
+
+export const TargetFilesShape = Shape.list(Shape.str);
+export type TargetFiles = InferShape<typeof TargetFilesShape>;
+
+export const CliDiagnosticShape = Shape.record({
+  filePath: Shape.str,
+  lineCol: Shape.str,
+  code: Shape.str,
+  message: Shape.str,
+});
+export type CliDiagnostic = InferShape<typeof CliDiagnosticShape>;
+
+export const CliCheckOutcomeShape = Shape.union("kind", {
+  ok: Shape.record({ manifest: Shape.str, jsonReport: Shape.str }),
+  fail: Shape.record({
+    error: Shape.opt(Shape.str),
+    diagnostics: Shape.list(CliDiagnosticShape),
+    jsonReport: Shape.str,
+  }),
+});
+export type CliCheckOutcome = InferShape<typeof CliCheckOutcomeShape>;
+
+export const IoChannelShape = Shape.enum(["stdout", "stderr"]);
+export type IoChannel = InferShape<typeof IoChannelShape>;
+
+export const IoAckShape = Shape.str;
+
+// --- Pure Functional Core ---
+
+export const CLI_USAGE_TEXT: string =
+  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json]";
+
+export const isExitCode = (code: bigint): boolean => code >= 0n && code <= 2n;
+export type ExitCode = Refined<bigint, typeof isExitCode>;
+
+export type CliOutcomeKind = "help" | "ok" | "checkFail" | "usageError";
+
+export const exitCodeEns = (kind: CliOutcomeKind, code: ExitCode): boolean =>
+  kind === "help" || kind === "ok"
+    ? code === 0n
+    : kind === "checkFail"
+      ? code === 1n
+      : code === 2n;
+
+export const exitCodeFor: Refined<(kind: CliOutcomeKind) => ExitCode, typeof exitCodeEns> = (
+  kind,
+) => {
+  switch (kind) {
+    case "help":
+    case "ok":
+      return 0n;
+    case "checkFail":
+      return 1n;
+    case "usageError":
+      return 2n;
+  }
+};
+
+export function firstTarget(targets: List<string>): string {
+  const first = targets.reduce((acc: string | undefined, item) => {
+    if (acc !== undefined) {
+      return acc;
+    }
+    return item;
+  }, undefined);
+  if (first !== undefined) {
+    return first;
+  }
+  return "";
+}
+
+export function countCollectedFiles(groups: List<TargetFiles>): bigint {
+  return groups.reduce((acc, g) => acc + BigInt(g.length), 0n);
+}
+
+export function formatErrorLine(err: string): string {
+  return err.startsWith("ERROR:") ? err : "ERROR: " + err;
+}
+
+export function formatDiagnostic(d: CliDiagnostic): string {
+  const loc: string = d.filePath === "" ? "<project>" : d.filePath + ":" + d.lineCol;
+  return loc + " [" + d.code + "] " + d.message;
+}
+
+export function formatDiagnostics(diags: List<CliDiagnostic>): List<string> {
+  return diags.map((d) => formatDiagnostic(d));
+}
+
+// --- Effectful Verified Entrypoint ---
+
+export type IoMsg = Data<{
+  channel: IoChannel;
+  text: string;
+}>;
+
+export type KernelReq = Data<{
+  rootTarget: string;
+  fileGroups: List<TargetFiles>;
+  totalFiles: bigint;
+}>;
+
+export type CliCaps = Data<{
+  fs: Capability<"fs", string, TargetFiles>;
+  kernel: Capability<"kernel", KernelReq, CliCheckOutcome>;
+  io: Capability<"io", IoMsg, string>;
+}>;
+
+export const runCli = boundary(
+  [CliCommandShape],
+  (command: CliCommand, caps: CliCaps): Eff<"fs" | "io" | "kernel", ExitCode> =>
+    Eff.do(function* () {
+      switch (command.cmd) {
+        case "help":
+          yield* caps.io({ channel: "stdout", text: CLI_USAGE_TEXT });
+          return exitCodeFor("help");
+        case "usageError":
+          yield* caps.io({ channel: "stderr", text: formatErrorLine(command.message) });
+          yield* caps.io({ channel: "stderr", text: CLI_USAGE_TEXT });
+          return exitCodeFor("usageError");
+        case "check": {
+          const fileGroups = yield* Eff.forEach(command.targets, (t) => caps.fs(t));
+          const totalFiles = countCollectedFiles(fileGroups);
+          const rootTarget = firstTarget(command.targets);
+          const outcome = yield* caps.kernel({ rootTarget, fileGroups, totalFiles });
+          switch (command.format) {
+            case "json":
+              switch (outcome.kind) {
+                case "ok":
+                  yield* caps.io({ channel: "stdout", text: outcome.jsonReport });
+                  return exitCodeFor("ok");
+                case "fail":
+                  yield* caps.io({ channel: "stdout", text: outcome.jsonReport });
+                  return exitCodeFor("checkFail");
+              }
+            case "text":
+              switch (outcome.kind) {
+                case "ok":
+                  yield* caps.io({ channel: "stdout", text: outcome.manifest });
+                  return exitCodeFor("ok");
+                case "fail": {
+                  const err = outcome.error;
+                  const lines = formatDiagnostics(outcome.diagnostics);
+                  if (err !== undefined) {
+                    yield* caps.io({ channel: "stderr", text: formatErrorLine(err) });
+                    yield* Eff.forEach(lines, (line) => caps.io({ channel: "stderr", text: line }));
+                    return exitCodeFor("checkFail");
+                  }
+                  yield* Eff.forEach(lines, (line) => caps.io({ channel: "stderr", text: line }));
+                  return exitCodeFor("checkFail");
+                }
+              }
+          }
+        }
+      }
+    }),
+);
