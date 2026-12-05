@@ -1274,4 +1274,26 @@ export const f = (db: Resource<"db", string, string>): Eff<"db", string> =>
     assert.equal(missingRes.ok, false);
     assert.equal(missingRes.diagnostics?.[0]?.code, "E_UNKNOWN_TYPE");
   });
+
+  it("forwards type annotations on `const x: T = yield* ...` so Eff.fail inside non-string sub-effects typechecks cleanly", () => {
+    const res = checkSources({
+      "const_yield_ann.sound.ts": `
+import { Eff, type Capability } from "sound-ts";
+export function f(flag: boolean, log: Capability<"log", string, string>): Eff<"log", bigint> {
+  return Eff.do(function* () {
+    const n: bigint = yield* Eff.do(function* () {
+      if (flag) {
+        return yield* Eff.fail("boom");
+      }
+      return 42n;
+    });
+    yield* log("ok");
+    return n;
+  });
+}
+`,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.modules[0]?.effects[0]?.stratum, "[P]");
+  });
 });

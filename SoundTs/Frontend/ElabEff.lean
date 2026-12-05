@@ -594,7 +594,12 @@ mutual
             "'yield*' is only allowed inside 'Eff.do(function* () { ... })'." sp
         else
           checkFreshEffName env ctx effVars capScope name sp
-          let effRes ← elabEffExpr env capScope octx pf ctx effVars none effExpr
+          let resolvedAnn? ← match ty? with
+            | none => pure none
+            | some rawAnn => do
+                let t ← resolveRawType env.fp env.typeResCtx sp rawAnn
+                pure (some t)
+          let effRes ← elabEffExpr env capScope octx pf ctx effVars resolvedAnn? effExpr
           let a := effRes.retTy.erased
           let octx' : OblCtx (projectPol brands) env.modName impTys Γ_mod := {
             octx with
@@ -603,7 +608,7 @@ mutual
             paramRefs  := .cons effRes.retTy.ref octx.paramRefs
           }
           let pf' := PathFrame.insertParam a.toRTy loc pf
-          match ty? with
+          match resolvedAnn? with
           | none =>
               let ctx' := Ctx.insertParam loc name effRes.retTy ctx
               let kRes ← elabEffStmts true env capScope octx' pf' ctx' effVars expected? rest sp unitMode
@@ -612,8 +617,7 @@ mutual
                   (.arr a.toRTy (.tvar "Eff")) :=
                 .lam (moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ (kRes.slots.map EffSlot.toRTy) Γ_mod kRes.term)
               pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
-          | some rawAnn =>
-              let annTy ← resolveRawType env.fp env.typeResCtx sp rawAnn
+          | some annTy =>
               let rawMem : Mem a.toRTy ((loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
                 have h : loc ++ a.toRTy :: (octx.paramTys.map DataTy.toRTy ++ Γ_mod) =
                          (loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ Γ_mod := by simp [List.append_assoc]

@@ -11,6 +11,7 @@
     "build:kernel": "lake build sound-ts-kernel",
     "test:formal": "lake build SoundTs.Model.Cert && lake build && lake env lean --run scripts/audit_model.lean",
     "test:ts": "pnpm run build && pnpm -r run typecheck && pnpm --filter sound-ts-tests test",
+    "fuzz:differential": "pnpm run build && node --test tests/fuzz-differential.test.ts",
     "test": "pnpm run test:formal && pnpm run test:ts"
   }
 }
