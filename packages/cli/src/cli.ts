@@ -158,6 +158,7 @@ export interface OblReport {
   readonly calleeName?: string;
   readonly verdict: OblVerdict;
   readonly stratum: TrustStratum;
+  readonly frameCertified?: boolean;
   readonly trials: number;
   readonly valid: number;
   readonly span: { readonly line: number; readonly col: number };
@@ -178,6 +179,7 @@ export interface ClaimReport {
   readonly localStratum: TrustStratum;
   readonly verdict: OblVerdict;
   readonly stratum: TrustStratum;
+  readonly frameCertified?: boolean;
   readonly oblCount: number;
   readonly deps: readonly ClaimDep[];
 }

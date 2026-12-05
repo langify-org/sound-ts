@@ -476,6 +476,21 @@ theorem VerifiedProject.reachable_localFixedObls_in_transitive (p : VerifiedProj
   | refl i => exact (p.mem_transitiveFixedObls i f).mpr (Or.inl hLoc)
   | step hDep _ ih => exact (p.mem_transitiveFixedObls _ f).mpr (Or.inr ⟨_, hDep, ih hLoc⟩)
 
+/-- Per-export contract certificate for module `root` under export selector `trusted`:
+    holding ONLY `mobl ∈ (p.dag.impl root).contracts.localObls` with `trusted mobl.fnName = true`
+    guarantees every trusted export contract of `root` holds on `p.eval root` — completely
+    independent of untrusted sibling obligations! -/
+theorem verifiedProject_selective_contracts_of_localObls (p : VerifiedProject) (root : Fin p.numMods)
+    (trusted : String → Bool)
+    (hLocal : ∀ mobl ∈ (p.dag.impl root).contracts.localObls,
+      trusted mobl.fnName = true → mobl.holdsAt (p.resolvePredEnv root) (p.evalDepEnv root)) :
+    (p.dag.impl root).contracts.selectiveExportContractsHold trusted
+      (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root) := by
+  intro name sig ec hTrust hMem f hProj
+  rw [p.eval_eq_denote_evalDepEnv root] at hProj
+  exact (p.dag.impl root).hContracts (p.resolvePredEnv root) (p.evalDepEnv root)
+    name sig ec hMem (fun mobl hm hName => hLocal mobl hm (hName ▸ hTrust)) f hProj
+
 /-- Local linked contract certificate for module `root`: verifying `p.localFixedObls root`
     guarantees every exported function contract of `root` holds on `p.eval root`. -/
 theorem verifiedProject_contracts_cert (p : VerifiedProject) (root : Fin p.numMods) :
@@ -485,7 +500,7 @@ theorem verifiedProject_contracts_cert (p : VerifiedProject) (root : Fin p.numMo
            (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)) := by
   refine ⟨fun hAll => ?_⟩
   rw [p.eval_eq_denote_evalDepEnv root]
-  apply (p.dag.impl root).hContracts (p.resolvePredEnv root) (p.evalDepEnv root)
+  apply (p.dag.impl root).hContracts.toSoundFor (p.resolvePredEnv root) (p.evalDepEnv root)
   intro mobl hMem
   exact hAll (mobl.toLinked (p.resolvePredEnv root) (p.evalDepEnv root)) (List.mem_map_of_mem hMem)
 

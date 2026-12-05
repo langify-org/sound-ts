@@ -147,6 +147,7 @@ structure OblReportJson where
   calleeName     : Option String := none
   verdict        : String
   stratum        : String
+  frameCertified : Bool := false
   trials         : Nat
   valid          : Nat
   span           : ContractSpanJson := {}
@@ -157,13 +158,14 @@ structure OblReportJson where
 instance : ToJson OblReportJson where
   toJson o :=
     let base : List (String × Json) := [
-      ("kind",    toJson o.kind),
-      ("fnName",  toJson o.fnName),
-      ("verdict", toJson o.verdict),
-      ("stratum", toJson o.stratum),
-      ("trials",  toJson o.trials),
-      ("valid",   toJson o.valid),
-      ("span",    toJson o.span)
+      ("kind",           toJson o.kind),
+      ("fnName",         toJson o.fnName),
+      ("verdict",        toJson o.verdict),
+      ("stratum",        toJson o.stratum),
+      ("frameCertified", toJson o.frameCertified),
+      ("trials",         toJson o.trials),
+      ("valid",          toJson o.valid),
+      ("span",           toJson o.span)
     ]
     let withCallee :=
       (match o.calleeMod with | some m => [("calleeMod", toJson m)] | none => []) ++
@@ -187,14 +189,15 @@ structure ClaimDepJson where
   deriving Repr, ToJson
 
 structure ClaimReportJson where
-  fnName       : String
-  isEffect     : Bool
-  localVerdict : String
-  localStratum : String
-  verdict      : String
-  stratum      : String
-  oblCount     : Nat
-  deps         : List ClaimDepJson
+  fnName         : String
+  isEffect       : Bool
+  localVerdict   : String
+  localStratum   : String
+  verdict        : String
+  stratum        : String
+  frameCertified : Bool := false
+  oblCount       : Nat
+  deps           : List ClaimDepJson
   deriving Repr, ToJson
 
 structure ClaimCountsJson where
@@ -307,6 +310,7 @@ private def oblToJson (o : OblCheckResult) : OblReportJson := {
   calleeName     := o.calleeName
   verdict        := o.verdict.pretty
   stratum        := stratumLabel o.stratum
+  frameCertified := o.frameCertified
   trials         := o.trials
   valid          := o.valid
   span           := { line := o.spanLine, col := o.spanCol }
@@ -336,14 +340,15 @@ private def renderOblLine (o : OblReportJson) : String :=
   base ++ cexPart ++ absPart ++ vacPart
 
 private def claimToJson (c : ClaimCheckResult) : ClaimReportJson := {
-  fnName       := c.fnName
-  isEffect     := c.isEffect
-  localVerdict := c.localGrade.pretty
-  localStratum := stratumLabel c.localStratum
-  verdict      := c.grade.pretty
-  stratum      := stratumLabel c.stratum
-  oblCount     := c.oblCount
-  deps         := c.deps.map fun d => {
+  fnName         := c.fnName
+  isEffect       := c.isEffect
+  localVerdict   := c.localGrade.pretty
+  localStratum   := stratumLabel c.localStratum
+  verdict        := c.grade.pretty
+  stratum        := stratumLabel c.stratum
+  frameCertified := c.frameCertified
+  oblCount       := c.oblCount
+  deps           := c.deps.map fun d => {
     modName := d.modName
     fnName  := d.fnName
     stratum := stratumLabel d.stratum

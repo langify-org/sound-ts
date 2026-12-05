@@ -22,10 +22,14 @@ import SoundTs.Verify.Witness
      - Trusted `Verify.Discharge.{dischargeEnsures, dischargeCall}` first (`[P]` exact
        syntactic & exhaustive finite-domain `PROVED` / `REFUTED`, instant `[E]` `VACUOUS`
        on `ensures`, or `[P]` `PROVED` on dead/unreachable `callRequires`).
-     - Trusted `Verify.Arith.{buildModularSymTable, arithDischargeEnsuresWithTable,
-       arithCertifyEnsuresWithTable, arithDischargeCallWithTable}` second (modular Assume–Guarantee
-       Symbolic Contract Cut linear-arithmetic & string-equality `[P]` proof with machine-checked
-       concrete non-vacuity witness for `ensures` — ZERO Abstract Mode veto after `[P]`).
+     - Trusted `Verify.Arith.{buildSelectiveSymTableStep, buildSelectiveSymTable,
+       arithDischargeEnsuresWithTable, arithCertifyEnsuresWithTable,
+       arithDischargeCallWithTable}` second (selective per-claim Assume–Guarantee Symbolic
+       Contract Cut cutting ONLY previously certified `[P]` upstream exports and leaving all
+       `[T]`/`[E]`/`REFUTED` exports uncut — backed by `arithSelective_contracts_hold`,
+       `arithSelective_call_sound`, `arithSelectivePrefix_contracts_hold`, and
+       `arithSelectivePrefix_call_sound`, with machine-checked concrete non-vacuity witness
+       for `ensures` and ZERO Abstract Mode veto after `[P]`).
      - Concrete PBT (16 distinct boundary + ≥16 distinct random valid samples) + trusted
        `Verify.Witness.{checkProjectWitness, checkCallWitness}` (`REFUTED` at `[P]` because
        it is a machine-checked mathematical disproof; or `VACUOUS` at `[E]` if fewer than
@@ -83,6 +87,7 @@ structure OblCheckResult where
   calleeName     : Option String := none
   verdict        : OblVerdict
   stratum        : Stratum
+  frameCertified : Bool := false
   trials         : Nat
   valid          : Nat
   spanLine       : Nat := 0
@@ -98,18 +103,19 @@ structure ClaimDepReport where
   deriving Repr
 
 structure ClaimCheckResult where
-  fnName       : String
-  isEffect     : Bool
-  localGrade   : OblVerdict
-  localStratum : Stratum
-  deps         : List ClaimDepReport
-  grade        : OblVerdict
-  stratum      : Stratum
-  oblCount     : Nat
-  provedCount  : Nat
-  testedCount  : Nat
-  vacuousCount : Nat
-  refutedCount : Nat
+  fnName         : String
+  isEffect       : Bool
+  localGrade     : OblVerdict
+  localStratum   : Stratum
+  deps           : List ClaimDepReport
+  grade          : OblVerdict
+  stratum        : Stratum
+  frameCertified : Bool := false
+  oblCount       : Nat
+  provedCount    : Nat
+  testedCount    : Nat
+  vacuousCount   : Nat
+  refutedCount   : Nat
   deriving Repr
 
 structure ClaimCounts where
@@ -1460,7 +1466,7 @@ private def checkOblPipeline (p : VerifiedProject) (i : Fin p.numMods) (oblIdx :
   match outcome with
   | .proved =>
       { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
-        verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+        verdict := .proved, stratum := .platform, frameCertified := true, trials := 0, valid := 0 }
   | .refuted witness =>
       { kind := kind, fnName := fnName, calleeMod := calleeMod?, calleeName := calleeName?,
         verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
@@ -1521,7 +1527,8 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (projectPools : ScrapedPools := {})
     (maxRandTrials : Nat := 256) (minValid : Nat := 16)
-    (symTbl? : Option (ProjectSymTable p) := none) : OblCheckResult :=
+    (symTbl? : Option (ProjectSymTable p) := none)
+    (agTbl? : Option (Unit → ProjectSymTable p) := none) : OblCheckResult :=
   let depEnv := p.evalDepEnv i
   let resolveEnv := p.resolvePredEnv i
   let oblPoolsThunk : Unit → ScrapedPools := fun () =>
@@ -1553,22 +1560,45 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
           match arithCertifyEnsuresWithTable p symTbl i mobl reachWitness? with
           | .proved =>
               { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
-                verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+                verdict := .proved, stratum := .platform, frameCertified := true, trials := 0, valid := 0 }
           | _ =>
               runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
                 mobl.paramNames mobl.paramTys mobl.paramRefs none oblPools projectPools
                 evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
         else
-          runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
-            mobl.paramNames mobl.paramTys mobl.paramRefs none (oblPoolsThunk ()) projectPools
-            evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+          -- Stage 2 (conditional Assume–Guarantee over upstream `[T]` contracts, NEVER `[E]`/`REFUTED`):
+          -- marks `frameCertified := false` so claim-level grading can NEVER launder into `[P]`!
+          let agCert? : Option OblCheckResult :=
+            match agTbl? with
+            | none => none
+            | some mkAgTbl =>
+                let agTbl := mkAgTbl ()
+                if arithDischargeEnsuresWithTable p agTbl i mobl then
+                  let oblPools := oblPoolsThunk ()
+                  let reachWitness? :=
+                    findReachWitness p i oblIdx mobl.fnName mobl.paramRefs
+                      oblPools projectPools evalReach maxRandTrials
+                  match arithCertifyEnsuresWithTable p agTbl i mobl reachWitness? with
+                  | .proved =>
+                      some { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
+                             verdict := .proved, stratum := .platform, frameCertified := false,
+                             trials := 0, valid := 0 }
+                  | _ => none
+                else none
+          match agCert? with
+          | some r => r
+          | none =>
+              runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
+                mobl.paramNames mobl.paramTys mobl.paramRefs none (oblPoolsThunk ()) projectPools
+                evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
   { res with spanLine := mobl.spanLine, spanCol := mobl.spanCol }
 
 def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (projectPools : ScrapedPools := {})
     (maxRandTrials : Nat := 256) (minValid : Nat := 1)
-    (symTbl? : Option (ProjectSymTable p) := none) : OblCheckResult :=
+    (symTbl? : Option (ProjectSymTable p) := none)
+    (agTbl? : Option (Unit → ProjectSymTable p) := none) : OblCheckResult :=
   let res : OblCheckResult :=
     match p.resolveCalleeDepEnv? i cobl with
     | none =>
@@ -1610,11 +1640,20 @@ def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
             if arithDischargeCallWithTable p symTbl i cobl then
               { kind := cobl.kind, fnName := cobl.fnName,
                 calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
-                verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+                verdict := .proved, stratum := .platform, frameCertified := true, trials := 0, valid := 0 }
             else
-              runConcreteAndAbstract p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
-                cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint? (oblPoolsThunk ()) projectPools
-                evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
+              let agProved : Bool :=
+                match agTbl? with
+                | none => false
+                | some mkAgTbl => arithDischargeCallWithTable p (mkAgTbl ()) i cobl
+              if agProved then
+                { kind := cobl.kind, fnName := cobl.fnName,
+                  calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
+                  verdict := .proved, stratum := .platform, frameCertified := false, trials := 0, valid := 0 }
+              else
+                runConcreteAndAbstract p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+                  cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint? (oblPoolsThunk ()) projectPools
+                  evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
   { res with spanLine := cobl.spanLine, spanCol := cobl.spanCol }
 
 private def symKey (m s : String) : String :=
@@ -1672,12 +1711,18 @@ private def lookupSymLocal (tbl : List SymLocalInfo) (m s : String) : Option Sym
   tbl.find? fun e => e.modName == m && e.fnName == s
 
 /-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
-    across `p.dag` in topological order and propagate weakest-link graded trust strata across BOTH
-    runtime `deps` AND type-only `specDepNames` directly via `Residual.checklistStratum` and
-    `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata), while also
-    computing the fine-grained per-claim grading ledger over `fnDeps`. -/
+    across `p.dag` in topological order using an incremental selective Symbolic Contract Cut table
+    (`buildSelectiveSymTableStep`) that cuts ONLY upstream exports already certified `[P]` (zero
+    contract assumption on any `[T]`/`[E]`/`REFUTED` export — directly instantiating
+    `arithSelectivePrefix_contracts_hold` & `arithSelectivePrefix_call_sound`), while propagating
+    weakest-link graded trust strata across BOTH runtime `deps` AND type-only `specDepNames` via
+    `Residual.checklistStratum` and `Residual.Stratum.join`, and preserving downward non-laundering
+    in the per-claim grading ledger over `fnDeps`. -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
-  let symTbl := buildModularSymTable p
+  let mut symTbl : ProjectSymTable p := ⟨#[], [], 0, #[]⟩
+  let mut agTbl : ProjectSymTable p := ⟨#[], [], 0, #[]⟩
+  let mut hasTestedUpstream : Bool := false
+  let mut certifiedProved : Array (List String) := Array.mkEmpty p.numMods
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
   let mut symLocals : List SymLocalInfo := []
   let mut directEdges : List (String × List (String × List (String × String))) := []
@@ -1688,11 +1733,13 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
     let sm := cm.surface
     let modName := sm.modName
     let projectPools := scrapeTransitiveMods p i
+    let agOpt : Option (Unit → ProjectSymTable p) :=
+      if hasTestedUpstream then some (fun () => agTbl) else none
     let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
-      checkModObl p i oIdx mobl projectPools (symTbl? := some symTbl)
+      checkModObl p i oIdx mobl projectPools (symTbl? := some symTbl) (agTbl? := agOpt)
     let callOffset := cm.contracts.localObls.length
     let callOblResults := (cm.contracts.callObls.zipIdx).map fun (cobl, cIdx) =>
-      checkCallObl p i (callOffset + cIdx) cobl projectPools (symTbl? := some symTbl)
+      checkCallObl p i (callOffset + cIdx) cobl projectPools (symTbl? := some symTbl) (agTbl? := agOpt)
     let oblResults := localOblResults ++ callOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
     let localStratum := Residual.checklistStratum (·.stratum) oblResults
@@ -1786,31 +1833,58 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
               fnName  := ds
               stratum := dStrat
             }
+            let allOblsFrameCert := fnObls.all (fun o => o.frameCertified)
             let baseGrade := if exhausted then info.localGrade.join .tested else info.localGrade
             let baseStrat := if exhausted then info.localStrat.join .testing else info.localStrat
-            let claimGrade := sortedDeps.foldl (fun g (_, (dg, _)) => g.join dg) baseGrade
-            let claimStratum := baseStrat.join
+            let rawGrade := sortedDeps.foldl (fun g (_, (dg, _)) => g.join dg) baseGrade
+            let rawStratum := baseStrat.join
               (Residual.checklistStratum (fun e => e.2.2) sortedDeps)
+            -- Hard selective-frame non-laundering gate (ZERO trust in Frontend `fnDeps`!):
+            -- Any obligation that needed Stage-2 conditional A-G over a `[T]` callee (`!frameCertified`)
+            -- can NEVER yield a claim-level `[P]` verdict!
+            let claimGrade := if allOblsFrameCert then rawGrade else rawGrade.join .tested
+            let claimStratum := if allOblsFrameCert then rawStratum else rawStratum.join .testing
+            let frameCert := allOblsFrameCert && claimGrade == .proved && claimStratum == .platform
             let provedCount := (fnObls.filter (fun o => o.verdict == .proved)).length
             let testedCount := (fnObls.filter (fun o => o.verdict == .tested)).length
             let vacuousCount := (fnObls.filter (fun o => o.verdict == .vacuous)).length
             let refutedCount := (fnObls.filter (fun o =>
               o.verdict == .refuted || o.verdict == .abstractFail)).length
             modClaims := modClaims ++ [{
-              fnName       := fnName
-              isEffect     := info.isEffect
-              localGrade   := info.localGrade
-              localStratum := info.localStrat
-              deps         := depReports
-              grade        := claimGrade
-              stratum      := claimStratum
-              oblCount     := fnObls.length
-              provedCount  := provedCount
-              testedCount  := testedCount
-              vacuousCount := vacuousCount
-              refutedCount := refutedCount
+              fnName         := fnName
+              isEffect       := info.isEffect
+              localGrade     := info.localGrade
+              localStratum   := info.localStrat
+              deps           := depReports
+              grade          := claimGrade
+              stratum        := claimStratum
+              frameCertified := frameCert
+              oblCount       := fnObls.length
+              provedCount    := provedCount
+              testedCount    := testedCount
+              vacuousCount   := vacuousCount
+              refutedCount   := refutedCount
             }]
       | none => pure ()
+
+    let modCertified : List String := modClaims.filterMap fun c =>
+      if !c.isEffect && c.frameCertified then some c.fnName else none
+    let modTested : List String := modClaims.filterMap fun c =>
+      if !c.isEffect && !c.frameCertified && c.grade == .tested && c.stratum == .testing then
+        some c.fnName
+      else none
+    certifiedProved := certifiedProved.push modCertified
+    if idx + 1 < p.numMods then
+      let allowCutP := fun name => modCertified.contains name
+      let nextSymTbl := buildSelectiveSymTableStep p allowCutP i symTbl
+      if hasTestedUpstream || !modTested.isEmpty then
+        let allowCutPT := fun name => modCertified.contains name || modTested.contains name
+        let prevAgTbl := if hasTestedUpstream then agTbl else symTbl
+        agTbl := buildSelectiveSymTableStep p allowCutPT i prevAgTbl
+        hasTestedUpstream := true
+      else
+        agTbl := nextSymTbl
+      symTbl := nextSymTbl
 
     let claimCounts : ClaimCounts := modClaims.foldl (fun acc c =>
       match c.grade with

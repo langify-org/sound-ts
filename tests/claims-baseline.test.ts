@@ -149,6 +149,7 @@ export const useCover: Refined<
     assert.equal(grantableClaim.stratum, "[P]");
     assert.equal(grantableClaim.localVerdict, "PROVED");
     assert.equal(grantableClaim.localStratum, "[P]");
+    assert.equal(grantableClaim.frameCertified, true);
     assert.equal(grantableClaim.isEffect, false);
     assert.equal(grantableClaim.oblCount, 1);
     assert.deepEqual(grantableClaim.deps, []);
@@ -158,6 +159,7 @@ export const useCover: Refined<
     assert.equal(coverClaim.stratum, "[T]");
     assert.equal(coverClaim.localVerdict, "TESTED");
     assert.equal(coverClaim.localStratum, "[T]");
+    assert.equal(coverClaim.frameCertified, false);
     assert.equal(coverClaim.oblCount, 1);
     assert.deepEqual(coverClaim.deps, []);
 
@@ -172,6 +174,7 @@ export const useCover: Refined<
     assert.equal(policyClaim.stratum, "[P]");
     assert.equal(policyClaim.localVerdict, "PROVED");
     assert.equal(policyClaim.localStratum, "[P]");
+    assert.equal(policyClaim.frameCertified, true);
     assert.deepEqual(policyClaim.deps, [
       { modName: "scope", fnName: "isScopeGrantableTo", stratum: "[P]" },
     ]);
@@ -186,6 +189,7 @@ export const useCover: Refined<
     assert.equal(useCoverClaim.localStratum, "[P]");
     assert.equal(useCoverClaim.verdict, "TESTED");
     assert.equal(useCoverClaim.stratum, "[T]");
+    assert.equal(useCoverClaim.frameCertified, false);
     assert.deepEqual(useCoverClaim.deps, [
       { modName: "scope", fnName: "scopesCover", stratum: "[T]" },
     ]);
@@ -554,5 +558,198 @@ export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof n
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("5. Selective Symbolic Contract Cut (Step B3): [P] downstream discharges without assuming sibling [T] contracts, and [T] postconditions CANNOT be assumed to launder [P]", () => {
+    const aSrc = `
+import type { List, Refined } from "sound-ts";
+
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+const goodEns = (x: bigint, res: bigint): boolean => res === x + 1n;
+export const goodHelper: Refined<
+  (x: bigint) => bigint,
+  typeof goodEns,
+  typeof nonNegReq
+> = (x) => x + 1n;
+
+const slowEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+export const slowHelper: Refined<
+  (x: bigint) => bigint,
+  typeof slowEns
+> = (x) => x * x;
+
+const listEns = (_xs: List<bigint>, res: bigint): boolean => res >= 0n;
+export const listHelper: Refined<
+  (xs: List<bigint>) => bigint,
+  typeof listEns
+> = (xs) => xs.reduce((acc: bigint, _v: bigint) => acc + 1n, 0n);
+
+const vacReq = (x: bigint): boolean => x > 10n && x < 5n;
+const vacEns = (_x: bigint, res: bigint): boolean => res === 42n;
+export const vacHelper: Refined<
+  (x: bigint) => bigint,
+  typeof vacEns,
+  typeof vacReq
+> = (x) => x;
+`;
+
+    const bSrc = `
+import type { List, Refined } from "sound-ts";
+import { goodHelper, listHelper, slowHelper, vacHelper } from "./a.sound.ts";
+
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+const useGoodEns = (x: bigint, res: bigint): boolean => res === x + 2n;
+export const useGood: Refined<
+  (x: bigint) => bigint,
+  typeof useGoodEns,
+  typeof nonNegReq
+> = (x) => goodHelper(x) + 1n;
+
+// Attempts to rely on slowHelper's unproved [T] postcondition (res >= 0n) for ensures:
+const launderEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+export const tryLaunderEns: Refined<
+  (x: bigint) => bigint,
+  typeof launderEns
+> = (x) => slowHelper(x);
+
+// Attempts to rely on slowHelper's unproved [T] postcondition (res >= 0n) to satisfy goodHelper's requires:
+const launderCallEns = (_x: bigint, res: bigint): boolean => res >= 1n;
+export const tryLaunderCallReq: Refined<
+  (x: bigint) => bigint,
+  typeof launderCallEns
+> = (x) => goodHelper(slowHelper(x));
+
+// Calls listHelper ([T]) on an opaque list parameter:
+const launderListEns = (_xs: List<bigint>, res: bigint): boolean => res >= 0n;
+export const tryLaunderList: Refined<
+  (xs: List<bigint>) => bigint,
+  typeof launderListEns
+> = (xs) => listHelper(xs);
+
+// Even a tautological ensures calling a [T] helper must remain [T] via downward non-laundering:
+const tautEns = (_x: bigint, res: bigint): boolean => res === res;
+export const tryLaunderTautology: Refined<
+  (x: bigint) => bigint,
+  typeof tautEns
+> = (x) => slowHelper(x);
+
+// Calls vacuous [E] helper: MUST NOT launder [E] into [P] or [T]!
+const useVacReq = (x: bigint): boolean => x > 10n && x < 5n;
+const useVacEns = (_x: bigint, res: bigint): boolean => res === 42n;
+export const tryLaunderVac: Refined<
+  (x: bigint) => bigint,
+  typeof useVacEns,
+  typeof useVacReq
+> = (x) => vacHelper(x);
+`;
+
+    const res = checkSources({
+      "a.sound.ts": aSrc,
+      "b.sound.ts": bSrc,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+
+    const aMod = res.modules.find((m) => m.modName === "a")!;
+    assert.equal(aMod.grade, "VACUOUS");
+    assert.equal(aMod.stratum, "[E]");
+    assert.deepEqual(aMod.claimCounts, { proved: 1, tested: 2, vacuous: 1, refuted: 0 });
+    const goodClaim = aMod.claims.find((c) => c.fnName === "goodHelper")!;
+    assert.equal(goodClaim.verdict, "PROVED");
+    assert.equal(goodClaim.stratum, "[P]");
+    assert.equal(goodClaim.frameCertified, true);
+    const slowClaim = aMod.claims.find((c) => c.fnName === "slowHelper")!;
+    assert.equal(slowClaim.verdict, "TESTED");
+    assert.equal(slowClaim.stratum, "[T]");
+    assert.equal(slowClaim.frameCertified, false);
+    const listClaim = aMod.claims.find((c) => c.fnName === "listHelper")!;
+    assert.equal(listClaim.verdict, "TESTED");
+    assert.equal(listClaim.stratum, "[T]");
+    assert.equal(listClaim.frameCertified, false);
+    const vacClaim = aMod.claims.find((c) => c.fnName === "vacHelper")!;
+    assert.equal(vacClaim.verdict, "VACUOUS");
+    assert.equal(vacClaim.stratum, "[E]");
+    assert.equal(vacClaim.frameCertified, false);
+
+    const bMod = res.modules.find((m) => m.modName === "b")!;
+    assert.equal(bMod.grade, "VACUOUS");
+    assert.equal(bMod.stratum, "[E]");
+    assert.deepEqual(bMod.claimCounts, { proved: 1, tested: 4, vacuous: 1, refuted: 0 });
+
+    // useGood discharges BOTH callRequires and ensures at PROVED [P] with frameCertified=true
+    // under the selective [P]-only table, even though module `a` has [T] and [E] siblings!
+    const useGoodClaim = bMod.claims.find((c) => c.fnName === "useGood")!;
+    assert.equal(useGoodClaim.verdict, "PROVED");
+    assert.equal(useGoodClaim.stratum, "[P]");
+    assert.equal(useGoodClaim.localVerdict, "PROVED");
+    assert.equal(useGoodClaim.localStratum, "[P]");
+    assert.equal(useGoodClaim.frameCertified, true);
+    assert.deepEqual(useGoodClaim.deps, [{ modName: "a", fnName: "goodHelper", stratum: "[P]" }]);
+    const useGoodObls = bMod.obligations.filter((o) => o.fnName === "useGood");
+    assert.equal(useGoodObls.length, 2);
+    assert.ok(
+      useGoodObls.every((o) => o.verdict === "PROVED" && o.stratum === "[P]" && o.frameCertified === true),
+      JSON.stringify(useGoodObls),
+    );
+
+    // tryLaunderEns: slowHelper is UNCUT in the selective [P]-only table -> frameCertified=false & claim stays TESTED [T]!
+    const launderEnsClaim = bMod.claims.find((c) => c.fnName === "tryLaunderEns")!;
+    assert.equal(launderEnsClaim.verdict, "TESTED");
+    assert.equal(launderEnsClaim.stratum, "[T]");
+    assert.equal(launderEnsClaim.frameCertified, false);
+    const launderEnsObls = bMod.obligations.filter((o) => o.fnName === "tryLaunderEns");
+    assert.equal(launderEnsObls.length, 1);
+    assert.equal(launderEnsObls[0]?.frameCertified, false);
+
+    // tryLaunderCallReq: slowHelper is UNCUT in selective table -> NEITHER callRequires NOR ensures is frameCertified, claim stays TESTED [T]!
+    const launderCallClaim = bMod.claims.find((c) => c.fnName === "tryLaunderCallReq")!;
+    assert.equal(launderCallClaim.verdict, "TESTED");
+    assert.equal(launderCallClaim.stratum, "[T]");
+    assert.equal(launderCallClaim.frameCertified, false);
+    const launderCallObls = bMod.obligations.filter((o) => o.fnName === "tryLaunderCallReq");
+    assert.equal(launderCallObls.length, 2);
+    assert.ok(
+      launderCallObls.every((o) => o.frameCertified === false),
+      JSON.stringify(launderCallObls),
+    );
+
+    // tryLaunderList: listHelper is UNCUT -> stays TESTED [T] & frameCertified=false!
+    const launderListClaim = bMod.claims.find((c) => c.fnName === "tryLaunderList")!;
+    assert.equal(launderListClaim.localVerdict, "TESTED");
+    assert.equal(launderListClaim.localStratum, "[T]");
+    assert.equal(launderListClaim.verdict, "TESTED");
+    assert.equal(launderListClaim.stratum, "[T]");
+    assert.equal(launderListClaim.frameCertified, false);
+
+    // tryLaunderTautology: even tautological local [P] cannot launder [T] callee into [P] claim!
+    const launderTautClaim = bMod.claims.find((c) => c.fnName === "tryLaunderTautology")!;
+    assert.equal(launderTautClaim.localVerdict, "PROVED");
+    assert.equal(launderTautClaim.localStratum, "[P]");
+    assert.equal(launderTautClaim.verdict, "TESTED");
+    assert.equal(launderTautClaim.stratum, "[T]");
+    assert.equal(launderTautClaim.frameCertified, false);
+
+    // tryLaunderVac: vacuous [E] callee is NEVER cut and NEVER laundered!
+    const launderVacClaim = bMod.claims.find((c) => c.fnName === "tryLaunderVac")!;
+    assert.equal(launderVacClaim.verdict, "VACUOUS");
+    assert.equal(launderVacClaim.stratum, "[E]");
+    assert.equal(launderVacClaim.frameCertified, false);
+
+    // Weak [T] postcondition rejection: if `b` claims a stronger property than `slowHelper`'s [T] ensures,
+    // Abstract Mode catches CONTRACT_ABSTRACT_FAIL and CANNOT launder to [P]!
+    const weakCheck = checkSources({
+      "a.sound.ts": `
+import type { Refined } from "sound-ts";
+const slowWeakEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+export const slowPlusTen: Refined<(x: bigint) => bigint, typeof slowWeakEns> = (x) => x * x + 10n;
+`,
+      "b.sound.ts": `
+import type { Refined } from "sound-ts";
+import { slowPlusTen } from "./a.sound.ts";
+const strongEns = (_x: bigint, res: bigint): boolean => res >= 10n;
+export const reliesOnWeakBody: Refined<(x: bigint) => bigint, typeof strongEns> = (x) => slowPlusTen(x);
+`,
+    });
+    assert.equal(weakCheck.ok, false, JSON.stringify(weakCheck));
+    assert.ok(weakCheck.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
   });
 });

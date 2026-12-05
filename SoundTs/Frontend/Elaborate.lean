@@ -816,10 +816,10 @@ private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
   exportedSecrets   : List String := []
   exportedPreds     : List (String × Σ c : DataTy, PredRef pol c.toRTy)
   exportedValRefs   : List (String × RefDataTy pol)
-  hSound           : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys),
-    AllHold (fun mobl => mobl.holdsAt resolveEnv depEnv) localObls →
-    ∀ (name : String) (sig : FnSig) (ec : ExportContract pol m impTys sig),
+  hSound           : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
+      (name : String) (sig : FnSig) (ec : ExportContract pol m impTys sig),
       (name, ⟨sig, ec⟩) ∈ exportContracts →
+      (∀ mobl ∈ localObls, mobl.fnName = name → mobl.holdsAt resolveEnv depEnv) →
       ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
         projectExportSem name exports (denote (ρ := fun _ => Unit) body (lc.evalEnv depEnv)) =
           some ⟨.fn sig, f⟩ →
@@ -837,13 +837,13 @@ private theorem not_mem_exportContracts_of_contains_false
 
 private structure FnContractPack (pol : BoundaryPolicy) (m : Mod)
     (impTys Γ : List (RTy tsPrimSig)) (lc : LetChain pol m impTys Γ)
-    (sig : FnSig) (fnT : Term tsPrimSig pol m Γ sig.toRTy) where
+    (fnName : String) (sig : FnSig) (fnT : Term tsPrimSig pol m Γ sig.toRTy) where
   ec?       : Option (ExportContract pol m impTys sig)
   localObls : List (ModObl pol impTys)
   callObls  : List (CallObl pol impTys)
   nextScope : List (String × ContractInScope pol)
   hEcSat    : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys),
-    AllHold (fun mobl => mobl.holdsAt resolveEnv depEnv) localObls →
+    (∀ mobl ∈ localObls, mobl.fnName = fnName → mobl.holdsAt resolveEnv depEnv) →
     ∀ ec, ec? = some ec →
       ec.satisfiedAt resolveEnv depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
 
@@ -906,7 +906,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       exportedEffFns   := []
       exportedPreds    := []
       exportedValRefs  := []
-      hSound           := fun _ _ _ _ _ _ hMem => by cases hMem
+      hSound           := fun _ _ _ _ _ hMem => by cases hMem
     }
   | decl :: rest =>
       match decl with
@@ -1050,11 +1050,11 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               exportedSecrets   := tailRes.exportedSecrets
               exportedPreds     := tailRes.exportedPreds
               exportedValRefs   := (name, dRef) :: tailRes.exportedValRefs
-              hSound            := fun resolveEnv depEnv hAll target sig ec hMem f hProj => by
+              hSound            := fun resolveEnv depEnv target sig ec hMem hForName f hProj => by
                 dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                 split at hProj
                 · cases hProj
-                · exact tailRes.hSound resolveEnv depEnv hAll target sig ec hMem f hProj
+                · exact tailRes.hSound resolveEnv depEnv target sig ec hMem hForName f hProj
             }
           else
             pure {
@@ -1240,7 +1240,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             let fnBodyClosed := lc.closeSmart (sig.params.map DataTy.toRTy) fnBodyRaw
             let hasAnyContractOrRef : Bool :=
               !reqClosed.isLitTrue || !ensClosed.isLitTrue || paramRefs.hasRefs || retRefData.hasRefs
-            let pack : FnContractPack (projectPol brands) env.modName impTys Γ lc sig fnT :=
+            let pack : FnContractPack (projectPol brands) env.modName impTys Γ lc name sig fnT :=
               if !hasAnyContractOrRef then
                 {
                   ec?       := none
@@ -1273,13 +1273,13 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   localObls := allLocal
                   callObls  := bodyObs
                   nextScope := nextScope
-                  hEcSat    := fun resolveEnv depEnv hAll ec' hEq => by
+                  hEcSat    := fun resolveEnv depEnv hForName ec' hEq => by
                     cases Option.some.inj hEq
                     by_cases hTriv : ec.ens.isLitTrue = true
                     · intro γ _ _
                       exact ec.ens.denote_of_isLitTrue hTriv _
                     · have hOblMem : ensObl ∈ allLocal := by simp [allLocal, hTriv]
-                      have hHolds := hAll ensObl hOblMem
+                      have hHolds := hForName ensObl hOblMem rfl
                       exact (ModContractInfo.ensuresOblFor_holdsAt_iff name paramNames ec fnBodyClosed
                         resolveEnv depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
                         (fun γ => by
@@ -1382,7 +1382,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   exportedSecrets   := tailRes.exportedSecrets
                   exportedPreds     := newExpPreds ++ tailRes.exportedPreds
                   exportedValRefs   := tailRes.exportedValRefs
-                  hSound            := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj => by
+                  hSound            := fun resolveEnv depEnv target sig' ec' hMem hForName f hProj => by
                     dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                     split at hProj
                     · rename_i hEq
@@ -1403,7 +1403,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                               (eq_of_heq (Sigma.mk.inj hInj).2).symm
                             subst hfEq
                             exact pack.hEcSat resolveEnv depEnv
-                              (fun mobl hm => hAll mobl (List.mem_append_left _ hm)) ec hEc
+                              (fun mobl hm hfn => hForName mobl (List.mem_append_left _ hm) hfn) ec hEc
                           · exact False.elim (not_mem_exportContracts_of_contains_false hNotDup hTail)
                     · rename_i hNe
                       have hTailMem : (target, ⟨sig', ec'⟩) ∈ tailRes.exportContracts := by
@@ -1419,8 +1419,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                             · cases hHead; simp at hNe
                             · exact hTail
                       exact tailRes.hSound resolveEnv depEnv
-                        (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
-                        target sig' ec' hTailMem f hProj
+                        target sig' ec' hTailMem
+                        (fun mobl hm hfn => hForName mobl (List.mem_append_right _ hm) hfn) f hProj
                 }
             else
               pure {
@@ -1440,10 +1440,10 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                 exportedSecrets   := tailRes.exportedSecrets
                 exportedPreds     := tailRes.exportedPreds
                 exportedValRefs   := tailRes.exportedValRefs
-                hSound            := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj =>
+                hSound            := fun resolveEnv depEnv target sig' ec' hMem hForName f hProj =>
                   tailRes.hSound resolveEnv depEnv
-                    (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
-                    target sig' ec' hMem f hProj
+                    target sig' ec' hMem
+                    (fun mobl hm hfn => hForName mobl (List.mem_append_right _ hm) hfn) f hProj
               }
 
 private structure Pass2ModInfo (pol : BoundaryPolicy) where
@@ -1730,8 +1730,8 @@ private def elabModule {brands : List BrandMeta}
     impTys     := impTys
     body       := res.body
     contracts  := contracts
-    hContracts := fun resolveEnv depEnv hAll name sig ec hMem f hProj =>
-      res.hSound resolveEnv depEnv hAll name sig ec hMem f (by simpa [LetChain.evalEnv, surface] using hProj)
+    hContracts := fun resolveEnv depEnv name sig ec hMem hForName f hProj =>
+      res.hSound resolveEnv depEnv name sig ec hMem hForName f (by simpa [LetChain.evalEnv, surface] using hProj)
     effFns     := res.effFns
   }
   pure {

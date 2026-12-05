@@ -24,7 +24,7 @@ structure CheckedMod (pol : BoundaryPolicy) where
   impTys     : List (RTy tsPrimSig)
   body       : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)
   contracts  : ModContractInfo pol surface impTys := ModContractInfo.empty
-  hContracts : contracts.SoundFor body := by exact ModContractInfo.empty_soundFor _
+  hContracts : contracts.SoundPerExport body := by exact ModContractInfo.empty_soundPerExport _
   effFns     : List (EffFnDecl pol surface.modName impTys) := []
 
 @[reducible] def CheckedMod.base {pol : BoundaryPolicy} (cm : CheckedMod pol) :

@@ -954,6 +954,22 @@ def ModContractInfo.empty {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
   callObls        := []
   specDepNames    := []
 
+/-- Selective semantic postcondition property: every contracted export `(name, ⟨sig, ec⟩)`
+    in `info.exportContracts` satisfying `trusted name = true` satisfies its `ExportContract`
+    (`paramRefs → req → ens`) at `(resolveEnv, depEnv)` on `expVal`. -/
+def ModContractInfo.selectiveExportContractsHold {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)} (info : ModContractInfo pol surface impTys)
+    (trusted : String → Bool)
+    (resolveEnv : PredEnvResolver)
+    (depEnv : SemEnv (fun _ => Unit) impTys)
+    (expVal : SemTy (fun _ => Unit) (exportsToRTy surface.exports)) : Prop :=
+  ∀ (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
+    trusted name = true →
+    (name, ⟨sig, ec⟩) ∈ info.exportContracts →
+    ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
+      projectExportSem name surface.exports expVal = some ⟨.fn sig, f⟩ →
+      ec.satisfiedAt resolveEnv depEnv f
+
 /-- Semantic postcondition property: every contracted export present in `expVal` satisfies its
     `ExportContract` (`paramRefs → req → ens`) at `(resolveEnv, depEnv)`. -/
 def ModContractInfo.allExportContractsHold {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
@@ -977,12 +993,43 @@ def ModContractInfo.SoundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     AllHold (fun mobl => mobl.holdsAt resolveEnv depEnv) info.localObls →
     info.allExportContractsHold resolveEnv depEnv (denote (ρ := fun _ => Unit) body depEnv)
 
+/-- Per-export local obligation soundness for a module body: for ANY predicate resolver `resolveEnv`,
+    dependency environment `depEnv`, and contracted export `(name, ⟨sig, ec⟩)`, holding ONLY the
+    local `ensures` obligations belonging to `name` (`mobl.fnName = name`) entails `ec.satisfiedAt`
+    on the projected export `f` — completely independent of sibling exports' obligations. -/
+def ModContractInfo.SoundPerExport {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)} (info : ModContractInfo pol surface impTys)
+    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) : Prop :=
+  ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
+    (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
+    (name, ⟨sig, ec⟩) ∈ info.exportContracts →
+    (∀ mobl ∈ info.localObls, mobl.fnName = name → mobl.holdsAt resolveEnv depEnv) →
+    ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
+      projectExportSem name surface.exports (denote (ρ := fun _ => Unit) body depEnv) =
+        some ⟨.fn sig, f⟩ →
+      ec.satisfiedAt resolveEnv depEnv f
+
+theorem ModContractInfo.SoundPerExport.toSoundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)} {info : ModContractInfo pol surface impTys}
+    {body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)}
+    (h : info.SoundPerExport body) :
+    info.SoundFor body :=
+  fun resolveEnv depEnv hAll name sig ec hMem f hProj =>
+    h resolveEnv depEnv name sig ec hMem (fun mobl hm _ => hAll mobl hm) f hProj
+
+/-- `ModContractInfo.empty` is trivially sound (per-export) for any module body. -/
+theorem ModContractInfo.empty_soundPerExport {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)}
+    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) :
+    (ModContractInfo.empty (pol := pol) (surface := surface) (impTys := impTys)).SoundPerExport body :=
+  fun _ _ _ _ _ hMem => by cases hMem
+
 /-- `ModContractInfo.empty` is trivially sound for any module body. -/
 theorem ModContractInfo.empty_soundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     {impTys : List (RTy tsPrimSig)}
     (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) :
     (ModContractInfo.empty (pol := pol) (surface := surface) (impTys := impTys)).SoundFor body :=
-  fun _ _ _ _ _ _ hMem => by cases hMem
+  (ModContractInfo.empty_soundPerExport body).toSoundFor
 
 theorem ModContractInfo.ensuresOblFor_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
@@ -998,6 +1045,28 @@ theorem ModContractInfo.ensuresOblFor_holdsAt_iff {pol : BoundaryPolicy} {m : Mo
     (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody spanLine spanCol).holdsAt resolveEnv depEnv ↔
       ec.satisfiedAt resolveEnv depEnv f :=
   ExportContract.ensuresObl_holdsAt_iff fnName paramNames ec fnBody resolveEnv depEnv f hf spanLine spanCol
+
+/-- Proof-carrying hook assembling `ModContractInfo.SoundPerExport body` whenever every entry in
+    `info.exportContracts` is either already satisfied (e.g., trivial) or backed by an obligation
+    in `info.localObls` tagged with the same `fnName`. -/
+theorem ModContractInfo.ensuresLinkedPerExport {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)}
+    (info : ModContractInfo pol surface impTys)
+    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports))
+    (hLink : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
+        (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
+        (name, ⟨sig, ec⟩) ∈ info.exportContracts →
+        ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
+          projectExportSem name surface.exports (denote (ρ := fun _ => Unit) body depEnv) =
+            some ⟨.fn sig, f⟩ →
+          ec.satisfiedAt resolveEnv depEnv f ∨
+          (∃ mobl ∈ info.localObls, mobl.fnName = name ∧
+            (mobl.holdsAt resolveEnv depEnv → ec.satisfiedAt resolveEnv depEnv f))) :
+    info.SoundPerExport body := by
+  intro resolveEnv depEnv name sig ec hMem hForName f hProj
+  rcases hLink resolveEnv depEnv name sig ec hMem f hProj with hSat | ⟨mobl, hmMem, hName, hImp⟩
+  · exact hSat
+  · exact hImp (hForName mobl hmMem hName)
 
 /-- Proof-carrying hook assembling `ModContractInfo.SoundFor body` whenever every entry in
     `info.exportContracts` is either already satisfied (e.g., trivial) or backed by an obligation
