@@ -5,8 +5,8 @@ import SoundTs.Verify.Discharge
 /-!
   SoundTs/Verify/Arith.lean
   ==========================
-  Layer 2 trusted certified linear-arithmetic & string-equality prover adapter over
-  `Residual.Bridge.SymArith`, `SoundTs.Model.Cert`, and `SoundTs.Verify.Discharge`
+  Layer 2 trusted certified modular Assume–Guarantee linear-arithmetic & string-equality prover
+  adapter over `Residual.Bridge.SymArith`, `SoundTs.Model.Cert`, and `SoundTs.Verify.Discharge`
   (imports ONLY those three modules — ZERO `Frontend`, `Ts`, `Cli`, `Lean`, or `Std`):
 
   1. `tsSymPrimSig : SymPrimSig tsPrimSig` with Kripke `AgreesBelow` soundness laws:
@@ -14,19 +14,27 @@ import SoundTs.Verify.Discharge
        with sound uninterpreted fresh variables for nonlinear `x * y`;
      - exact `SymStr` string equality (`===`) with constant-folding and empty-string identity
        for string concatenation (`++`), and sound uninterpreted fresh variables otherwise;
-     - singleton `Unit` base domain.
-  2. `ProjectSymTable` & `buildProjectSymTable` + `buildProjectSymTable_sound`:
-     evaluates the entire `ModuleDAG` symbolically ONCE under a single shared Kripke world
-     `(tbl.nextId, env)` linking caller deps, callee deps, and cross-module `PredRef` owner envs.
+     - singleton `Unit` base domain and total `symFreshVal_dataTy_isSome` / `symFreshDataVal`.
+  2. `ProjectSymTable` with per-prefix guards (`guardsBefore`) and topologically-guarded
+     `resolveSymPredEnv` / `resolveSymCalleeDepEnv` (module `i` strictly reads ONLY entries `< i`).
   3. Structural `RefParams` / `RefOf` / `RefBaseTy` / `RefFields` / `RefVariants` symbolic
      assumption encoder (`symValidPredRefs`, `symValidBase`, `symValidFields`, `symValidVariants`,
-     `symValidOf`, `symValidParams`) with exact Kripke soundness proofs.
-  4. Top-level computable dischargers & soundness theorems:
-     - `arithDischargeEnsuresWithTable` / `arithDischargeEnsures` (`arithDischargeEnsures_sound`),
+     `symValidOf`, `symValidParams`) with general Kripke soundness proofs.
+  4. **Symbolic Contract Cut** (`cutSymFn`, `abstractExports`, `buildModularSymTable`):
+     replaces every upstream exported function carrying a non-trivial `!ec.ens.isLitTrue`
+     contract with an uninterpreted fresh symbolic return constrained solely by
+     `(paramRefs ∧ req) → ens` — zero unfolding of contracted callee bodies!
+     Proves `buildModularSymTable_sound_general` for ANY contract-conforming `ModularProjectEnv`
+     (covering both concrete `p.eval` and any contract-respecting upstream callee substitution).
+  5. Top-level computable modular dischargers & Assume–Guarantee theorems backed directly by
+     upstream `Residual.symCheckGuardedBool` and `Residual.symCheckPath`:
+     - `arithDischargeEnsuresWithTable` / `arithDischargeEnsures`
+       (`arithDischargeEnsures_modular_general`, `arithDischargeEnsures_modular_sound`),
      - Vacuity-guarded `arithCertifyEnsuresWithTable` / `arithCertifyEnsures`
-       (`arithCertifyEnsures_proved` certifying BOTH universal validity AND a concrete witness),
-     - `arithDischargeCallWithTable` / `arithDischargeCall` (`arithDischargeCall_sound`),
-     - End-to-end `arithAllEnsuresDischarged_contracts_hold` via `verifiedProject_contracts_cert`.
+       (`arithCertifyEnsures_modular_proved`),
+     - `arithDischargeCallWithTable` / `arithDischargeCall`
+       (`arithDischargeCall_modular_general`, `arithDischargeCall_modular_sound`),
+     - Unconditional whole-project DAG composition `arithAllTransitive_contracts_hold`.
 
   Strictly total, computable, machine-checked, and standard-kernel-only.
 -/
@@ -35,7 +43,7 @@ namespace SoundTs
 
 open Residual
 
-/-! ## 1. `tsSymPrimSig : SymPrimSig tsPrimSig` & Kripke Soundness Laws -/
+/-! ## 1. `tsSymPrimSig : SymPrimSig tsPrimSig` & Total First-Order Fresh Values -/
 
 /-- Direct symbolic `<=` comparison over `LinExpr`. -/
 def leLin (a b : LinExpr) : SymBool :=
@@ -345,15 +353,106 @@ def tsSymPrimSig : SymPrimSig tsPrimSig where
   symPred2       := symTsPred2
   symPred2_spec  := symTsPred2_spec
 
-/-! ## 2. Precomputed Project Symbolic Table (`ProjectSymTable`) & Shared-World Soundness -/
+private theorem symFreshVal_strEnum_isSome :
+    ∀ (ls : List String) (n : Nat),
+      ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (strEnumToRTy ls) n = some (sv, n')
+  | [], n => ⟨(), n, rfl⟩
+  | [_], n => ⟨(), n, rfl⟩
+  | _ :: s :: rest, n => by
+      rcases symFreshVal_strEnum_isSome (s :: rest) (n + 1) with ⟨sr, n2, hr⟩
+      refine ⟨.branch (.atom (.boolVar n true)) (.inl ()) (.inr sr), n2, ?_⟩
+      change (symFreshVal tsSymPrimSig (fun _ => Unit) (.base .unit) (n + 1)).bind
+        (fun x => (symFreshVal tsSymPrimSig (fun _ => Unit) (strEnumToRTy (s :: rest)) x.2).map
+          (fun y => (SymSum.branch (.atom (.boolVar n true)) (.inl x.1) (.inr y.1), y.2))) = _
+      have hUnit : symFreshVal tsSymPrimSig (fun _ => Unit) (.base .unit) (n + 1) = some ((), n + 1) := rfl
+      rw [hUnit]
+      dsimp only [Option.bind]
+      rw [hr]
+      rfl
 
-/-- Memoized symbolic evaluation table across all modules in a `VerifiedProject`. -/
-abbrev ProjectSymTable (p : VerifiedProject) :=
-  SymDAGTable tsSymPrimSig (fun _ => Unit) p.numMods
+private theorem symFreshVal_optRTy_isSome {τ : RTy tsPrimSig}
+    (hτ : ∀ n, ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) τ n = some (sv, n')) :
+    ∀ (opt : Bool) (n : Nat),
+      ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (optRTy opt τ) n = some (sv, n')
+  | false, n => hτ n
+  | true, n => by
+      rcases hτ (n + 1) with ⟨sa, n1, ha⟩
+      exact ⟨.branch (.atom (.boolVar n true)) (.inl sa) (.inr (.atom (.boolVar n1 true))), n1 + 1, by
+        simp [optRTy, symFreshVal, ha]⟩
 
-/-- Build the project-wide symbolic module table ONCE per `VerifiedProject`. -/
-def buildProjectSymTable (p : VerifiedProject) : ProjectSymTable p :=
-  evalSymDAGTable tsSymPrimSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) 0
+mutual
+  private theorem symFreshVal_baseTy_isSome :
+      ∀ (b : BaseTy) (n : Nat),
+        ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) b.toRTy n = some (sv, n')
+    | .str, n => ⟨.var n, n + 1, rfl⟩
+    | .big, n => ⟨.var n, n + 1, rfl⟩
+    | .bool, n => ⟨.atom (.boolVar n true), n + 1, rfl⟩
+    | .strEnum ls, n => symFreshVal_strEnum_isSome ls n
+    | .record fs, n => symFreshVal_fields_isSome fs n
+    | .union _ vs, n => symFreshVal_variants_isSome vs n
+    | .brand _ c, n => symFreshVal_baseTy_isSome c n
+
+  private theorem symFreshVal_fields_isSome :
+      ∀ (fs : List (String × Bool × BaseTy)) (n : Nat),
+        ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (fieldsToRTy fs) n = some (sv, n')
+    | [], n => ⟨(), n, rfl⟩
+    | (_, opt, b) :: rest, n => by
+        rcases symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome b) opt n with ⟨sa, n1, ha⟩
+        rcases symFreshVal_fields_isSome rest n1 with ⟨sr, n2, hr⟩
+        exact ⟨(sa, sr), n2, by simp [fieldsToRTy, symFreshVal, ha, hr]⟩
+
+  private theorem symFreshVal_variants_isSome :
+      ∀ (vs : List (String × List (String × Bool × BaseTy))) (n : Nat),
+        ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) (variantsToRTy vs) n = some (sv, n')
+    | [], n => ⟨(), n, rfl⟩
+    | [(_, fs)], n => symFreshVal_fields_isSome fs n
+    | (_, fs) :: v :: rest, n => by
+        rcases symFreshVal_fields_isSome fs (n + 1) with ⟨sa, n1, ha⟩
+        rcases symFreshVal_variants_isSome (v :: rest) n1 with ⟨sr, n2, hr⟩
+        exact ⟨.branch (.atom (.boolVar n true)) (.inl sa) (.inr sr), n2, by
+          simp [variantsToRTy, symFreshVal, ha, hr]⟩
+end
+
+/-- `symFreshVal` always succeeds on every erased first-order `DataTy.toRTy`. -/
+theorem symFreshVal_dataTy_isSome (d : DataTy) (n : Nat) :
+    ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (sv, n') :=
+  symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome d.base) d.opt n
+
+/-- Total computable fresh symbolic value allocator for any `DataTy`. -/
+def symFreshDataVal (d : DataTy) (n : Nat) :
+    SymVal tsSymPrimSig (fun _ => Unit) d.toRTy × Nat :=
+  match h : symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n with
+  | some pr => pr
+  | none =>
+      False.elim (by
+        rcases symFreshVal_dataTy_isSome d n with ⟨_, _, hs⟩
+        rw [hs] at h; cases h)
+
+theorem symFreshDataVal_eq (d : DataTy) (n : Nat) :
+    symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (symFreshDataVal d n) := by
+  dsimp only [symFreshDataVal]
+  split
+  · rename_i pr h; exact h
+  · rename_i h
+    rcases symFreshVal_dataTy_isSome d n with ⟨_, _, hs⟩
+    rw [hs] at h; cases h
+
+/-! ## 2. Project Symbolic Table (`ProjectSymTable`) & Topologically-Guarded Resolvers -/
+
+/-- Memoized modular symbolic evaluation table across all modules in a `VerifiedProject`.
+    - `exports[j]` holds module `j`'s symbolic export record (with contracted functions cut).
+    - `guardsBefore[i]` records ONLY the table guards accumulated strictly BEFORE module `i`
+      (modules `0 .. i - 1`), ensuring verifying module `i` never depends on modules `≥ i`. -/
+structure ProjectSymTable (p : VerifiedProject) where
+  exports      : Array (Option (SymExport tsSymPrimSig (fun _ => Unit)))
+  guards       : List SymBool
+  nextId       : Nat
+  guardsBefore : Array (List SymBool)
+
+/-- Table guards accumulated strictly before module `i` (modules `0 .. i - 1`). -/
+def ProjectSymTable.guardsFor {p : VerifiedProject} (tbl : ProjectSymTable p) (i : Fin p.numMods) :
+    List SymBool :=
+  tbl.guardsBefore.getD i.val tbl.guards
 
 private def buildDepSymEnvFromExports {n : Nat}
     (exports : Array (Option (SymExport tsSymPrimSig (fun _ => Unit)))) :
@@ -374,8 +473,9 @@ def ProjectSymTable.depSymEnv {p : VerifiedProject} (tbl : ProjectSymTable p) (k
     Option (SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl k).impTys) :=
   buildDepSymEnvFromExports tbl.exports (p.dag.deps k) (p.dag.impl k).impTys
 
-/-- Symbolic analogue of `VerifiedProject.resolvePredEnv`: resolves either self (`none`) or
-    cross-module (`some k`) predicate dependency environments in the SAME `ProjectSymTable`. -/
+/-- Topologically-guarded symbolic analogue of `VerifiedProject.resolvePredEnv`:
+    for `some k`, requires `k < selfIdx.val` so module `selfIdx` strictly reads ONLY strictly
+    earlier entries `j.val < selfIdx.val` of `tbl.exports`. -/
 def resolveSymPredEnv {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : Fin p.numMods)
     (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig)) :
     Option (SymEnv tsSymPrimSig (fun _ => Unit) impTys) :=
@@ -385,187 +485,29 @@ def resolveSymPredEnv {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx :
         (tbl.depSymEnv selfIdx).map fun senv => hImp ▸ senv
       else none
   | some k =>
-      if hLt : k < p.numMods then
-        let predIdx : Fin p.numMods := ⟨k, hLt⟩
+      if hLt : k < selfIdx.val then
+        let predIdx : Fin p.numMods := ⟨k, Nat.lt_trans hLt selfIdx.isLt⟩
         if hImp : (p.dag.impl predIdx).impTys = impTys then
           (tbl.depSymEnv predIdx).map fun senv => hImp ▸ senv
         else none
       else none
 
-/-- Symbolic analogue of `VerifiedProject.resolveCalleeDepEnv?` inside the SAME `ProjectSymTable`. -/
+/-- Topologically-guarded symbolic analogue of `VerifiedProject.resolveCalleeDepEnv?`:
+    for `some k`, requires `k < i.val` so module `i` strictly reads ONLY strictly earlier
+    entries `j.val < i.val` of `tbl.exports`. -/
 def resolveSymCalleeDepEnv {p : VerifiedProject} (tbl : ProjectSymTable p) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys) :=
   let targetIdx? : Option (Fin p.numMods) :=
     match cobl.calleeDepIdx? with
     | none   => some i
-    | some k => if hLt : k < p.numMods then some ⟨k, hLt⟩ else none
+    | some k => if hLt : k < i.val then some ⟨k, Nat.lt_trans hLt i.isLt⟩ else none
   match targetIdx? with
   | none => none
   | some calleeIdx =>
       if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
         (tbl.depSymEnv calleeIdx).map fun senv => hImp ▸ senv
       else none
-
-private theorem buildDepSymEnvFromExports_sound (p : VerifiedProject)
-    (arr : Array (Option (SymExport tsSymPrimSig (fun _ => Unit))))
-    (nid : Nat) (env : SymValEnv)
-    (hExp : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
-      arr[j.val]? = some (some exp) →
-      ∃ v : SemTy (fun _ => Unit) exp.1,
-        evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) j = some ⟨exp.1, v⟩ ∧
-        SymVal.Rel nid env exp.2 v) :
-    ∀ (deps : List (Fin p.numMods)) (impTys : List (RTy tsPrimSig))
-      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
-      buildDepSymEnvFromExports arr deps impTys = some senv →
-      ∃ depEnv : SemEnv (fun _ => Unit) impTys,
-        buildSemEnv (ρ := fun _ => Unit) impTys
-          (deps.map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)))) = some depEnv ∧
-        SymEnv.Rel nid env senv depEnv
-  | [], [], (), _ => ⟨(), rfl, trivial⟩
-  | [], _ :: _, _, h | _ :: _, [], _, h => by cases h
-  | j :: js, τ :: tys, _, h => by
-      dsimp [buildDepSymEnvFromExports] at h
-      cases hget : arr[j.val]? with
-      | none => simp [hget] at h
-      | some oexp =>
-        cases oexp with
-        | none => simp [hget] at h
-        | some exp =>
-          rcases exp with ⟨τ', sv⟩
-          simp only [hget] at h
-          by_cases hty : τ' = τ
-          · subst hty
-            simp only [↓reduceDIte] at h
-            cases hrest : buildDepSymEnvFromExports arr js tys with
-            | none => simp [hrest] at h
-            | some sRest =>
-              simp only [hrest, Option.map_some, Option.some.injEq] at h
-              subst h
-              rcases hExp j ⟨τ', sv⟩ hget with ⟨vJ, hevJ, hrJ⟩
-              rcases buildDepSymEnvFromExports_sound p arr nid env hExp js tys sRest hrest with
-                ⟨depRest, hBR, hrRest⟩
-              exact ⟨(vJ, depRest), by simp [buildSemEnv, hevJ, hBR], ⟨hrJ, hrRest⟩⟩
-          · simp [hty] at h
-
-/-- Shared-world Kripke invariant for a `ProjectSymTable`: ALL module dependency environments,
-    cross-module `PredRef` owner environments, and callee dependency environments live in ONE
-    shared `(tbl.nextId, env)` world. -/
-def ProjectSymTableSound (p : VerifiedProject) (tbl : ProjectSymTable p) (env : SymValEnv) : Prop :=
-  (∀ grd ∈ tbl.guards, StableTrue tbl.nextId env grd) ∧
-  (∀ (k : Fin p.numMods) (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl k).impTys),
-    tbl.depSymEnv k = some senv →
-    SymEnv.Rel tbl.nextId env senv (p.evalDepEnv k)) ∧
-  (∀ (selfIdx : Fin p.numMods) (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
-    (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
-    resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
-    ∃ depEnv, p.resolvePredEnv selfIdx modIdx? impTys = some depEnv ∧
-      SymEnv.Rel tbl.nextId env senv depEnv) ∧
-  (∀ (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (calleeSym : SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys),
-    resolveSymCalleeDepEnv tbl i cobl = some calleeSym →
-    ∃ calleeDepEnv, p.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
-      SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv)
-
-private theorem castSymEnv_rel_eq {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁ = Γ₂)
-    {n : Nat} {env : SymValEnv}
-    {sγ : SymEnv tsSymPrimSig (fun _ => Unit) Γ₁}
-    {γ : SemEnv (fun _ => Unit) Γ₁}
-    (hR : SymEnv.Rel n env sγ γ) :
-    SymEnv.Rel n env (hEq ▸ sγ) (hEq ▸ γ) := by
-  cases hEq
-  exact hR
-
-/-- Soundness of `buildProjectSymTable`: there exists ONE valuation `env` validating all
-    table guards, every module's `p.evalDepEnv k`, every `p.resolvePredEnv`, and every
-    `p.resolveCalleeDepEnv?` simultaneously. -/
-theorem buildProjectSymTable_sound (p : VerifiedProject) :
-    ∃ env : SymValEnv, ProjectSymTableSound p (buildProjectSymTable p) env := by
-  let tbl := buildProjectSymTable p
-  rcases (evalSymDAGTable_sound tsSymPrimSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) 0).2
-    SymValEnv.default with ⟨env, _, hGs, hExps⟩
-  have hDeps : ∀ (k : Fin p.numMods) (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl k).impTys),
-      tbl.depSymEnv k = some senv → SymEnv.Rel tbl.nextId env senv (p.evalDepEnv k) := by
-    intro k senv hDep
-    rcases buildDepSymEnvFromExports_sound p tbl.exports tbl.nextId env hExps
-      (p.dag.deps k) (p.dag.impl k).impTys senv hDep with ⟨depEnv, hBuild, hRel⟩
-    have hEq := Option.some.inj (hBuild.symm.trans (p.buildSemEnv_eq_evalDepEnv k))
-    subst hEq
-    exact hRel
-  have hPred : ∀ (selfIdx : Fin p.numMods) (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
-      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
-      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
-      ∃ depEnv, p.resolvePredEnv selfIdx modIdx? impTys = some depEnv ∧
-        SymEnv.Rel tbl.nextId env senv depEnv := by
-    intro selfIdx modIdx? impTys senv hRes
-    dsimp [resolveSymPredEnv] at hRes
-    cases modIdx? with
-    | none =>
-      by_cases hImp : (p.dag.impl selfIdx).impTys = impTys
-      · subst hImp
-        simp only [↓reduceDIte] at hRes
-        cases hd : tbl.depSymEnv selfIdx with
-        | none => simp [hd] at hRes
-        | some s0 =>
-          simp only [hd, Option.map_some, Option.some.injEq] at hRes
-          subst hRes
-          exact ⟨p.evalDepEnv selfIdx, by simp [VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf],
-            hDeps selfIdx s0 hd⟩
-      · simp [hImp] at hRes
-    | some k =>
-      by_cases hLt : k < p.numMods
-      · simp only [hLt, ↓reduceDIte] at hRes
-        by_cases hImp : (p.dag.impl ⟨k, hLt⟩).impTys = impTys
-        · subst hImp
-          simp only [↓reduceDIte] at hRes
-          cases hd : tbl.depSymEnv ⟨k, hLt⟩ with
-          | none => simp [hd] at hRes
-          | some s0 =>
-            simp only [hd, Option.map_some, Option.some.injEq] at hRes
-            subst hRes
-            exact ⟨p.evalDepEnv ⟨k, hLt⟩,
-              by simp [VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf, hLt],
-              hDeps ⟨k, hLt⟩ s0 hd⟩
-        · simp [hImp] at hRes
-      · simp [hLt] at hRes
-  have hCallee : ∀ (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
-      (calleeSym : SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys),
-      resolveSymCalleeDepEnv tbl i cobl = some calleeSym →
-      ∃ calleeDepEnv, p.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
-        SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv := by
-    intro i cobl calleeSym hRes
-    dsimp [resolveSymCalleeDepEnv] at hRes
-    cases hIdx : cobl.calleeDepIdx? with
-    | none =>
-      simp only [hIdx] at hRes
-      by_cases hImp : (p.dag.impl i).impTys = cobl.calleeImpTys
-      · simp only [hImp, ↓reduceDIte] at hRes
-        cases hd : tbl.depSymEnv i with
-        | none => simp [hd] at hRes
-        | some s0 =>
-          simp only [hd, Option.map_some, Option.some.injEq] at hRes
-          subst hRes
-          exact ⟨hImp ▸ p.evalDepEnv i,
-            by simp [VerifiedProject.resolveCalleeDepEnv?, hIdx, hImp],
-            castSymEnv_rel_eq hImp (hDeps i s0 hd)⟩
-      · simp [hImp] at hRes
-    | some k =>
-      simp only [hIdx] at hRes
-      by_cases hLt : k < p.numMods
-      · simp only [hLt, ↓reduceDIte] at hRes
-        by_cases hImp : (p.dag.impl ⟨k, hLt⟩).impTys = cobl.calleeImpTys
-        · simp only [hImp, ↓reduceDIte] at hRes
-          cases hd : tbl.depSymEnv ⟨k, hLt⟩ with
-          | none => simp [hd] at hRes
-          | some s0 =>
-            simp only [hd, Option.map_some, Option.some.injEq] at hRes
-            subst hRes
-            exact ⟨hImp ▸ p.evalDepEnv ⟨k, hLt⟩,
-              by simp [VerifiedProject.resolveCalleeDepEnv?, hIdx, hLt, hImp],
-              castSymEnv_rel_eq hImp (hDeps ⟨k, hLt⟩ s0 hd)⟩
-        · simp [hImp] at hRes
-      · simp [hLt] at hRes
-  exact ⟨env, hGs, hDeps, hPred, hCallee⟩
 
 /-! ## 3. Full Structural `RefParams` / `RefOf` / `RefBaseTy` Symbolic Assumption Encoder -/
 
@@ -598,7 +540,12 @@ def symValidPredRef {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : F
     symDenote tsSymPrimSig pr.predTerm (sv, depSymEnv) n
 
 private theorem symValidPredRef_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods)
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv)
     {carrier : RTy tsPrimSig} (pr : PredRef p.pol carrier)
     (sv : SymVal tsSymPrimSig (fun _ => Unit) carrier) (v : SemTy (fun _ => Unit) carrier)
     (n : Nat) (env : SymValEnv) (hle : tbl.nextId ≤ n) (hAg0 : AgreesBelow tbl.nextId env0 env)
@@ -607,13 +554,13 @@ private theorem symValidPredRef_sound {p : VerifiedProject} {tbl : ProjectSymTab
     (hEnc : symValidPredRef tbl selfIdx pr sv n = some (g, cs, n')) :
     n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
       (∀ c ∈ cs, StableTrue n' env' c) ∧
-      (∀ env'', AgreesBelow n' env' env'' → g.eval env'' = pr.evalAt (p.resolvePredEnv selfIdx) v) := by
+      (∀ env'', AgreesBelow n' env' env'' → g.eval env'' = pr.evalAt resolveEnv v) := by
   dsimp [symValidPredRef] at hEnc
   cases hRes : resolveSymPredEnv tbl selfIdx pr.predModIdx? pr.predImpTys with
   | none => simp [hRes] at hEnc
   | some depSymEnv =>
     simp only [hRes, Option.map_some, Option.some.injEq] at hEnc
-    rcases hTbl.2.2.1 selfIdx pr.predModIdx? pr.predImpTys depSymEnv hRes with
+    rcases hPred pr.predModIdx? pr.predImpTys depSymEnv hRes with
       ⟨depEnv, hPredRes, hDepRel⟩
     have hDepRelN : SymEnv.Rel n env depSymEnv depEnv := SymEnv.Rel.mono hle hAg0 hDepRel
     have hDen := symDenote_sound tsSymPrimSig pr.predTerm (sv, depSymEnv) (v, depEnv) n env ⟨hsv, hDepRelN⟩
@@ -636,7 +583,12 @@ def symValidPredRefs {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : 
           (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
 
 private theorem symValidPredRefs_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods)
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv)
     {carrier : RTy tsPrimSig} :
     ∀ (refs : List (PredRef p.pol carrier))
       (sv : SymVal tsSymPrimSig (fun _ => Unit) carrier) (v : SemTy (fun _ => Unit) carrier)
@@ -647,7 +599,7 @@ private theorem symValidPredRefs_sound {p : VerifiedProject} {tbl : ProjectSymTa
         n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
           (∀ c ∈ cs, StableTrue n' env' c) ∧
           (∀ env'', AgreesBelow n' env' env'' →
-            g.eval env'' = PredRef.allValidAt (p.resolvePredEnv selfIdx) refs v)
+            g.eval env'' = PredRef.allValidAt resolveEnv refs v)
   | [], _, _, n, env, _, _, _, _, _, _, hEnc => by
       cases hEnc
       exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
@@ -664,9 +616,9 @@ private theorem symValidPredRefs_sound {p : VerifiedProject} {tbl : ProjectSymTa
           rcases r2 with ⟨g2, cs2, n2⟩
           simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
           rcases hEnc with ⟨rfl, rfl, rfl⟩
-          rcases symValidPredRef_sound hTbl selfIdx pr sv v n env hle hAg0 hsv h1 with
+          rcases symValidPredRef_sound hPred pr sv v n env hle hAg0 hsv h1 with
             ⟨hn1, env1, hAg1, hcs1, hg1⟩
-          rcases symValidPredRefs_sound hTbl selfIdx rest sv v n1 env1
+          rcases symValidPredRefs_sound hPred rest sv v n1 env1
             (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
             (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
           refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -827,7 +779,12 @@ def symValidOptWith {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : F
           (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
 
 private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods)
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv)
     (opt : Bool) {b : BaseTy}
     {symCheck : SymVal tsSymPrimSig (fun _ => Unit) b.toRTy → Nat → Option (SymBool × List SymBool × Nat)}
     {semCheck : SemTy (fun _ => Unit) b.toRTy → Bool}
@@ -849,7 +806,7 @@ private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTab
     n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
       (∀ c ∈ cs, StableTrue n' env' c) ∧
       (∀ env'', AgreesBelow n' env' env'' →
-        g.eval env'' = validOptWith (p.resolvePredEnv selfIdx) opt semCheck optRefs v) := by
+        g.eval env'' = validOptWith resolveEnv opt semCheck optRefs v) := by
   cases opt with
   | false =>
     dsimp [symValidOptWith] at hEnc
@@ -865,7 +822,7 @@ private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTab
         simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
         rcases hEnc with ⟨rfl, rfl, rfl⟩
         rcases hBase sv v n env hle hAg0 hsv h1 with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-        rcases symValidPredRefs_sound hTbl selfIdx optRefs sv v n1 env1
+        rcases symValidPredRefs_sound hPred optRefs sv v n1 env1
           (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
           (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
         refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -897,7 +854,7 @@ private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTab
             exact ⟨Nat.le_refl k, envK, AgreesBelow.refl k envK, (fun _ h => nomatch h), fun _ _ => rfl⟩)
           sv v n env hle hAg0 hsv h1
         rcases hSum with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-        rcases symValidPredRefs_sound hTbl selfIdx optRefs sv v n1 env1
+        rcases symValidPredRefs_sound hPred optRefs sv v n1 env1
           (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
           (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
         refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -965,7 +922,12 @@ end
 
 mutual
   private theorem symValidBase_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-      {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods) :
+      {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+      (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+        (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+        resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+        ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+          SymEnv.Rel tbl.nextId env0 senv depEnv) :
       ∀ {b : BaseTy} (rb : RefBaseTy p.pol b)
         (sv : SymVal tsSymPrimSig (fun _ => Unit) b.toRTy)
         (v : SemTy (fun _ => Unit) b.toRTy)
@@ -976,19 +938,19 @@ mutual
           n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
             (∀ c ∈ cs, StableTrue n' env' c) ∧
             (∀ env'', AgreesBelow n' env' env'' →
-              g.eval env'' = rb.validAt (p.resolvePredEnv selfIdx) v)
+              g.eval env'' = rb.validAt resolveEnv v)
     | .str, .str refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        exact symValidPredRefs_sound hTbl selfIdx refs sv v n env hle hAg0 hsv hEnc
+        exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
     | .big, .big refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        exact symValidPredRefs_sound hTbl selfIdx refs sv v n env hle hAg0 hsv hEnc
+        exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
     | .bool, .bool refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        exact symValidPredRefs_sound hTbl selfIdx refs sv v n env hle hAg0 hsv hEnc
+        exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
     | .strEnum _, .strEnum _ refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        exact symValidPredRefs_sound hTbl selfIdx refs sv v n env hle hAg0 hsv hEnc
+        exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
     | .record _, .record fs refs, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
         rw [symValidBase] at hEnc
         cases h1 : symValidFields tbl selfIdx fs sv n with
@@ -1002,9 +964,9 @@ mutual
             rcases r2 with ⟨g2, cs2, n2⟩
             simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
             rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidFields_sound hTbl selfIdx fs sv v n env hle hAg0 hsv h1 with
+            rcases symValidFields_sound hPred fs sv v n env hle hAg0 hsv h1 with
               ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hTbl selfIdx refs sv v n1 env1
+            rcases symValidPredRefs_sound hPred refs sv v n1 env1
               (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
               (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
             refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -1027,9 +989,9 @@ mutual
             rcases r2 with ⟨g2, cs2, n2⟩
             simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
             rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidVariants_sound hTbl selfIdx vs sv v n env hle hAg0 hsv h1 with
+            rcases symValidVariants_sound hPred vs sv v n env hle hAg0 hsv h1 with
               ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hTbl selfIdx refs sv v n1 env1
+            rcases symValidPredRefs_sound hPred refs sv v n1 env1
               (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
               (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
             refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -1052,9 +1014,9 @@ mutual
             rcases r2 with ⟨g2, cs2, n2⟩
             simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
             rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidBase_sound hTbl selfIdx inner sv v n env hle hAg0 hsv h1 with
+            rcases symValidBase_sound hPred inner sv v n env hle hAg0 hsv h1 with
               ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hTbl selfIdx refs sv v n1 env1
+            rcases symValidPredRefs_sound hPred refs sv v n1 env1
               (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
               (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
             refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -1067,7 +1029,12 @@ mutual
   termination_by _ rb _ _ _ _ _ _ _ _ _ _ _ => sizeOf rb
 
   private theorem symValidFields_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-      {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods) :
+      {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+      (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+        (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+        resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+        ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+          SymEnv.Rel tbl.nextId env0 senv depEnv) :
       ∀ {fs : List (String × Bool × BaseTy)} (rfs : RefFields p.pol fs)
         (sv : SymVal tsSymPrimSig (fun _ => Unit) (fieldsToRTy fs))
         (v : SemTy (fun _ => Unit) (fieldsToRTy fs))
@@ -1078,7 +1045,7 @@ mutual
           n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
             (∀ c ∈ cs, StableTrue n' env' c) ∧
             (∀ env'', AgreesBelow n' env' env'' →
-              g.eval env'' = RefFields.validAt (p.resolvePredEnv selfIdx) rfs v)
+              g.eval env'' = RefFields.validAt resolveEnv rfs v)
     | [], .nil, (), (), n, env, _, _, _, _, _, _, hEnc => by
         rw [symValidFields] at hEnc
         cases hEnc
@@ -1096,10 +1063,10 @@ mutual
             rcases r2 with ⟨g2, cs2, n2⟩
             simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
             rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidOptWith_sound hTbl selfIdx opt
-              (fun sa x k envK hk hAgK hR => symValidBase_sound hTbl selfIdx hb sa x k envK hk hAgK hR)
+            rcases symValidOptWith_sound hPred opt
+              (fun sa x k envK hk hAgK hR => symValidBase_sound hPred hb sa x k envK hk hAgK hR)
               hOpt sv v n env hle hAg0 hsv.1 h1 with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidFields_sound hTbl selfIdx tl sr r n1 env1
+            rcases symValidFields_sound hPred tl sr r n1 env1
               (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
               (SymVal.Rel.mono hn1 hAg1 hsv.2) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
             refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -1112,7 +1079,12 @@ mutual
   termination_by _ rfs _ _ _ _ _ _ _ _ _ _ _ => sizeOf rfs
 
   private theorem symValidVariants_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-      {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods) :
+      {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+      (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+        (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+        resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+        ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+          SymEnv.Rel tbl.nextId env0 senv depEnv) :
       ∀ {vs : List (String × List (String × Bool × BaseTy))} (rvs : RefVariants p.pol vs)
         (sv : SymVal tsSymPrimSig (fun _ => Unit) (variantsToRTy vs))
         (v : SemTy (fun _ => Unit) (variantsToRTy vs))
@@ -1123,22 +1095,22 @@ mutual
           n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
             (∀ c ∈ cs, StableTrue n' env' c) ∧
             (∀ env'', AgreesBelow n' env' env'' →
-              g.eval env'' = RefVariants.validAt (p.resolvePredEnv selfIdx) rvs v)
+              g.eval env'' = RefVariants.validAt resolveEnv rvs v)
     | [], .nil, (), (), n, env, _, _, _, _, _, _, hEnc => by
         rw [symValidVariants] at hEnc
         cases hEnc
         exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
     | [(_, _)], .cons _ fs .nil, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidVariants] at hEnc
-        exact symValidFields_sound hTbl selfIdx fs sv v n env hle hAg0 hsv hEnc
+        exact symValidFields_sound hPred fs sv v n env hle hAg0 hsv hEnc
     | (_, _) :: _ :: _, .cons _ fs (.cons t₂ fs₂ rest), sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidVariants] at hEnc
         rcases symValidSum_sound (tblN := tbl.nextId) (env0 := env0)
-          (gl := RefFields.validAt (p.resolvePredEnv selfIdx) fs)
-          (gr := RefVariants.validAt (p.resolvePredEnv selfIdx) (.cons t₂ fs₂ rest))
-          (fun sa x k envK hk hAgK hR => symValidFields_sound hTbl selfIdx fs sa x k envK hk hAgK hR)
+          (gl := RefFields.validAt resolveEnv fs)
+          (gr := RefVariants.validAt resolveEnv (.cons t₂ fs₂ rest))
+          (fun sa x k envK hk hAgK hR => symValidFields_sound hPred fs sa x k envK hk hAgK hR)
           (fun sb y k envK hk hAgK hR =>
-            symValidVariants_sound hTbl selfIdx (.cons t₂ fs₂ rest) sb y k envK hk hAgK hR)
+            symValidVariants_sound hPred (.cons t₂ fs₂ rest) sb y k envK hk hAgK hR)
           sv v n env hle hAg0 hsv hEnc with ⟨hn', env', hAg', hcs', hg'⟩
         refine ⟨hn', env', hAg', hcs', fun e'' hA => ?_⟩
         rw [hg' e'' hA]
@@ -1154,7 +1126,12 @@ def symValidOf {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : Fin p.
   symValidOptWith tbl selfIdx d.opt (symValidBase tbl selfIdx r.base) r.optRefs sv n
 
 private theorem symValidOf_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods)
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv)
     {d : DataTy} (r : RefOf p.pol d)
     (sv : SymVal tsSymPrimSig (fun _ => Unit) d.toRTy) (v : SemTy (fun _ => Unit) d.toRTy)
     (n : Nat) (env : SymValEnv) (hle : tbl.nextId ≤ n) (hAg0 : AgreesBelow tbl.nextId env0 env)
@@ -1164,9 +1141,9 @@ private theorem symValidOf_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
     n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
       (∀ c ∈ cs, StableTrue n' env' c) ∧
       (∀ env'', AgreesBelow n' env' env'' →
-        g.eval env'' = r.validAt (p.resolvePredEnv selfIdx) v) :=
-  symValidOptWith_sound hTbl selfIdx d.opt
-    (fun sa x k envK hk hAgK hR => symValidBase_sound hTbl selfIdx r.base sa x k envK hk hAgK hR)
+        g.eval env'' = r.validAt resolveEnv v) :=
+  symValidOptWith_sound hPred d.opt
+    (fun sa x k envK hk hAgK hR => symValidBase_sound hPred r.base sa x k envK hk hAgK hR)
     r.optRefs sv v n env hle hAg0 hsv hEnc
 
 /-- Full structural symbolic assumption encoder for parameter telescopes `RefParams`. -/
@@ -1181,7 +1158,12 @@ def symValidParams {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : Fi
           (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
 
 private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods) :
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv) :
     ∀ {ds : List DataTy} (rps : RefParams p.pol ds)
       (sγ : SymEnv tsSymPrimSig (fun _ => Unit) (ds.map DataTy.toRTy))
       (γ : SemEnv (fun _ => Unit) (ds.map DataTy.toRTy))
@@ -1192,7 +1174,7 @@ private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSy
         n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
           (∀ c ∈ cs, StableTrue n' env' c) ∧
           (∀ env'', AgreesBelow n' env' env'' →
-            g.eval env'' = rps.allValidAt (p.resolvePredEnv selfIdx) γ)
+            g.eval env'' = rps.allValidAt resolveEnv γ)
   | [], .nil, (), (), n, env, _, _, _, _, _, _, hEnc => by
       cases hEnc
       exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
@@ -1209,9 +1191,9 @@ private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSy
           rcases r2 with ⟨g2, cs2, n2⟩
           simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
           rcases hEnc with ⟨rfl, rfl, rfl⟩
-          rcases symValidOf_sound hTbl selfIdx h sv v n env hle hAg0 hR.1 h1 with
+          rcases symValidOf_sound hPred h sv v n env hle hAg0 hR.1 h1 with
             ⟨hn1, env1, hAg1, hcs1, hg1⟩
-          rcases symValidParams_eval_sound hTbl selfIdx tl sγ γ n1 env1
+          rcases symValidParams_eval_sound hPred tl sγ γ n1 env1
             (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
             (SymEnv.Rel.mono hn1 hAg1 hR.2) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
           refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
@@ -1222,616 +1204,1098 @@ private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSy
           · simp only [SymBool.eval_mkAnd, RefParams.allValidAt]
             rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
 
-/-- Soundness of `symValidParams`: whenever `paramRefs.allValidAt (p.resolvePredEnv selfIdx) paramEnv = true`
+/-- Soundness of `symValidParams`: whenever `paramRefs.allValidAt resolveEnv paramEnv = true`
     and `SymEnv.Rel n env paramSymEnv paramEnv`, the returned `(refGuard, refCs, n')` yields an
     extension `env'` agreeing below `n` where `refGuard` and all `g ∈ refCs` are `StableTrue n' env'`. -/
 theorem symValidParams_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
-    {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0) (selfIdx : Fin p.numMods)
+    {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
+    (hPred : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env0 senv depEnv)
     {ds : List DataTy} (paramRefs : RefParams p.pol ds)
     (paramSymEnv : SymEnv tsSymPrimSig (fun _ => Unit) (ds.map DataTy.toRTy))
     (paramEnv : SemEnv (fun _ => Unit) (ds.map DataTy.toRTy))
     (n : Nat) (env : SymValEnv) (hle : tbl.nextId ≤ n) (hAg0 : AgreesBelow tbl.nextId env0 env)
     (hRel : SymEnv.Rel n env paramSymEnv paramEnv)
-    (hValid : paramRefs.allValidAt (p.resolvePredEnv selfIdx) paramEnv = true)
+    (hValid : paramRefs.allValidAt resolveEnv paramEnv = true)
     {refGuard : SymBool} {refCs : List SymBool} {n' : Nat}
     (hEnc : symValidParams tbl selfIdx paramRefs paramSymEnv n = some (refGuard, refCs, n')) :
     n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
       StableTrue n' env' refGuard ∧ (∀ g ∈ refCs, StableTrue n' env' g) := by
-  rcases symValidParams_eval_sound hTbl selfIdx paramRefs paramSymEnv paramEnv n env hle hAg0 hRel hEnc with
+  rcases symValidParams_eval_sound hPred paramRefs paramSymEnv paramEnv n env hle hAg0 hRel hEnc with
     ⟨hn', env', hAg', hcs', hg'⟩
   exact ⟨hn', env', hAg', fun e'' hA => (hg' e'' hA).trans hValid, hcs'⟩
 
-/-! ## 4. Unit-Propagating Guarded Refuter (`arithCheckGuardedBool`) & Top-Level Dischargers -/
+/-! ## 4. Symbolic Contract Cut (`cutSymFn`, `abstractExports`, `buildModularSymTable`) -/
+
+/-- Look up a non-trivial (`!ec.ens.isLitTrue`) export contract matching `(name, sig)`. -/
+def findCutContract {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
+    (contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig))
+    (name : String) (sig : FnSig) : Option (ExportContract pol m impTys sig) :=
+  match contracts.find? (fun entry => entry.1 == name) with
+  | some (_, ⟨sig', ec⟩) =>
+      if hSig : sig' = sig then
+        if !ec.ens.isLitTrue then some (hSig ▸ ec) else none
+      else none
+  | none => none
+
+private theorem findCutContract_mem {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
+    {contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig)}
+    {name : String} {sig : FnSig} {ec : ExportContract pol m impTys sig}
+    (hFind : findCutContract contracts name sig = some ec) :
+    (name, ⟨sig, ec⟩) ∈ contracts ∧ ec.ens.isLitTrue = false := by
+  dsimp [findCutContract] at hFind
+  cases hf : contracts.find? (fun entry => entry.1 == name) with
+  | none => simp [hf] at hFind
+  | some entry =>
+    rcases entry with ⟨k, ⟨sig', ec'⟩⟩
+    simp only [hf] at hFind
+    have hkEq : k = name := eq_of_beq (by simpa using List.find?_some hf)
+    have hMem := List.mem_of_find?_eq_some hf
+    subst hkEq
+    by_cases hSig : sig' = sig
+    · subst hSig
+      simp only [↓reduceDIte] at hFind
+      cases hTriv : ec'.ens.isLitTrue with
+      | true => simp [hTriv] at hFind
+      | false =>
+        simp only [hTriv, Bool.not_false, ↓reduceIte, Option.some.injEq] at hFind
+        subst hFind
+        exact ⟨hMem, hTriv⟩
+    · simp [hSig] at hFind
+
+/-- Curried symbolic contract-cut constructor handling all arities `0..N`:
+    - 0-arg (`ps = []`) allocates immediately at counter `n` (table-build time);
+    - ≥ 1-arg delays allocation until all symbolic arguments are supplied at call time. -/
+private def currySymCut {ret : RTy tsPrimSig} :
+    (ps : List DataTy) →
+    (SymEnv tsSymPrimSig (fun _ => Unit) (ps.map DataTy.toRTy) → Nat →
+      SymVal tsSymPrimSig (fun _ => Unit) ret × List SymBool × Nat) →
+    Nat →
+    SymVal tsSymPrimSig (fun _ => Unit) (paramsToRTy ps ret) × List SymBool × Nat
+  | [], body, n => body () n
+  | _ :: [], body, n =>
+      (fun sx m => body (sx, ()) m, [], n)
+  | _ :: p1 :: ps, body, n =>
+      (fun sx m =>
+        currySymCut (p1 :: ps) (fun rest m' => body (sx, rest) m') m,
+       [], n)
+
+private theorem evalAppEnv_paramsToRTy_cons {ret : RTy tsPrimSig}
+    (p0 : DataTy) (ps : List DataTy)
+    (f : SemTy (fun _ => Unit) (paramsToRTy (p0 :: ps) ret))
+    (a : SemTy (fun _ => Unit) p0.toRTy)
+    (rest : SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)) :
+    evalAppEnv (paramsToRTy_eq_arrs (p0 :: ps) ret ▸ f) (a, rest) =
+      evalAppEnv (paramsToRTy_eq_arrs ps ret ▸ f a) rest := by
+  have hAux : ∀ {τ₁ τ₂ : RTy tsPrimSig} (h : τ₁ = τ₂)
+      (g : SemTy (fun _ => Unit) (.arr p0.toRTy τ₁)),
+      ((congrArg (RTy.arr p0.toRTy) h ▸ g) : SemTy (fun _ => Unit) (.arr p0.toRTy τ₂)) a =
+        h ▸ g a := by
+    intro τ₁ τ₂ h g
+    cases h
+    rfl
+  exact congrArg (fun fn => evalAppEnv fn rest) (hAux (paramsToRTy_eq_arrs ps ret) f)
+
+private theorem currySymCut_sound {ret : RTy tsPrimSig} :
+    ∀ (ps : List DataTy)
+      (body : SymEnv tsSymPrimSig (fun _ => Unit) (ps.map DataTy.toRTy) → Nat →
+        SymVal tsSymPrimSig (fun _ => Unit) ret × List SymBool × Nat)
+      (f : SemTy (fun _ => Unit) (paramsToRTy ps ret))
+      (n : Nat) (env : SymValEnv),
+      (∀ (m : Nat) (env' : SymValEnv), n ≤ m → AgreesBelow n env env' →
+        ∀ (sargs : SymEnv tsSymPrimSig (fun _ => Unit) (ps.map DataTy.toRTy))
+          (args : SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)),
+          SymEnv.Rel m env' sargs args →
+          let (sr, cs, m') := body sargs m
+          m ≤ m' ∧ ∃ env'', AgreesBelow m env' env'' ∧
+            (∀ g ∈ cs, StableTrue m' env'' g) ∧
+            SymVal.Rel m' env'' sr (evalAppEnv (paramsToRTy_eq_arrs ps ret ▸ f) args)) →
+      let (sv, cs, n') := currySymCut ps body n
+      n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
+        (∀ g ∈ cs, StableTrue n' env' g) ∧
+        SymVal.Rel n' env' sv f
+  | [], body, f, n, env, hBody =>
+      hBody n env (Nat.le_refl n) (AgreesBelow.refl n env) () () trivial
+  | p0 :: [], body, f, n, env, hBody => by
+      dsimp [currySymCut]
+      refine ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), ?_⟩
+      intro m hm env' hAg sx x hrx
+      exact hBody m env' hm hAg (sx, ()) (x, ()) ⟨hrx, trivial⟩
+  | p0 :: p1 :: ps, body, f, n, env, hBody => by
+      dsimp [currySymCut]
+      refine ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), ?_⟩
+      intro m hm env' hAg sx x hrx
+      exact currySymCut_sound (p1 :: ps) (fun rest m' => body (sx, rest) m') (f x) m env'
+        (fun m2 env2 hm2 hAg2 srest rest hRest => by
+          have hStep := hBody m2 env2 (Nat.le_trans hm hm2) (hAg.trans (hAg2.mono hm))
+            (sx, srest) (x, rest) ⟨SymVal.Rel.mono hm2 hAg2 hrx, hRest⟩
+          rwa [evalAppEnv_paramsToRTy_cons p0 (p1 :: ps) f x rest] at hStep)
+
+/-- **Symbolic Contract Cut (`cutSymFn`)**: replaces a contracted exported function with a fresh
+    symbolic return value constrained solely by `(paramRefs ∧ req) → ens` (ZERO reference to the
+    function's implementation body!). -/
+def cutSymFn {p : VerifiedProject} (tbl_j : ProjectSymTable p) (j : Fin p.numMods)
+    (depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys)
+    (sig : FnSig)
+    (ec : ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig)
+    (n : Nat) :
+    SymVal tsSymPrimSig (fun _ => Unit) sig.toRTy × List SymBool × Nat :=
+  currySymCut sig.params (fun sargs m =>
+    let (sr, m1) := symFreshDataVal sig.ret m
+    match symValidParams tbl_j j ec.paramRefs sargs m1 with
+    | none => (sr, [], m1)
+    | some (sParamValid, csParam, m2) =>
+        let fullArgs := appendSymEnv sargs depSymEnv_j
+        let (sReq, csReq, m3) := symDenote tsSymPrimSig ec.req fullArgs m2
+        let (sEns, csEns, m4) := symDenote tsSymPrimSig ec.ens (sr, fullArgs) m3
+        let implGuard := SymBool.mkOr (SymBool.mkNot (SymBool.mkAnd sParamValid sReq)) sEns
+        (sr, implGuard :: csEns ++ csReq ++ csParam, m4)) n
+
+private theorem cutSymFn_sound {p : VerifiedProject} {tbl_j : ProjectSymTable p} {j : Fin p.numMods}
+    {resolveEnv_j : PredEnvResolver} {depEnv_j : SemEnv (fun _ => Unit) (p.dag.impl j).impTys}
+    {env_j : SymValEnv}
+    (hPred_j : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl_j j modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv_j modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl_j.nextId env_j senv depEnv)
+    {depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys}
+    (hDep_j : SymEnv.Rel tbl_j.nextId env_j depSymEnv_j depEnv_j)
+    {sig : FnSig}
+    (ec : ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig)
+    (f : SemTy (fun _ => Unit) sig.toRTy)
+    (hSat : ec.satisfiedAt resolveEnv_j depEnv_j f)
+    (n : Nat) (env : SymValEnv)
+    (hle_j : tbl_j.nextId ≤ n) (hAg_j : AgreesBelow tbl_j.nextId env_j env) :
+    let (sv, cs, n') := cutSymFn tbl_j j depSymEnv_j sig ec n
+    n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
+      (∀ g ∈ cs, StableTrue n' env' g) ∧
+      SymVal.Rel n' env' sv f := by
+  dsimp [cutSymFn]
+  apply currySymCut_sound sig.params _ f n env
+  intro m env' hm hAg' sargs args hArgs
+  have hFreshEq := symFreshDataVal_eq sig.ret m
+  have hFresh := symFreshVal_sound tsSymPrimSig (fun _ => Unit) sig.ret.toRTy m
+    (symFreshDataVal sig.ret m).1 (symFreshDataVal sig.ret m).2 hFreshEq
+  let sr := (symFreshDataVal sig.ret m).1
+  let m1 := (symFreshDataVal sig.ret m).2
+  let v : SemTy (fun _ => Unit) sig.ret.toRTy := evalAppEnv (sig.toRTy_eq_arrs ▸ f) args
+  rcases hFresh.2 v env' with ⟨env1, hAg1, hrSr⟩
+  have hm1 : m ≤ m1 := hFresh.1
+  have hle_j1 : tbl_j.nextId ≤ m1 := Nat.le_trans hle_j (Nat.le_trans hm hm1)
+  have hAg_j1 : AgreesBelow tbl_j.nextId env_j env1 :=
+    hAg_j.trans ((hAg'.trans (hAg1.mono hm)).mono hle_j)
+  have hArgs1 : SymEnv.Rel m1 env1 sargs args := SymEnv.Rel.mono hm1 hAg1 hArgs
+  dsimp only
+  cases hVP : symValidParams tbl_j j ec.paramRefs sargs m1 with
+  | none =>
+    exact ⟨hm1, env1, hAg1, (fun _ h => nomatch h), hrSr⟩
+  | some pVP =>
+    rcases pVP with ⟨sParamValid, csParam, m2⟩
+    dsimp only
+    rcases symValidParams_eval_sound hPred_j ec.paramRefs sargs args m1 env1 hle_j1 hAg_j1 hArgs1 hVP with
+      ⟨hm2, env2, hAg2, hcsParam, hParamEval⟩
+    have hle_j2 : tbl_j.nextId ≤ m2 := Nat.le_trans hle_j1 hm2
+    have hAg_j2 : AgreesBelow tbl_j.nextId env_j env2 := hAg_j1.trans (hAg2.mono hle_j1)
+    have hFull2 : SymEnv.Rel m2 env2 (appendSymEnv sargs depSymEnv_j) (appendEnv args depEnv_j) :=
+      appendSymEnv_rel (SymEnv.Rel.mono hm2 hAg2 hArgs1) (SymEnv.Rel.mono hle_j2 hAg_j2 hDep_j)
+    rcases symDenote_sound tsSymPrimSig ec.req (appendSymEnv sargs depSymEnv_j)
+        (appendEnv args depEnv_j) m2 env2 hFull2 with
+      ⟨hm3, env3, hAg3, hcsReq, hReqEval⟩
+    let fullArgs := appendSymEnv sargs depSymEnv_j
+    let rReq := symDenote tsSymPrimSig ec.req fullArgs m2
+    have hFull3 : SymEnv.Rel rReq.2.2 env3 fullArgs (appendEnv args depEnv_j) :=
+      SymEnv.Rel.mono hm3 hAg3 hFull2
+    have hSr3 : SymVal.Rel rReq.2.2 env3 sr v :=
+      SymVal.Rel.mono (Nat.le_trans hm2 hm3) (hAg2.trans (hAg3.mono hm2)) hrSr
+    rcases symDenote_sound tsSymPrimSig ec.ens (sr, fullArgs) (v, appendEnv args depEnv_j)
+        rReq.2.2 env3 ⟨hSr3, hFull3⟩ with
+      ⟨hm4, env4, hAg4, hcsEns, hEnsEval⟩
+    let rEns := symDenote tsSymPrimSig ec.ens (sr, fullArgs) rReq.2.2
+    have hm14 : m1 ≤ rEns.2.2 := Nat.le_trans hm2 (Nat.le_trans hm3 hm4)
+    have hm24 : m2 ≤ rEns.2.2 := Nat.le_trans hm3 hm4
+    have hAg24 : AgreesBelow m2 env2 env4 := hAg3.trans (hAg4.mono hm3)
+    have hAg14 : AgreesBelow m1 env1 env4 := hAg2.trans (hAg24.mono hm2)
+    refine ⟨Nat.le_trans hm1 hm14, env4, hAg1.trans (hAg14.mono hm1), ?_,
+      SymVal.Rel.mono hm14 hAg14 hrSr⟩
+    intro g hg
+    rcases List.mem_cons.mp hg with rfl | hgRest
+    · intro e'' hAe''
+      have hP : sParamValid.eval e'' = ec.paramRefs.allValidAt resolveEnv_j args :=
+        hParamEval e'' (hAg24.trans (hAe''.mono hm24))
+      have hR : rReq.1.eval e'' = denote (ρ := fun _ => Unit) ec.req (appendEnv args depEnv_j) :=
+        hReqEval e'' (hAg4.trans (hAe''.mono hm4))
+      have hE : rEns.1.eval e'' = denote (ρ := fun _ => Unit) ec.ens (v, appendEnv args depEnv_j) :=
+        hEnsEval e'' hAe''
+      rw [SymBool.eval_mkOr, SymBool.eval_mkNot, SymBool.eval_mkAnd, hP, hR, hE]
+      cases hPv : ec.paramRefs.allValidAt resolveEnv_j args with
+      | false => rfl
+      | true =>
+        cases hRv : denote (ρ := fun _ => Unit) ec.req (appendEnv args depEnv_j) with
+        | false => rfl
+        | true =>
+          have hEv := hSat args hPv hRv
+          simp [v, hEv]
+    · rcases List.mem_append.mp hgRest with h12 | h3
+      · rcases List.mem_append.mp h12 with h1 | h2
+        · exact hcsEns g h1
+        · exact (hcsReq g h2).mono hm4 hAg4
+      · exact (hcsParam g h3).mono hm24 hAg24
+
+/-- Walk a module's export record, replacing every contracted (`!ec.ens.isLitTrue`) exported
+    function with its contract-cut `cutSymFn` while keeping uncontracted helpers and value
+    exports transparent. -/
+def abstractExports {p : VerifiedProject} (tbl_j : ProjectSymTable p) (j : Fin p.numMods)
+    (depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys)
+    (contracts : List (String × Σ sig : FnSig,
+      ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig))
+    (seen : List String) :
+    (es : List (String × ExportSig)) →
+    SymVal tsSymPrimSig (fun _ => Unit) (exportsToRTy es) → Nat →
+    SymVal tsSymPrimSig (fun _ => Unit) (exportsToRTy es) × List SymBool × Nat
+  | [], (), n => ((), [], n)
+  | (name, .val _) :: rest, (sv, sRest), n =>
+      let (sRest', csRest, n') := abstractExports tbl_j j depSymEnv_j contracts (name :: seen) rest sRest n
+      ((sv, sRest'), csRest, n')
+  | (name, .fn sig) :: rest, (sv, sRest), n =>
+      let (sv', cs1, n1) :=
+        if seen.contains name then (sv, [], n)
+        else match findCutContract contracts name sig with
+        | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
+        | none    => (sv, [], n)
+      let (sRest', csRest, n2) := abstractExports tbl_j j depSymEnv_j contracts (name :: seen) rest sRest n1
+      ((sv', sRest'), csRest ++ cs1, n2)
+
+/-- Single-module step building `ProjectSymTable` with Symbolic Contract Cut. -/
+private def buildModularSymTableOne (p : VerifiedProject) (j : Fin p.numMods)
+    (tbl : ProjectSymTable p) : ProjectSymTable p :=
+  let guardsBefore' := tbl.guardsBefore.push tbl.guards
+  match tbl.depSymEnv j with
+  | none =>
+      { exports      := tbl.exports.push none
+        guards       := tbl.guards
+        nextId       := tbl.nextId
+        guardsBefore := guardsBefore' }
+  | some depSymEnv =>
+      let (svBody, csBody, nBodyRaw) := symDenote tsSymPrimSig (p.dag.impl j).base.body depSymEnv tbl.nextId
+      let nBody := max tbl.nextId nBodyRaw
+      let (svAbs, csCut, nAbsRaw) := abstractExports tbl j depSymEnv
+        (p.dag.impl j).contracts.exportContracts [] (p.dag.impl j).surface.exports svBody nBody
+      let nAbs := max nBody nAbsRaw
+      { exports      := tbl.exports.push (some ⟨exportsToRTy (p.dag.impl j).surface.exports, svAbs⟩)
+        guards       := csCut ++ csBody ++ tbl.guards
+        nextId       := nAbs
+        guardsBefore := guardsBefore' }
+
+private def buildModularSymTablePrefix (p : VerifiedProject) :
+    (k : Nat) → k ≤ p.numMods → ProjectSymTable p
+  | 0, _      => ⟨#[], [], 0, #[]⟩
+  | k + 1, hk => buildModularSymTableOne p ⟨k, hk⟩ (buildModularSymTablePrefix p k (Nat.le_of_succ_le hk))
+
+/-- Build the modular Assume–Guarantee project symbolic table ONCE in O(n) over `p.dag`,
+    cutting every upstream exported function with a non-trivial `!ec.ens.isLitTrue` contract. -/
+def buildModularSymTable (p : VerifiedProject) : ProjectSymTable p :=
+  buildModularSymTablePrefix p p.numMods (Nat.le_refl p.numMods)
+
+/-! ### Modular Assume–Guarantee Semantics (`UpstreamContractsHold`, `ModularProjectEnv`) & Soundness -/
+
+/-- All upstream modules strictly before `k` satisfy their export contracts on `p.eval`. -/
+def UpstreamContractsHold (p : VerifiedProject) (k : Nat) : Prop :=
+  ∀ (j : Fin p.numMods), j.val < k →
+    (p.dag.impl j).contracts.allExportContractsHold
+      (p.resolvePredEnv j) (p.evalDepEnv j) (p.eval j)
+
+private theorem buildSemEnv_isSome_of_same_types :
+    ∀ (impTys : List (RTy tsPrimSig))
+      (xs ys : List (Option (EvalExport (sig := tsPrimSig) (fun _ => Unit)))),
+      xs.map (Option.map Sigma.fst) = ys.map (Option.map Sigma.fst) →
+      (∃ env, buildSemEnv (ρ := fun _ => Unit) impTys xs = some env) →
+      ∃ env, buildSemEnv (ρ := fun _ => Unit) impTys ys = some env
+  | [], [], [], _, _ => ⟨(), rfl⟩
+  | [], [], _ :: _, hEq, _ | [], _ :: _, [], hEq, _ => by cases hEq
+  | [], _ :: _, _ :: _, _, ⟨_, h⟩ => by cases h
+  | _ :: _, [], _, _, ⟨_, h⟩ => by cases h
+  | _ :: _, _ :: _, [], hEq, _ => by cases hEq
+  | τ :: tys, ox :: xs, oy :: ys, hEq, ⟨env, hX⟩ => by
+      simp only [List.map_cons, List.cons.injEq] at hEq
+      rcases hEq with ⟨hHead, hTail⟩
+      cases ox with
+      | none => cases hX
+      | some ex =>
+        cases oy with
+        | none => simp at hHead
+        | some ey =>
+          rcases ex with ⟨τx, vx⟩
+          rcases ey with ⟨τy, vy⟩
+          simp only [Option.map_some, Option.some.injEq] at hHead
+          subst hHead
+          dsimp [buildSemEnv] at hX ⊢
+          by_cases hty : τx = τ
+          · subst hty
+            simp only [↓reduceDIte] at hX ⊢
+            cases hRestX : buildSemEnv (ρ := fun _ => Unit) tys xs with
+            | none => simp [hRestX] at hX
+            | some envRest =>
+              rcases buildSemEnv_isSome_of_same_types tys xs ys hTail ⟨envRest, hRestX⟩ with ⟨envY, hRestY⟩
+              exact ⟨(vy, envY), by simp [hRestY]⟩
+          · simp [hty] at hX
+
+private theorem buildSemEnv_isSome_any (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) :
+    ∃ env : SemEnv (fun _ => Unit) (p.dag.impl i).impTys,
+      buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
+        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
+      some env := by
+  have hReal : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) =
+      some (p.evalDepEnv i) := by
+    have hMap : (p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
+        (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
+      apply List.map_congr_left
+      intro j _
+      exact p.evalDAG_eq_eval j
+    rw [← hMap]
+    exact p.buildSemEnv_eq_evalDepEnv i
+  apply buildSemEnv_isSome_of_same_types (p.dag.impl i).impTys _ _ _ ⟨p.evalDepEnv i, hReal⟩
+  simp [List.map_map]
+
+/-- Computable dependency environment of module `i` under an arbitrary family of module export values. -/
+def depEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) : SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
+  match h : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) with
+  | some env => env
+  | none =>
+      False.elim (by
+        rcases buildSemEnv_isSome_any p modVal i with ⟨_, hs⟩
+        rw [hs] at h; cases h)
+
+private theorem buildSemEnv_eq_depEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) :
+    buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
+    some (depEnvOf p modVal i) := by
+  dsimp only [depEnvOf]
+  split
+  · rename_i env h; exact h
+  · rename_i h
+    rcases buildSemEnv_isSome_any p modVal i with ⟨_, hs⟩
+    rw [hs] at h; cases h
+
+theorem depEnvOf_eval (p : VerifiedProject) (i : Fin p.numMods) :
+    depEnvOf p p.eval i = p.evalDepEnv i := by
+  have h1 := buildSemEnv_eq_depEnvOf p p.eval i
+  have h2 := p.buildSemEnv_eq_evalDepEnv i
+  have hMap : (p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
+      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
+    apply List.map_congr_left
+    intro j _
+    exact p.evalDAG_eq_eval j
+  rw [hMap] at h2
+  exact Option.some.inj (h1.symm.trans h2)
+
+/-- Predicate environment resolver under an arbitrary family of module export values. -/
+def resolvePredEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (selfIdx : Fin p.numMods) : PredEnvResolver :=
+  fun modIdx? impTys =>
+    match modIdx? with
+    | none =>
+        if hImp : (p.dag.impl selfIdx).impTys = impTys then
+          some (hImp ▸ depEnvOf p modVal selfIdx)
+        else none
+    | some k =>
+        if hLt : k < p.numMods then
+          let predIdx : Fin p.numMods := ⟨k, hLt⟩
+          if hImp : (p.dag.impl predIdx).impTys = impTys then
+            some (hImp ▸ depEnvOf p modVal predIdx)
+          else none
+        else none
+
+theorem resolvePredEnvOf_eval (p : VerifiedProject) (selfIdx : Fin p.numMods) :
+    resolvePredEnvOf p p.eval selfIdx = p.resolvePredEnv selfIdx := by
+  funext modIdx? impTys
+  cases modIdx? with
+  | none =>
+    simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf,
+      depEnvOf_eval]
+  | some k =>
+    by_cases hLt : k < p.numMods
+    · simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf,
+        hLt, depEnvOf_eval]
+    · simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf, hLt]
+
+/-- Callee dependency environment resolver under an arbitrary family of module export values. -/
+def resolveCalleeDepEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
+  let targetIdx? : Option (Fin p.numMods) :=
+    match cobl.calleeDepIdx? with
+    | none   => some i
+    | some k => if hLt : k < p.numMods then some ⟨k, hLt⟩ else none
+  match targetIdx? with
+  | none => none
+  | some calleeIdx =>
+      if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
+        some (hImp ▸ depEnvOf p modVal calleeIdx)
+      else none
+
+theorem resolveCalleeDepEnvOf_eval (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    resolveCalleeDepEnvOf p p.eval i cobl = p.resolveCalleeDepEnv? i cobl := by
+  dsimp [resolveCalleeDepEnvOf, VerifiedProject.resolveCalleeDepEnv?]
+  cases cobl.calleeDepIdx? with
+  | none => simp [depEnvOf_eval]
+  | some k =>
+    by_cases hLt : k < p.numMods <;> simp [hLt, depEnvOf_eval]
+
+/-- Component-wise conformance of a module's export record `val` against `realVal` (from its
+    implementation body) and `contracts`: uncontracted exports and value exports agree with
+    `realVal`, while every contracted (`!ec.ens.isLitTrue`) exported function satisfies
+    `ec.satisfiedAt`. -/
+def ExportsConformAt {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
+    (contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig))
+    (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
+    (seen : List String) :
+    (es : List (String × ExportSig)) →
+    SemTy (fun _ => Unit) (exportsToRTy es) →
+    SemTy (fun _ => Unit) (exportsToRTy es) → Prop
+  | [], (), () => True
+  | (name, .val _) :: rest, (v, vr), (rv, rvr) =>
+      v = rv ∧ ExportsConformAt contracts resolveEnv depEnv (name :: seen) rest vr rvr
+  | (name, .fn sig) :: rest, (v, vr), (rv, rvr) =>
+      (if seen.contains name then v = rv
+       else match findCutContract contracts name sig with
+       | some ec => ec.satisfiedAt resolveEnv depEnv v
+       | none    => v = rv) ∧
+      ExportsConformAt contracts resolveEnv depEnv (name :: seen) rest vr rvr
+
+/-- General modular Assume–Guarantee project environment up to index `k`: an arbitrary family of
+    module export values agreeing with each module body on uncontracted exports and satisfying
+    every contracted (`!ec.ens.isLitTrue`) export's `ExportContract.satisfiedAt` for all `j < k`.
+    Covers BOTH concrete `p.eval` AND any contract-respecting upstream callee substitution! -/
+structure ModularProjectEnv (p : VerifiedProject) (k : Nat) where
+  modVal   : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports)
+  hConform : ∀ (j : Fin p.numMods), j.val < k →
+    ExportsConformAt (p.dag.impl j).contracts.exportContracts
+      (resolvePredEnvOf p modVal j) (depEnvOf p modVal j) []
+      (p.dag.impl j).surface.exports
+      (modVal j)
+      (denote (ρ := fun _ => Unit) (p.dag.impl j).base.body (depEnvOf p modVal j))
+
+def ModularProjectEnv.depEnv {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
+    (i : Fin p.numMods) : SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
+  depEnvOf p M.modVal i
+
+def ModularProjectEnv.resolvePredEnv {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
+    (selfIdx : Fin p.numMods) : PredEnvResolver :=
+  resolvePredEnvOf p M.modVal selfIdx
+
+def ModularProjectEnv.resolveCalleeDepEnv? {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
+  resolveCalleeDepEnvOf p M.modVal i cobl
+
+def ModularProjectEnv.callOblHolds {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) : Prop :=
+  ∃ calleeDepEnv,
+    M.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
+    cobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) calleeDepEnv
+
+private theorem exportsConformAt_of_allContracts {pol : BoundaryPolicy} {m : Mod}
+    {impTys : List (RTy tsPrimSig)}
+    (contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig))
+    (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys) :
+    ∀ (seen : List String) (es : List (String × ExportSig))
+      (v : SemTy (fun _ => Unit) (exportsToRTy es)),
+      (∀ (name : String) (sig : FnSig) (ec : ExportContract pol m impTys sig),
+        seen.contains name = false →
+        (name, ⟨sig, ec⟩) ∈ contracts →
+        ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
+          projectExportSem name es v = some ⟨.fn sig, f⟩ →
+          ec.satisfiedAt resolveEnv depEnv f) →
+      ExportsConformAt contracts resolveEnv depEnv seen es v v
+  | _, [], (), _ => trivial
+  | seen, (name, .val _) :: rest, (v, vr), hAll => by
+      refine ⟨rfl, exportsConformAt_of_allContracts contracts resolveEnv depEnv (name :: seen) rest vr ?_⟩
+      intro target sig ec hNotSeen hMem f hProj
+      have hNe : (name == target) = false := by
+        cases heq : (name == target)
+        · rfl
+        · have : name = target := eq_of_beq heq
+          subst this
+          simp at hNotSeen
+      have hNotOld : seen.contains target = false := by
+        cases hc : seen.contains target
+        · rfl
+        · exact absurd (List.contains_iff_mem.mp hc) (by simp at hNotSeen; exact hNotSeen.2)
+      exact hAll target sig ec hNotOld hMem f (by simp [projectExportSem, hNe, hProj])
+  | seen, (name, .fn sig) :: rest, (v, vr), hAll => by
+      refine ⟨?_, exportsConformAt_of_allContracts contracts resolveEnv depEnv (name :: seen) rest vr ?_⟩
+      · cases hSeen : seen.contains name with
+        | true => simp
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hCut : findCutContract contracts name sig with
+          | none => trivial
+          | some ec =>
+            have hMem := (findCutContract_mem hCut).1
+            exact hAll name sig ec hSeen hMem v (by simp [projectExportSem])
+      · intro target sig' ec hNotSeen hMem f hProj
+        have hNe : (name == target) = false := by
+          cases heq : (name == target)
+          · rfl
+          · have : name = target := eq_of_beq heq
+            subst this
+            simp at hNotSeen
+        have hNotOld : seen.contains target = false := by
+          cases hc : seen.contains target
+          · rfl
+          · exact absurd (List.contains_iff_mem.mp hc) (by simp at hNotSeen; exact hNotSeen.2)
+        exact hAll target sig' ec hNotOld hMem f (by simp [projectExportSem, hNe, hProj])
+
+/-- Concrete `p.eval` forms a valid `ModularProjectEnv p k` whenever `UpstreamContractsHold p k`. -/
+def ModularProjectEnv.ofReal (p : VerifiedProject) (k : Nat) (hUp : UpstreamContractsHold p k) :
+    ModularProjectEnv p k where
+  modVal := p.eval
+  hConform := fun j hj => by
+    rw [depEnvOf_eval, resolvePredEnvOf_eval, ← p.eval_eq_denote_evalDepEnv j]
+    exact exportsConformAt_of_allContracts
+      (p.dag.impl j).contracts.exportContracts (p.resolvePredEnv j) (p.evalDepEnv j)
+      [] (p.dag.impl j).surface.exports (p.eval j)
+      (fun name sig ec _ hMem f hProj => hUp j hj name sig ec hMem f hProj)
+
+private theorem abstractExports_sound {p : VerifiedProject} {tbl_j : ProjectSymTable p} {j : Fin p.numMods}
+    {resolveEnv_j : PredEnvResolver} {depEnv_j : SemEnv (fun _ => Unit) (p.dag.impl j).impTys}
+    {env_j : SymValEnv}
+    (hPred_j : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl_j j modIdx? impTys = some senv →
+      ∃ depEnv, resolveEnv_j modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl_j.nextId env_j senv depEnv)
+    {depSymEnv_j : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl j).impTys}
+    (hDep_j : SymEnv.Rel tbl_j.nextId env_j depSymEnv_j depEnv_j)
+    (contracts : List (String × Σ sig : FnSig,
+      ExportContract p.pol (p.dag.impl j).surface.modName (p.dag.impl j).impTys sig)) :
+    ∀ (seen : List String) (es : List (String × ExportSig))
+      (svBody : SymVal tsSymPrimSig (fun _ => Unit) (exportsToRTy es))
+      (val realVal : SemTy (fun _ => Unit) (exportsToRTy es))
+      (n : Nat) (env : SymValEnv),
+      tbl_j.nextId ≤ n → AgreesBelow tbl_j.nextId env_j env →
+      SymVal.Rel n env svBody realVal →
+      ExportsConformAt contracts resolveEnv_j depEnv_j seen es val realVal →
+      let (svAbs, cs, n') := abstractExports tbl_j j depSymEnv_j contracts seen es svBody n
+      n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
+        (∀ g ∈ cs, StableTrue n' env' g) ∧
+        SymVal.Rel n' env' svAbs val
+  | _, [], (), (), (), n, env, _, _, _, _ =>
+      ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
+  | seen, (name, .val _) :: rest, (sv, sRest), (v, vr), (rv, rvr), n, env, hle, hAg, hRel, hConf => by
+      dsimp [abstractExports]
+      rcases hConf with ⟨rfl, hConfRest⟩
+      rcases abstractExports_sound hPred_j hDep_j contracts (name :: seen) rest sRest vr rvr n env
+          hle hAg hRel.2 hConfRest with ⟨hn', env', hAg', hcs', hRestR⟩
+      exact ⟨hn', env', hAg', hcs', ⟨SymVal.Rel.mono hn' hAg' hRel.1, hRestR⟩⟩
+  | seen, (name, .fn sig) :: rest, (sv, sRest), (v, vr), (rv, rvr), n, env, hle, hAg, hRel, hConf => by
+      dsimp [abstractExports]
+      rcases hConf with ⟨hHeadConf, hConfRest⟩
+      have hHeadStep :
+          let r1 :=
+            if seen.contains name then (sv, [], n)
+            else match findCutContract contracts name sig with
+            | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
+            | none    => (sv, [], n)
+          n ≤ r1.2.2 ∧ ∃ env1, AgreesBelow n env env1 ∧
+            (∀ g ∈ r1.2.1, StableTrue r1.2.2 env1 g) ∧
+            SymVal.Rel r1.2.2 env1 r1.1 v := by
+        cases hSeen : seen.contains name with
+        | true =>
+          simp only [hSeen, ↓reduceIte] at hHeadConf ⊢
+          subst hHeadConf
+          exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), hRel.1⟩
+        | false =>
+          simp only [hSeen, Bool.false_eq_true, ↓reduceIte] at hHeadConf ⊢
+          cases hCut : findCutContract contracts name sig with
+          | none =>
+            simp only [hCut] at hHeadConf ⊢
+            subst hHeadConf
+            exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), hRel.1⟩
+          | some ec =>
+            simp only [hCut] at hHeadConf ⊢
+            exact cutSymFn_sound hPred_j hDep_j ec v hHeadConf n env hle hAg
+      rcases hHeadStep with ⟨hn1, env1, hAg1, hcs1, hHeadR⟩
+      let r1 :=
+        if seen.contains name then (sv, [], n)
+        else match findCutContract contracts name sig with
+        | some ec => cutSymFn tbl_j j depSymEnv_j sig ec n
+        | none    => (sv, [], n)
+      rcases abstractExports_sound hPred_j hDep_j contracts (name :: seen) rest sRest vr rvr
+          r1.2.2 env1 (Nat.le_trans hle hn1) (hAg.trans (hAg1.mono hle))
+          (SymVal.Rel.mono hn1 hAg1 hRel.2) hConfRest with ⟨hn2, env2, hAg2, hcs2, hRestR⟩
+      refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_,
+        ⟨SymVal.Rel.mono hn2 hAg2 hHeadR, hRestR⟩⟩
+      intro g hg
+      rcases List.mem_append.mp hg with h2 | h1
+      · exact hcs2 g h2
+      · exact (hcs1 g h1).mono hn2 hAg2
+
+private theorem castSymEnv_rel_eq {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁ = Γ₂)
+    {n : Nat} {env : SymValEnv}
+    {sγ : SymEnv tsSymPrimSig (fun _ => Unit) Γ₁}
+    {γ : SemEnv (fun _ => Unit) Γ₁}
+    (hR : SymEnv.Rel n env sγ γ) :
+    SymEnv.Rel n env (hEq ▸ sγ) (hEq ▸ γ) := by
+  cases hEq
+  exact hR
+
+private theorem buildDepSymEnvFromExports_sound_mod (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (arr : Array (Option (SymExport tsSymPrimSig (fun _ => Unit))))
+    (nid : Nat) (env : SymValEnv) (bound : Nat)
+    (hExp : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+      j.val < bound →
+      arr[j.val]? = some (some exp) →
+      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+        SymVal.Rel nid env (hEq ▸ exp.2) (modVal j)) :
+    ∀ (deps : List (Fin p.numMods)) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      (∀ d ∈ deps, d.val < bound) →
+      buildDepSymEnvFromExports arr deps impTys = some senv →
+      ∃ depEnv : SemEnv (fun _ => Unit) impTys,
+        buildSemEnv (ρ := fun _ => Unit) impTys
+          (deps.map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) = some depEnv ∧
+        SymEnv.Rel nid env senv depEnv
+  | [], [], (), _, _ => ⟨(), rfl, trivial⟩
+  | [], _ :: _, _, _, h | _ :: _, [], _, _, h => by cases h
+  | j :: js, τ :: tys, _, hDepsLt, h => by
+      dsimp [buildDepSymEnvFromExports] at h
+      cases hget : arr[j.val]? with
+      | none => simp [hget] at h
+      | some oexp =>
+        cases oexp with
+        | none => simp [hget] at h
+        | some exp =>
+          rcases exp with ⟨τ', sv⟩
+          simp only [hget] at h
+          by_cases hty : τ' = τ
+          · subst hty
+            simp only [↓reduceDIte] at h
+            cases hrest : buildDepSymEnvFromExports arr js tys with
+            | none => simp [hrest] at h
+            | some sRest =>
+              simp only [hrest, Option.map_some, Option.some.injEq] at h
+              subst h
+              rcases hExp j ⟨τ', sv⟩ (hDepsLt j (List.mem_cons_self ..)) hget with ⟨hEqJ, hrJ⟩
+              rcases buildDepSymEnvFromExports_sound_mod p modVal arr nid env bound hExp js tys sRest
+                (fun d hd => hDepsLt d (List.mem_cons_of_mem _ hd)) hrest with ⟨depRest, hBR, hrRest⟩
+              cases hEqJ
+              exact ⟨(modVal j, depRest), by simp [buildSemEnv, hBR], ⟨hrJ, hrRest⟩⟩
+          · simp [hty] at h
+
+private theorem depSymEnv_sound_of_bound (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (tbl : ProjectSymTable p) (env : SymValEnv) (bound : Nat)
+    (hExp : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+      j.val < bound →
+      tbl.exports[j.val]? = some (some exp) →
+      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+        SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (modVal j))
+    (i : Fin p.numMods) (hi : i.val ≤ bound)
+    (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl i).impTys)
+    (hDep : tbl.depSymEnv i = some senv) :
+    SymEnv.Rel tbl.nextId env senv (depEnvOf p modVal i) := by
+  have hDepsLt : ∀ d ∈ p.dag.deps i, d.val < bound := fun d hd =>
+    Nat.lt_of_lt_of_le (p.dag.acyclic i d hd) hi
+  rcases buildDepSymEnvFromExports_sound_mod p modVal tbl.exports tbl.nextId env bound hExp
+    (p.dag.deps i) (p.dag.impl i).impTys senv hDepsLt hDep with ⟨depEnv, hBuild, hRel⟩
+  have hEq := Option.some.inj (hBuild.symm.trans (buildSemEnv_eq_depEnvOf p modVal i))
+  subst hEq
+  exact hRel
+
+private theorem resolveSymPredEnv_sound_of_bound (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (tbl : ProjectSymTable p) (env : SymValEnv) (bound : Nat)
+    (hExp : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+      j.val < bound →
+      tbl.exports[j.val]? = some (some exp) →
+      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+        SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (modVal j))
+    (selfIdx : Fin p.numMods) (hSelf : selfIdx.val ≤ bound)
+    (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+    (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys)
+    (hRes : resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv) :
+    ∃ depEnv, resolvePredEnvOf p modVal selfIdx modIdx? impTys = some depEnv ∧
+      SymEnv.Rel tbl.nextId env senv depEnv := by
+  dsimp [resolveSymPredEnv] at hRes
+  cases modIdx? with
+  | none =>
+    by_cases hImp : (p.dag.impl selfIdx).impTys = impTys
+    · subst hImp
+      simp only [↓reduceDIte] at hRes
+      cases hd : tbl.depSymEnv selfIdx with
+      | none => simp [hd] at hRes
+      | some s0 =>
+        simp only [hd, Option.map_some, Option.some.injEq] at hRes
+        subst hRes
+        exact ⟨depEnvOf p modVal selfIdx, by simp [resolvePredEnvOf],
+          depSymEnv_sound_of_bound p modVal tbl env bound hExp selfIdx hSelf s0 hd⟩
+    · simp [hImp] at hRes
+  | some k =>
+    by_cases hLt : k < selfIdx.val
+    · simp only [hLt, ↓reduceDIte] at hRes
+      have hLtMod : k < p.numMods := Nat.lt_trans hLt selfIdx.isLt
+      have hkLe : k ≤ bound := Nat.le_trans (Nat.le_of_lt hLt) hSelf
+      by_cases hImp : (p.dag.impl ⟨k, hLtMod⟩).impTys = impTys
+      · subst hImp
+        simp only [↓reduceDIte] at hRes
+        cases hd : tbl.depSymEnv ⟨k, hLtMod⟩ with
+        | none => simp [hd] at hRes
+        | some s0 =>
+          simp only [hd, Option.map_some, Option.some.injEq] at hRes
+          subst hRes
+          exact ⟨depEnvOf p modVal ⟨k, hLtMod⟩, by simp [resolvePredEnvOf, hLtMod],
+            depSymEnv_sound_of_bound p modVal tbl env bound hExp ⟨k, hLtMod⟩ hkLe s0 hd⟩
+      · simp [hImp] at hRes
+    · simp [hLt] at hRes
+
+private theorem resolveSymCalleeDepEnv_sound_of_bound (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (tbl : ProjectSymTable p) (env : SymValEnv) (bound : Nat)
+    (hExp : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+      j.val < bound →
+      tbl.exports[j.val]? = some (some exp) →
+      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+        SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (modVal j))
+    (i : Fin p.numMods) (hi : i.val ≤ bound)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (calleeSym : SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys)
+    (hRes : resolveSymCalleeDepEnv tbl i cobl = some calleeSym) :
+    ∃ calleeDepEnv, resolveCalleeDepEnvOf p modVal i cobl = some calleeDepEnv ∧
+      SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv := by
+  dsimp [resolveSymCalleeDepEnv] at hRes
+  cases hIdx : cobl.calleeDepIdx? with
+  | none =>
+    simp only [hIdx] at hRes
+    by_cases hImp : (p.dag.impl i).impTys = cobl.calleeImpTys
+    · simp only [hImp, ↓reduceDIte] at hRes
+      cases hd : tbl.depSymEnv i with
+      | none => simp [hd] at hRes
+      | some s0 =>
+        simp only [hd, Option.map_some, Option.some.injEq] at hRes
+        subst hRes
+        exact ⟨hImp ▸ depEnvOf p modVal i,
+          by simp [resolveCalleeDepEnvOf, hIdx, hImp],
+          castSymEnv_rel_eq hImp (depSymEnv_sound_of_bound p modVal tbl env bound hExp i hi s0 hd)⟩
+    · simp [hImp] at hRes
+  | some k =>
+    simp only [hIdx] at hRes
+    by_cases hLt : k < i.val
+    · simp only [hLt, ↓reduceDIte] at hRes
+      have hLtMod : k < p.numMods := Nat.lt_trans hLt i.isLt
+      have hkLe : k ≤ bound := Nat.le_trans (Nat.le_of_lt hLt) hi
+      by_cases hImp : (p.dag.impl ⟨k, hLtMod⟩).impTys = cobl.calleeImpTys
+      · simp only [hImp, ↓reduceDIte] at hRes
+        cases hd : tbl.depSymEnv ⟨k, hLtMod⟩ with
+        | none => simp [hd] at hRes
+        | some s0 =>
+          simp only [hd, Option.map_some, Option.some.injEq] at hRes
+          subst hRes
+          exact ⟨hImp ▸ depEnvOf p modVal ⟨k, hLtMod⟩,
+            by simp [resolveCalleeDepEnvOf, hIdx, hLtMod, hImp],
+            castSymEnv_rel_eq hImp (depSymEnv_sound_of_bound p modVal tbl env bound hExp ⟨k, hLtMod⟩ hkLe s0 hd)⟩
+      · simp [hImp] at hRes
+    · simp [hLt] at hRes
+
+private theorem buildModularSymTableOne_sizes (p : VerifiedProject) (j : Fin p.numMods)
+    (tbl : ProjectSymTable p) :
+    (buildModularSymTableOne p j tbl).exports.size = tbl.exports.size + 1 ∧
+    (buildModularSymTableOne p j tbl).guardsBefore.size = tbl.guardsBefore.size + 1 ∧
+    tbl.nextId ≤ (buildModularSymTableOne p j tbl).nextId ∧
+    (∀ idx < tbl.exports.size, (buildModularSymTableOne p j tbl).exports[idx]? = tbl.exports[idx]?) ∧
+    (∀ idx < tbl.guardsBefore.size, (buildModularSymTableOne p j tbl).guardsBefore[idx]? = tbl.guardsBefore[idx]?) ∧
+    (buildModularSymTableOne p j tbl).guardsBefore[tbl.guardsBefore.size]? = some tbl.guards := by
+  dsimp [buildModularSymTableOne]
+  cases tbl.depSymEnv j with
+  | none =>
+    refine ⟨by simp, by simp, Nat.le_refl _,
+      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
+      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
+      by simp⟩
+  | some depSymEnv =>
+    refine ⟨by simp, by simp, Nat.le_trans (Nat.le_max_left ..) (Nat.le_max_left ..),
+      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
+      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
+      by simp⟩
+
+private theorem buildModularSymTablePrefix_sizes (p : VerifiedProject) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods),
+      (buildModularSymTablePrefix p k hk).exports.size = k ∧
+      (buildModularSymTablePrefix p k hk).guardsBefore.size = k
+  | 0, _ => ⟨rfl, rfl⟩
+  | k + 1, hk => by
+      have ih := buildModularSymTablePrefix_sizes p k (Nat.le_of_succ_le hk)
+      have hOne := buildModularSymTableOne_sizes p ⟨k, hk⟩ (buildModularSymTablePrefix p k (Nat.le_of_succ_le hk))
+      exact ⟨by simpa [buildModularSymTablePrefix, ih.1] using hOne.1,
+             by simpa [buildModularSymTablePrefix, ih.2] using hOne.2.1⟩
+
+private theorem buildModularSymTablePrefix_mono (p : VerifiedProject)
+    (k₁ : Nat) (hk₁ : k₁ ≤ p.numMods) :
+    ∀ (k₂ : Nat) (hk₂ : k₂ ≤ p.numMods), k₁ ≤ k₂ →
+      let t₁ := buildModularSymTablePrefix p k₁ hk₁
+      let t₂ := buildModularSymTablePrefix p k₂ hk₂
+      t₁.nextId ≤ t₂.nextId ∧
+      (∀ idx < k₁, t₂.exports[idx]? = t₁.exports[idx]?) ∧
+      (∀ idx < k₁, t₂.guardsBefore[idx]? = t₁.guardsBefore[idx]?) ∧
+      (k₁ < k₂ → t₂.guardsBefore[k₁]? = some t₁.guards)
+  | 0, hk₂, hle => by
+      have hk10 : k₁ = 0 := Nat.eq_zero_of_le_zero hle
+      subst hk10
+      exact ⟨Nat.le_refl _, fun _ h => absurd h (Nat.not_lt_zero _),
+        fun _ h => absurd h (Nat.not_lt_zero _), fun h => absurd h (Nat.not_lt_zero _)⟩
+  | k₂ + 1, hk₂, hle => by
+      by_cases hEq : k₁ = k₂ + 1
+      · subst hEq
+        exact ⟨Nat.le_refl _, fun _ _ => rfl, fun _ _ => rfl, fun h => absurd h (Nat.lt_irrefl _)⟩
+      · have hlePrev : k₁ ≤ k₂ := by omega
+        have ih := buildModularSymTablePrefix_mono p k₁ hk₁ k₂ (Nat.le_of_succ_le hk₂) hlePrev
+        let tPrev := buildModularSymTablePrefix p k₂ (Nat.le_of_succ_le hk₂)
+        have hSz := buildModularSymTablePrefix_sizes p k₂ (Nat.le_of_succ_le hk₂)
+        have hOne := buildModularSymTableOne_sizes p ⟨k₂, hk₂⟩ tPrev
+        refine ⟨Nat.le_trans ih.1 hOne.2.2.1, ?_, ?_, ?_⟩
+        · intro idx hidx
+          have hlt2 : idx < tPrev.exports.size := by rw [hSz.1]; exact Nat.lt_of_lt_of_le hidx hlePrev
+          exact (hOne.2.2.2.1 idx hlt2).trans (ih.2.1 idx hidx)
+        · intro idx hidx
+          have hlt2 : idx < tPrev.guardsBefore.size := by rw [hSz.2]; exact Nat.lt_of_lt_of_le hidx hlePrev
+          exact (hOne.2.2.2.2.1 idx hlt2).trans (ih.2.2.1 idx hidx)
+        · intro _
+          by_cases hlt : k₁ < k₂
+          · have hlt2 : k₁ < tPrev.guardsBefore.size := by rw [hSz.2]; exact hlt
+            exact (hOne.2.2.2.2.1 k₁ hlt2).trans (ih.2.2.2 hlt)
+          · have hEq2 : k₁ = k₂ := by omega
+            subst hEq2
+            have hAt := hOne.2.2.2.2.2
+            rw [hSz.2] at hAt
+            exact hAt
+
+private theorem buildModularSymTablePrefix_guardsBefore_sub (p : VerifiedProject) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods) (idx : Nat) (gs : List SymBool),
+      (buildModularSymTablePrefix p k hk).guardsBefore[idx]? = some gs →
+      ∀ g ∈ gs, g ∈ (buildModularSymTablePrefix p k hk).guards
+  | 0, _, _, _, h => by simp [buildModularSymTablePrefix] at h
+  | k + 1, hk, idx, gs, h => by
+      let tPrev := buildModularSymTablePrefix p k (Nat.le_of_succ_le hk)
+      have hMemSub : ∀ g ∈ tPrev.guards, g ∈ (buildModularSymTableOne p ⟨k, hk⟩ tPrev).guards := by
+        intro g hg
+        dsimp [buildModularSymTableOne]
+        cases tPrev.depSymEnv ⟨k, hk⟩ with
+        | none => exact hg
+        | some _ => exact List.mem_append_right _ hg
+      have hOne := buildModularSymTableOne_sizes p ⟨k, hk⟩ tPrev
+      have hSz := buildModularSymTablePrefix_sizes p k (Nat.le_of_succ_le hk)
+      by_cases hlt : idx < k
+      · have hlt' : idx < tPrev.guardsBefore.size := by rw [hSz.2]; exact hlt
+        rw [buildModularSymTablePrefix, hOne.2.2.2.2.1 idx hlt'] at h
+        intro g hg
+        exact hMemSub g (buildModularSymTablePrefix_guardsBefore_sub p k (Nat.le_of_succ_le hk) idx gs h g hg)
+      · by_cases heq : idx = k
+        · subst heq
+          have hAt := hOne.2.2.2.2.2
+          rw [hSz.2] at hAt
+          rw [buildModularSymTablePrefix, hAt] at h
+          cases Option.some.inj h
+          exact hMemSub
+        · have hgt : (buildModularSymTableOne p ⟨k, hk⟩ tPrev).guardsBefore.size ≤ idx := by
+            rw [hOne.2.1, hSz.2]; omega
+          rw [buildModularSymTablePrefix, Array.getElem?_eq_none hgt] at h
+          cases h
+
+private theorem buildModularSymTablePrefix_sound (p : VerifiedProject) (bound : Nat)
+    (M : ModularProjectEnv p bound) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods), k ≤ bound →
+      let tbl := buildModularSymTablePrefix p k hk
+      ∃ env : SymValEnv,
+        (∀ grd ∈ tbl.guards, StableTrue tbl.nextId env grd) ∧
+        (∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+          j.val < k →
+          tbl.exports[j.val]? = some (some exp) →
+          ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+            SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (M.modVal j))
+  | 0, _, _ =>
+      ⟨SymValEnv.default, (fun _ h => nomatch h), fun _ _ hlt => absurd hlt (Nat.not_lt_zero _)⟩
+  | k + 1, hk, hle => by
+      have ih := buildModularSymTablePrefix_sound p bound M k (Nat.le_of_succ_le hk) (Nat.le_of_succ_le hle)
+      rcases ih with ⟨env, hGs, hExps⟩
+      let tPrev := buildModularSymTablePrefix p k (Nat.le_of_succ_le hk)
+      let cur : Fin p.numMods := ⟨k, hk⟩
+      have hSz := buildModularSymTablePrefix_sizes p k (Nat.le_of_succ_le hk)
+      dsimp [buildModularSymTablePrefix, buildModularSymTableOne]
+      cases hDep : tPrev.depSymEnv cur with
+      | none =>
+        refine ⟨env, hGs, fun j exp hj hget => ?_⟩
+        rw [Array.getElem?_push] at hget
+        split at hget
+        · cases hget
+        · rename_i hNeSz
+          have hjLt : j.val < k := by rw [hSz.1] at hNeSz; omega
+          exact hExps j exp hjLt hget
+      | some depSymEnv =>
+        have hDepRel : SymEnv.Rel tPrev.nextId env depSymEnv (M.depEnv cur) :=
+          depSymEnv_sound_of_bound p M.modVal tPrev env k hExps cur (Nat.le_refl k) depSymEnv hDep
+        have hPredCur : ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+            (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+            resolveSymPredEnv tPrev cur modIdx? impTys = some senv →
+            ∃ depEnv, M.resolvePredEnv cur modIdx? impTys = some depEnv ∧
+              SymEnv.Rel tPrev.nextId env senv depEnv :=
+          resolveSymPredEnv_sound_of_bound p M.modVal tPrev env k hExps cur (Nat.le_refl k)
+        rcases symDenote_sound tsSymPrimSig (p.dag.impl cur).base.body depSymEnv (M.depEnv cur)
+            tPrev.nextId env hDepRel with ⟨hnBody, envBody, hAgBody, hcsBody, hBodyRel⟩
+        let rBody := symDenote tsSymPrimSig (p.dag.impl cur).base.body depSymEnv tPrev.nextId
+        have hMaxBody : max tPrev.nextId rBody.2.2 = rBody.2.2 := Nat.max_eq_right hnBody
+        have hConfCur := M.hConform cur (Nat.lt_of_lt_of_le (Nat.lt_succ_self k) hle)
+        rcases abstractExports_sound hPredCur hDepRel (p.dag.impl cur).contracts.exportContracts
+            [] (p.dag.impl cur).surface.exports rBody.1 (M.modVal cur)
+            (denote (ρ := fun _ => Unit) (p.dag.impl cur).base.body (M.depEnv cur))
+            rBody.2.2 envBody hnBody hAgBody hBodyRel hConfCur with
+          ⟨hnAbs, envAbs, hAgAbs, hcsCut, hAbsRel⟩
+        let rAbs := abstractExports tPrev cur depSymEnv
+          (p.dag.impl cur).contracts.exportContracts [] (p.dag.impl cur).surface.exports rBody.1 rBody.2.2
+        have hMaxAbs : max rBody.2.2 rAbs.2.2 = rAbs.2.2 := Nat.max_eq_right hnAbs
+        have hnFull : tPrev.nextId ≤ rAbs.2.2 := Nat.le_trans hnBody hnAbs
+        have hAgFull : AgreesBelow tPrev.nextId env envAbs := hAgBody.trans (hAgAbs.mono hnBody)
+        have hNextEq :
+            max (max tPrev.nextId rBody.2.2)
+              (abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+                (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2)).2.2 =
+            rAbs.2.2 := by
+          rw [hMaxBody]
+          exact hMaxAbs
+        have hCutEq :
+            abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+              (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2) = rAbs := by
+          rw [hMaxBody]
+        refine ⟨envAbs, ?_, ?_⟩
+        · intro grd hgrd
+          change grd ∈ (abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+            (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2)).2.1 ++
+            rBody.2.1 ++ tPrev.guards at hgrd
+          rw [hCutEq] at hgrd
+          change StableTrue (max (max tPrev.nextId rBody.2.2)
+            (abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+              (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2)).2.2) envAbs grd
+          rw [hNextEq]
+          rcases List.mem_append.mp hgrd with h12 | h3
+          · rcases List.mem_append.mp h12 with h1 | h2
+            · exact hcsCut grd h1
+            · exact (hcsBody grd h2).mono hnAbs hAgAbs
+          · exact (hGs grd h3).mono hnFull hAgFull
+        · intro j exp hj hget
+          dsimp only at hget ⊢
+          change (tPrev.exports.push (some ⟨exportsToRTy (p.dag.impl cur).surface.exports,
+            (abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+              (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2)).1⟩))[j.val]? =
+            some (some exp) at hget
+          rw [hCutEq, Array.getElem?_push] at hget
+          change ∃ (hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports),
+            SymVal.Rel (max (max tPrev.nextId rBody.2.2)
+              (abstractExports tPrev cur depSymEnv (p.dag.impl cur).contracts.exportContracts []
+                (p.dag.impl cur).surface.exports rBody.1 (max tPrev.nextId rBody.2.2)).2.2)
+            envAbs (hEq ▸ exp.2) (M.modVal j)
+          rw [hNextEq]
+          split at hget
+          · rename_i hEqSz
+            cases Option.some.inj hget
+            have hjEq : j = cur := Fin.ext (hEqSz.trans hSz.1)
+            subst hjEq
+            exact ⟨rfl, hAbsRel⟩
+          · rename_i hNeSz
+            have hjLt : j.val < k := by rw [hSz.1] at hNeSz; omega
+            rcases hExps j exp hjLt hget with ⟨hEqJ, hrJ⟩
+            exact ⟨hEqJ, SymVal.Rel.mono hnFull hAgFull hrJ⟩
+
+/-- Shared-world modular Kripke soundness invariant of `tbl` for ANY `ModularProjectEnv p k`
+    at the single shared world `(tbl.nextId, env)`. Covers EVERY module `i` with `i.val ≤ k`. -/
+def ModularTableSoundUpTo (p : VerifiedProject) {k : Nat} (M : ModularProjectEnv p k)
+    (tbl : ProjectSymTable p) (env : SymValEnv) : Prop :=
+  (∀ (i : Fin p.numMods), i.val ≤ k →
+    ∀ grd ∈ tbl.guardsFor i, StableTrue tbl.nextId env grd) ∧
+  (∀ (i : Fin p.numMods), i.val ≤ k →
+    ∀ (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl i).impTys),
+      tbl.depSymEnv i = some senv →
+      SymEnv.Rel tbl.nextId env senv (M.depEnv i)) ∧
+  (∀ (selfIdx : Fin p.numMods), selfIdx.val ≤ k →
+    ∀ (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
+      (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys),
+      resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv →
+      ∃ depEnv, M.resolvePredEnv selfIdx modIdx? impTys = some depEnv ∧
+        SymEnv.Rel tbl.nextId env senv depEnv) ∧
+  (∀ (i : Fin p.numMods), i.val ≤ k →
+    ∀ (cobl : CallObl p.pol (p.dag.impl i).impTys)
+      (calleeSym : SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys),
+      resolveSymCalleeDepEnv tbl i cobl = some calleeSym →
+      ∃ calleeDepEnv, M.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
+        SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv)
+
+/-- **General Modular Symbolic-Table Soundness (`buildModularSymTable_sound_general`)**:
+    for ANY `k ≤ p.numMods` and ANY contract-conforming `ModularProjectEnv p k`, there exists
+    ONE shared valuation `env` validating `buildModularSymTable p` up to `k` at `(tbl.nextId, env)`. -/
+theorem buildModularSymTable_sound_general (p : VerifiedProject) (k : Nat) (hk : k ≤ p.numMods)
+    (M : ModularProjectEnv p k) :
+    ∃ env : SymValEnv, ModularTableSoundUpTo p M (buildModularSymTable p) env := by
+  let tbl := buildModularSymTable p
+  let tK := buildModularSymTablePrefix p k hk
+  rcases buildModularSymTablePrefix_sound p k M k hk (Nat.le_refl k) with ⟨env, hGsK, hExpsK⟩
+  have hMono := buildModularSymTablePrefix_mono p k hk p.numMods (Nat.le_refl p.numMods) hk
+  have hIdLe : tK.nextId ≤ tbl.nextId := hMono.1
+  have hExpTbl : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
+      j.val < k →
+      tbl.exports[j.val]? = some (some exp) →
+      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
+        SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (M.modVal j) := by
+    intro j exp hj hget
+    change (buildModularSymTablePrefix p p.numMods (Nat.le_refl p.numMods)).exports[j.val]? = some (some exp) at hget
+    rw [hMono.2.1 j.val hj] at hget
+    rcases hExpsK j exp hj hget with ⟨hEq, hr⟩
+    exact ⟨hEq, SymVal.Rel.mono hIdLe (AgreesBelow.refl tK.nextId env) hr⟩
+  have hGuards : ∀ (i : Fin p.numMods), i.val ≤ k →
+      ∀ grd ∈ tbl.guardsFor i, StableTrue tbl.nextId env grd := by
+    intro i hi grd hgrd
+    dsimp [ProjectSymTable.guardsFor, Array.getD] at hgrd
+    have hSzFull : tbl.guardsBefore.size = p.numMods :=
+      (buildModularSymTablePrefix_sizes p p.numMods (Nat.le_refl p.numMods)).2
+    have hLtSz : i.val < tbl.guardsBefore.size := hSzFull.symm ▸ i.isLt
+    have hGetSome : tbl.guardsBefore[i.val]? = some (tbl.guardsBefore[i.val]'hLtSz) :=
+      Array.getElem?_eq_getElem hLtSz
+    have hgrdAt : grd ∈ tbl.guardsBefore[i.val]'hLtSz := by
+      simpa [hLtSz] using hgrd
+    by_cases hlt : i.val < k
+    · have hEqBefore : tbl.guardsBefore[i.val]? = tK.guardsBefore[i.val]? := hMono.2.2.1 i.val hlt
+      rw [hGetSome] at hEqBefore
+      have hMemK := buildModularSymTablePrefix_guardsBefore_sub p k hk i.val _ hEqBefore.symm grd hgrdAt
+      exact (hGsK grd hMemK).mono hIdLe (AgreesBelow.refl tK.nextId env)
+    · have hEqK : i.val = k := Nat.le_antisymm hi (Nat.not_lt.mp hlt)
+      have hkLt : k < p.numMods := hEqK ▸ i.isLt
+      have hAtK : tbl.guardsBefore[i.val]? = some tK.guards := hEqK.symm ▸ hMono.2.2.2 hkLt
+      rw [hGetSome] at hAtK
+      have hListEq := Option.some.inj hAtK
+      rw [hListEq] at hgrdAt
+      exact (hGsK grd hgrdAt).mono hIdLe (AgreesBelow.refl tK.nextId env)
+  exact ⟨env, hGuards,
+    fun i hi => depSymEnv_sound_of_bound p M.modVal tbl env k hExpTbl i hi,
+    fun selfIdx hSelf => resolveSymPredEnv_sound_of_bound p M.modVal tbl env k hExpTbl selfIdx hSelf,
+    fun i hi => resolveSymCalleeDepEnv_sound_of_bound p M.modVal tbl env k hExpTbl i hi⟩
+
+/-! ## 5. Top-Level Modular Dischargers & Assume–Guarantee Soundness Theorems -/
 
 /-- Default symbolic branch split cap for Layer 2 arithmetic & string-equality discharge. -/
 def arithMaxBranches : Nat := 128
-
-private def evalKnown (atoms : List SymAtom) : SymBool → Option Bool
-  | .const b   => some b
-  | .atom a    =>
-      if a ∈ atoms then some true
-      else if a.negate ∈ atoms then some false
-      else none
-  | .not x     => (evalKnown atoms x).map (!·)
-  | .and x y   =>
-      match evalKnown atoms x with
-      | some false => some false
-      | some true  => evalKnown atoms y
-      | none =>
-          match evalKnown atoms y with
-          | some false => some false
-          | _          => none
-  | .or x y    =>
-      match evalKnown atoms x with
-      | some true  => some true
-      | some false => evalKnown atoms y
-      | none =>
-          match evalKnown atoms y with
-          | some true => some true
-          | _         => none
-  | .ite c t e =>
-      match evalKnown atoms c with
-      | some true  => evalKnown atoms t
-      | some false => evalKnown atoms e
-      | none       => none
-
-private theorem evalKnown_sound (atoms : List SymAtom) (env : SymValEnv)
-    (hA : ∀ a ∈ atoms, a.holds env) :
-    ∀ (b : SymBool) (v : Bool), evalKnown atoms b = some v → b.eval env = v
-  | .const _, _, h => by cases h; rfl
-  | .atom a, v, h => by
-      dsimp [evalKnown] at h
-      split at h
-      · rename_i hm
-        cases h
-        exact (SymAtom.evalBool_eq_true_iff env a).mpr (hA a hm)
-      · split at h
-        · rename_i hnm
-          cases h
-          have hNeg : a.negate.evalBool env = true :=
-            (SymAtom.evalBool_eq_true_iff env a.negate).mpr (hA a.negate hnm)
-          rw [SymAtom.evalBool_negate] at hNeg
-          cases hv : a.evalBool env <;> simp [SymBool.eval, hv] at hNeg ⊢
-        · cases h
-  | .not x, v, h => by
-      dsimp [evalKnown] at h
-      cases hx : evalKnown atoms x with
-      | none => simp [hx] at h
-      | some vx =>
-        simp only [hx, Option.map_some, Option.some.injEq] at h
-        subst h
-        simp [SymBool.eval, evalKnown_sound atoms env hA x vx hx]
-  | .and x y, v, h => by
-      dsimp [evalKnown] at h
-      cases hx : evalKnown atoms x with
-      | some vx =>
-        cases vx with
-        | false =>
-          simp only [hx, Option.some.injEq] at h
-          subst h
-          simp [SymBool.eval, evalKnown_sound atoms env hA x false hx]
-        | true =>
-          simp only [hx] at h
-          simp [SymBool.eval, evalKnown_sound atoms env hA x true hx,
-            evalKnown_sound atoms env hA y v h]
-      | none =>
-        simp only [hx] at h
-        cases hy : evalKnown atoms y with
-        | some vy =>
-          cases vy with
-          | false =>
-            simp only [hy, Option.some.injEq] at h
-            subst h
-            simp [SymBool.eval, evalKnown_sound atoms env hA y false hy]
-          | true => simp [hy] at h
-        | none => simp [hy] at h
-  | .or x y, v, h => by
-      dsimp [evalKnown] at h
-      cases hx : evalKnown atoms x with
-      | some vx =>
-        cases vx with
-        | true =>
-          simp only [hx, Option.some.injEq] at h
-          subst h
-          simp [SymBool.eval, evalKnown_sound atoms env hA x true hx]
-        | false =>
-          simp only [hx] at h
-          simp [SymBool.eval, evalKnown_sound atoms env hA x false hx,
-            evalKnown_sound atoms env hA y v h]
-      | none =>
-        simp only [hx] at h
-        cases hy : evalKnown atoms y with
-        | some vy =>
-          cases vy with
-          | true =>
-            simp only [hy, Option.some.injEq] at h
-            subst h
-            simp [SymBool.eval, evalKnown_sound atoms env hA y true hy]
-          | false => simp [hy] at h
-        | none => simp [hy] at h
-  | .ite c t e, v, h => by
-      dsimp [evalKnown] at h
-      cases hc : evalKnown atoms c with
-      | none => simp [hc] at h
-      | some vc =>
-        cases vc with
-        | true =>
-          simp only [hc] at h
-          simp [SymBool.eval, evalKnown_sound atoms env hA c true hc,
-            evalKnown_sound atoms env hA t v h]
-        | false =>
-          simp only [hc] at h
-          simp [SymBool.eval, evalKnown_sound atoms env hA c false hc,
-            evalKnown_sound atoms env hA e v h]
-
-private def extractFirst {α : Type} (pred : α → Bool) : List α → Option (α × List α)
-  | []      => none
-  | x :: xs =>
-      if pred x then some (x, xs)
-      else (extractFirst pred xs).map fun (y, rest) => (y, x :: rest)
-
-private theorem extractFirst_sound {α : Type} {pred : α → Bool} :
-    ∀ {xs : List α} {y : α} {rest : List α},
-      extractFirst pred xs = some (y, rest) →
-      y ∈ xs ∧ ∀ z ∈ rest, z ∈ xs
-  | [], _, _, h => by cases h
-  | x :: xs, y, rest, h => by
-      dsimp [extractFirst] at h
-      split at h
-      · cases h
-        exact ⟨List.mem_cons_self .., fun z hz => List.mem_cons_of_mem _ hz⟩
-      · cases hRec : extractFirst pred xs with
-        | none => simp [hRec] at h
-        | some pr =>
-          rcases pr with ⟨y0, rest0⟩
-          simp only [hRec, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl⟩
-          rcases extractFirst_sound hRec with ⟨hy, hrest⟩
-          refine ⟨List.mem_cons_of_mem _ hy, fun z hz => ?_⟩
-          rcases List.mem_cons.mp hz with rfl | hz'
-          · exact List.mem_cons_self ..
-          · exact List.mem_cons_of_mem _ (hrest z hz')
-
-private def isReadySplit (atoms : List SymAtom) : Bool × SymBool → Bool
-  | (pos, b) =>
-      if (evalKnown atoms b).isSome then true
-      else match pos, b with
-      | true,  .or x y  => (evalKnown atoms x).isSome || (evalKnown atoms y).isSome
-      | false, .and x y => (evalKnown atoms x).isSome || (evalKnown atoms y).isSome
-      | _,     .ite c _ _ => (evalKnown atoms c).isSome
-      | _,     _        => false
-
-private def isBoolVarIteSplit : Bool × SymBool → Bool
-  | (_, .ite (.atom (.boolVar _ _)) _ _) => true
-  | (_, .ite (.not (.atom (.boolVar _ _))) _ _) => true
-  | _ => false
-
-private def isIteSplit : Bool × SymBool → Bool
-  | (_, .ite _ _ _) => true
-  | _ => false
-
-private def pickBranchSplit (splits : List (Bool × SymBool)) :
-    Option ((Bool × SymBool) × List (Bool × SymBool)) :=
-  match extractFirst isBoolVarIteSplit splits with
-  | some p => some p
-  | none =>
-      match extractFirst isIteSplit splits with
-      | some p => some p
-      | none =>
-          match splits with
-          | []      => none
-          | x :: xs => some (x, xs)
-
-private theorem pickBranchSplit_sound {splits : List (Bool × SymBool)}
-    {sp : Bool × SymBool} {rest : List (Bool × SymBool)}
-    (h : pickBranchSplit splits = some (sp, rest)) :
-    sp ∈ splits ∧ ∀ z ∈ rest, z ∈ splits := by
-  dsimp [pickBranchSplit] at h
-  cases h1 : extractFirst isBoolVarIteSplit splits with
-  | some p1 =>
-    simp only [h1, Option.some.injEq] at h
-    subst h
-    exact extractFirst_sound h1
-  | none =>
-    simp only [h1] at h
-    cases h2 : extractFirst isIteSplit splits with
-    | some p2 =>
-      simp only [h2, Option.some.injEq] at h
-      subst h
-      exact extractFirst_sound h2
-    | none =>
-      simp only [h2] at h
-      cases splits with
-      | nil => cases h
-      | cons x xs =>
-        cases h
-        exact ⟨List.mem_cons_self .., fun z hz => List.mem_cons_of_mem _ hz⟩
-
-private def arithRefuteDFS :
-    Nat → Nat → List SymAtom → List (Bool × SymBool) → List (Bool × SymBool) → Option Nat
-  | 0, _, _, _, _ => none
-  | fuel + 1, budget, atoms, [], splits =>
-      match extractFirst (isReadySplit atoms) splits with
-      | some ((pos, b), restSplits) =>
-          match evalKnown atoms b with
-          | some v =>
-              if v != pos then some budget
-              else arithRefuteDFS fuel budget atoms [] restSplits
-          | none =>
-            match pos, b with
-            | true, .or x y =>
-                match evalKnown atoms x, evalKnown atoms y with
-                | some true, _ | _, some true => arithRefuteDFS fuel budget atoms [] restSplits
-                | some false, _ => arithRefuteDFS fuel budget atoms [(true, y)] restSplits
-                | _, some false => arithRefuteDFS fuel budget atoms [(true, x)] restSplits
-                | none, none => none
-            | false, .and x y =>
-                match evalKnown atoms x, evalKnown atoms y with
-                | some false, _ | _, some false => arithRefuteDFS fuel budget atoms [] restSplits
-                | some true, _ => arithRefuteDFS fuel budget atoms [(false, y)] restSplits
-                | _, some true => arithRefuteDFS fuel budget atoms [(false, x)] restSplits
-                | none, none => none
-            | p, .ite c t e =>
-                match evalKnown atoms c with
-                | some true  => arithRefuteDFS fuel budget atoms [(p, t)] restSplits
-                | some false => arithRefuteDFS fuel budget atoms [(p, e)] restSplits
-                | none       => none
-            | _, _ => none
-      | none =>
-          if checkAtomsUnsat atoms then some budget
-          else match pickBranchSplit splits with
-          | none => none
-          | some ((pos, b), restSplits) =>
-            if budget == 0 then none
-            else match pos, b with
-            | true, .or x y =>
-                (arithRefuteDFS fuel (budget - 1) atoms [(true, x)] restSplits).bind fun rem =>
-                  arithRefuteDFS fuel rem atoms [(false, x), (true, y)] restSplits
-            | false, .and x y =>
-                (arithRefuteDFS fuel (budget - 1) atoms [(false, x)] restSplits).bind fun rem =>
-                  arithRefuteDFS fuel rem atoms [(true, x), (false, y)] restSplits
-            | p, .ite c t e =>
-                (arithRefuteDFS fuel (budget - 1) atoms [(true, c), (p, t)] restSplits).bind fun rem =>
-                  arithRefuteDFS fuel rem atoms [(false, c), (p, e)] restSplits
-            | _, _ => none
-  | fuel + 1, budget, atoms, (pos, b) :: restWork, splits =>
-      match pos, b with
-      | true,  .const false => some budget
-      | false, .const true  => some budget
-      | true,  .const true  => arithRefuteDFS fuel budget atoms restWork splits
-      | false, .const false => arithRefuteDFS fuel budget atoms restWork splits
-      | p,     .not x       => arithRefuteDFS fuel budget atoms ((!p, x) :: restWork) splits
-      | true,  .atom a      =>
-          if a.negate ∈ atoms then some budget
-          else arithRefuteDFS fuel budget (if a ∈ atoms then atoms else a :: atoms) restWork splits
-      | false, .atom a      =>
-          let na := a.negate
-          if a ∈ atoms then some budget
-          else arithRefuteDFS fuel budget (if na ∈ atoms then atoms else na :: atoms) restWork splits
-      | true,  .and x y     => arithRefuteDFS fuel budget atoms ((true, x) :: (true, y) :: restWork) splits
-      | false, .or x y      => arithRefuteDFS fuel budget atoms ((false, x) :: (false, y) :: restWork) splits
-      | p,     other        => arithRefuteDFS fuel budget atoms restWork ((p, other) :: splits)
-
-private theorem arithRefuteDFS_sound :
-    ∀ (fuel budget : Nat) (atoms : List SymAtom) (work splits : List (Bool × SymBool)) (rem : Nat),
-      arithRefuteDFS fuel budget atoms work splits = some rem →
-      ∀ env, (∀ a ∈ atoms, a.holds env) →
-             (∀ p ∈ work, p.2.eval env = p.1) →
-             (∀ p ∈ splits, p.2.eval env = p.1) → False
-  | 0, _, _, _, _, _, h, _, _, _, _ => by cases h
-  | fuel + 1, budget, atoms, [], splits, rem, h, env, hA, _, hS => by
-      dsimp [arithRefuteDFS] at h
-      cases hReady : extractFirst (isReadySplit atoms) splits with
-      | some pr =>
-        rcases pr with ⟨⟨pos, b⟩, restS⟩
-        simp only [hReady] at h
-        rcases extractFirst_sound hReady with ⟨hMem, hSub⟩
-        have hsp : b.eval env = pos := hS (pos, b) hMem
-        have hR : ∀ p ∈ restS, p.2.eval env = p.1 := fun p hp => hS p (hSub p hp)
-        cases hEvB : evalKnown atoms b with
-        | some v =>
-          simp only [hEvB] at h
-          have hv : b.eval env = v := evalKnown_sound atoms env hA b v hEvB
-          split at h
-          · rename_i hne
-            rw [hv] at hsp
-            cases v <;> cases pos <;> simp at hsp hne
-          · exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-        | none =>
-          simp only [hEvB] at h
-          cases pos <;> cases b <;> try cases h
-          · rename_i x y
-            cases hx : evalKnown atoms x with
-            | some vx =>
-              cases vx with
-              | false =>
-                simp only [hx] at h
-                exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-              | true =>
-                have hxt : x.eval env = true := evalKnown_sound atoms env hA x true hx
-                have hyf : y.eval env = false := by simp [SymBool.eval, hxt] at hsp; exact hsp
-                cases hy : evalKnown atoms y with
-                | some vy =>
-                  cases vy with
-                  | false =>
-                    simp only [hx, hy] at h
-                    exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-                  | true =>
-                    simp only [hx, hy] at h
-                    exact arithRefuteDFS_sound fuel budget atoms [(false, y)] restS rem h env hA (by simp [hyf]) hR
-                | none =>
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [(false, y)] restS rem h env hA (by simp [hyf]) hR
-            | none =>
-              cases hy : evalKnown atoms y with
-              | some vy =>
-                cases vy with
-                | false =>
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-                | true =>
-                  have hyt : y.eval env = true := evalKnown_sound atoms env hA y true hy
-                  have hxf : x.eval env = false := by simp [SymBool.eval, hyt] at hsp; exact hsp
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [(false, x)] restS rem h env hA (by simp [hxf]) hR
-              | none => simp [hx, hy] at h
-          · rename_i c t e
-            cases hc : evalKnown atoms c with
-            | none => simp [hc] at h
-            | some vc =>
-              have hcv : c.eval env = vc := evalKnown_sound atoms env hA c vc hc
-              cases vc with
-              | true =>
-                simp only [hc] at h
-                have htf : t.eval env = false := by simp [SymBool.eval, hcv] at hsp; exact hsp
-                exact arithRefuteDFS_sound fuel budget atoms [(false, t)] restS rem h env hA (by simp [htf]) hR
-              | false =>
-                simp only [hc] at h
-                have hef : e.eval env = false := by simp [SymBool.eval, hcv] at hsp; exact hsp
-                exact arithRefuteDFS_sound fuel budget atoms [(false, e)] restS rem h env hA (by simp [hef]) hR
-          · rename_i x y
-            cases hx : evalKnown atoms x with
-            | some vx =>
-              cases vx with
-              | true =>
-                simp only [hx] at h
-                exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-              | false =>
-                have hxf : x.eval env = false := evalKnown_sound atoms env hA x false hx
-                have hyt : y.eval env = true := by simp [SymBool.eval, hxf] at hsp; exact hsp
-                cases hy : evalKnown atoms y with
-                | some vy =>
-                  cases vy with
-                  | true =>
-                    simp only [hx, hy] at h
-                    exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-                  | false =>
-                    simp only [hx, hy] at h
-                    exact arithRefuteDFS_sound fuel budget atoms [(true, y)] restS rem h env hA (by simp [hyt]) hR
-                | none =>
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [(true, y)] restS rem h env hA (by simp [hyt]) hR
-            | none =>
-              cases hy : evalKnown atoms y with
-              | some vy =>
-                cases vy with
-                | true =>
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [] restS rem h env hA (fun _ hm => nomatch hm) hR
-                | false =>
-                  have hyf : y.eval env = false := evalKnown_sound atoms env hA y false hy
-                  have hxt : x.eval env = true := by simp [SymBool.eval, hyf] at hsp; exact hsp
-                  simp only [hx, hy] at h
-                  exact arithRefuteDFS_sound fuel budget atoms [(true, x)] restS rem h env hA (by simp [hxt]) hR
-              | none => simp [hx, hy] at h
-          · rename_i c t e
-            cases hc : evalKnown atoms c with
-            | none => simp [hc] at h
-            | some vc =>
-              have hcv : c.eval env = vc := evalKnown_sound atoms env hA c vc hc
-              cases vc with
-              | true =>
-                simp only [hc] at h
-                have htt : t.eval env = true := by simp [SymBool.eval, hcv] at hsp; exact hsp
-                exact arithRefuteDFS_sound fuel budget atoms [(true, t)] restS rem h env hA (by simp [htt]) hR
-              | false =>
-                simp only [hc] at h
-                have het : e.eval env = true := by simp [SymBool.eval, hcv] at hsp; exact hsp
-                exact arithRefuteDFS_sound fuel budget atoms [(true, e)] restS rem h env hA (by simp [het]) hR
-      | none =>
-        simp only [hReady] at h
-        cases hu : checkAtomsUnsat atoms with
-        | true => exact checkAtomsUnsat_sound atoms hu env hA
-        | false =>
-          simp only [hu, Bool.false_eq_true, ↓reduceIte] at h
-          cases hPick : pickBranchSplit splits with
-          | none => simp [hPick] at h
-          | some pr =>
-            rcases pr with ⟨⟨pos, b⟩, restS⟩
-            simp only [hPick] at h
-            cases hb0 : (budget == 0) with
-            | true => simp [hb0] at h
-            | false =>
-              simp only [hb0, Bool.false_eq_true, ↓reduceIte] at h
-              rcases pickBranchSplit_sound hPick with ⟨hMem, hSub⟩
-              have hsp : b.eval env = pos := hS (pos, b) hMem
-              have hR : ∀ p ∈ restS, p.2.eval env = p.1 := fun p hp => hS p (hSub p hp)
-              cases pos <;> cases b <;> try cases h
-              · rename_i x y
-                cases h1 : arithRefuteDFS fuel (budget - 1) atoms [(false, x)] restS with
-                | none => simp [h1] at h
-                | some r1 =>
-                  simp only [h1, Option.bind_some] at h
-                  cases hx : x.eval env
-                  · exact arithRefuteDFS_sound fuel (budget - 1) atoms [(false, x)] restS r1 h1 env hA (by simp [hx]) hR
-                  · have hy : y.eval env = false := by simp [SymBool.eval, hx] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel r1 atoms [(true, x), (false, y)] restS rem h env hA (by simp [hx, hy]) hR
-              · rename_i c t e
-                cases h1 : arithRefuteDFS fuel (budget - 1) atoms [(true, c), (false, t)] restS with
-                | none => simp [h1] at h
-                | some r1 =>
-                  simp only [h1, Option.bind_some] at h
-                  cases hc : c.eval env
-                  · have he : e.eval env = false := by simp [SymBool.eval, hc] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel r1 atoms [(false, c), (false, e)] restS rem h env hA (by simp [hc, he]) hR
-                  · have ht : t.eval env = false := by simp [SymBool.eval, hc] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel (budget - 1) atoms [(true, c), (false, t)] restS r1 h1 env hA (by simp [hc, ht]) hR
-              · rename_i x y
-                cases h1 : arithRefuteDFS fuel (budget - 1) atoms [(true, x)] restS with
-                | none => simp [h1] at h
-                | some r1 =>
-                  simp only [h1, Option.bind_some] at h
-                  cases hx : x.eval env
-                  · have hy : y.eval env = true := by simp [SymBool.eval, hx] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel r1 atoms [(false, x), (true, y)] restS rem h env hA (by simp [hx, hy]) hR
-                  · exact arithRefuteDFS_sound fuel (budget - 1) atoms [(true, x)] restS r1 h1 env hA (by simp [hx]) hR
-              · rename_i c t e
-                cases h1 : arithRefuteDFS fuel (budget - 1) atoms [(true, c), (true, t)] restS with
-                | none => simp [h1] at h
-                | some r1 =>
-                  simp only [h1, Option.bind_some] at h
-                  cases hc : c.eval env
-                  · have he : e.eval env = true := by simp [SymBool.eval, hc] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel r1 atoms [(false, c), (true, e)] restS rem h env hA (by simp [hc, he]) hR
-                  · have ht : t.eval env = true := by simp [SymBool.eval, hc] at hsp; exact hsp
-                    exact arithRefuteDFS_sound fuel (budget - 1) atoms [(true, c), (true, t)] restS r1 h1 env hA (by simp [hc, ht]) hR
-  | fuel + 1, budget, atoms, (pos, b) :: restW, splits, rem, h, env, hA, hW, hS => by
-      have hH := hW (pos, b) (List.mem_cons_self ..)
-      have hT : ∀ p ∈ restW, p.2.eval env = p.1 := fun p hp => hW p (List.mem_cons_of_mem _ hp)
-      dsimp [arithRefuteDFS] at h
-      cases pos <;> cases b
-      · rename_i v; cases v
-        · exact arithRefuteDFS_sound fuel budget atoms restW splits rem h env hA hT hS
-        · simp [SymBool.eval] at hH
-      · rename_i a
-        dsimp only at h
-        split at h
-        · rename_i haIn
-          have hat : a.evalBool env = true := (SymAtom.evalBool_eq_true_iff env a).mpr (hA a haIn)
-          simp [SymBool.eval, hat] at hH
-        · have hna : a.negate.holds env := by
-            rw [← SymAtom.evalBool_eq_true_iff, SymAtom.evalBool_negate]
-            simp [SymBool.eval] at hH
-            simp [hH]
-          exact arithRefuteDFS_sound fuel budget _ restW splits rem h env
-            (by split; exact hA; intro x hx; rcases List.mem_cons.mp hx with rfl | hx'; exact hna; exact hA x hx') hT hS
-      · rename_i x
-        have hx : x.eval env = true := by simp [SymBool.eval] at hH; exact hH
-        exact arithRefuteDFS_sound fuel budget atoms ((true, x) :: restW) splits rem h env hA
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hx; exact hT p hp') hS
-      · exact arithRefuteDFS_sound fuel budget atoms restW ((false, _) :: splits) rem h env hA hT
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hH; exact hS p hp')
-      · rename_i x y
-        simp only [SymBool.eval, Bool.or_eq_false_iff] at hH
-        exact arithRefuteDFS_sound fuel budget atoms ((false, x) :: (false, y) :: restW) splits rem h env hA
-          (fun p hp => by
-            rcases List.mem_cons.mp hp with rfl | hp1
-            · exact hH.1
-            · rcases List.mem_cons.mp hp1 with rfl | hp2
-              · exact hH.2
-              · exact hT p hp2) hS
-      · exact arithRefuteDFS_sound fuel budget atoms restW ((false, _) :: splits) rem h env hA hT
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hH; exact hS p hp')
-      · rename_i v; cases v
-        · simp [SymBool.eval] at hH
-        · exact arithRefuteDFS_sound fuel budget atoms restW splits rem h env hA hT hS
-      · rename_i a
-        dsimp only at h
-        split at h
-        · rename_i hnaIn
-          have hna : a.negate.evalBool env = true :=
-            (SymAtom.evalBool_eq_true_iff env a.negate).mpr (hA a.negate hnaIn)
-          rw [SymAtom.evalBool_negate] at hna
-          simp [SymBool.eval] at hH
-          rw [hH] at hna
-          cases hna
-        · have ha : a.holds env := (SymAtom.evalBool_eq_true_iff env a).mp hH
-          exact arithRefuteDFS_sound fuel budget _ restW splits rem h env
-            (by split; exact hA; intro x hx; rcases List.mem_cons.mp hx with rfl | hx'; exact ha; exact hA x hx') hT hS
-      · rename_i x
-        have hx : x.eval env = false := by simp [SymBool.eval] at hH; exact hH
-        exact arithRefuteDFS_sound fuel budget atoms ((false, x) :: restW) splits rem h env hA
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hx; exact hT p hp') hS
-      · rename_i x y
-        simp only [SymBool.eval, Bool.and_eq_true] at hH
-        exact arithRefuteDFS_sound fuel budget atoms ((true, x) :: (true, y) :: restW) splits rem h env hA
-          (fun p hp => by
-            rcases List.mem_cons.mp hp with rfl | hp1
-            · exact hH.1
-            · rcases List.mem_cons.mp hp1 with rfl | hp2
-              · exact hH.2
-              · exact hT p hp2) hS
-      · exact arithRefuteDFS_sound fuel budget atoms restW ((true, _) :: splits) rem h env hA hT
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hH; exact hS p hp')
-      · exact arithRefuteDFS_sound fuel budget atoms restW ((true, _) :: splits) rem h env hA hT
-          (fun p hp => by rcases List.mem_cons.mp hp with rfl | hp'; exact hH; exact hS p hp')
-
-private def arithCheckFuel (guards : List SymBool) (goal : SymBool) (maxBranches : Nat) : Nat :=
-  let sz := goal.size + guards.foldl (fun acc g => acc + g.size) 0
-  (maxBranches * 2 + 2) * (sz * 4 + 16) + 256
-
-/-- Certified unit-propagating guarded boolean validity checker backed by `checkAtomsUnsat_sound`. -/
-def arithCheckGuardedBool (guards : List SymBool) (goal : SymBool)
-    (maxBranches : Nat := arithMaxBranches) : Bool :=
-  (arithRefuteDFS (arithCheckFuel guards goal maxBranches) maxBranches []
-    ((false, goal) :: guards.map (true, ·)) []).isSome
-
-theorem arithCheckGuardedBool_sound (guards : List SymBool) (goal : SymBool) (maxBranches : Nat)
-    (h : arithCheckGuardedBool guards goal maxBranches = true) :
-    ∀ env, (∀ g ∈ guards, g.eval env = true) → goal.eval env = true := by
-  intro env hGs
-  dsimp [arithCheckGuardedBool] at h
-  cases hg : goal.eval env with
-  | true => rfl
-  | false =>
-    exfalso
-    cases hr : arithRefuteDFS (arithCheckFuel guards goal maxBranches) maxBranches []
-        ((false, goal) :: guards.map (true, ·)) [] with
-    | none => simp [hr] at h
-    | some rem =>
-      exact arithRefuteDFS_sound (arithCheckFuel guards goal maxBranches) maxBranches [] _ [] rem hr env
-        (fun _ hm => nomatch hm)
-        (fun p hp => by
-          rcases List.mem_cons.mp hp with rfl | hp'
-          · exact hg
-          · rcases List.mem_map.mp hp' with ⟨g, hgm, rfl⟩
-            exact hGs g hgm)
-        (fun _ hm => nomatch hm)
-
-private def arithCheckPath {pol : BoundaryPolicy} {m : Mod}
-    (maxBranches : Nat := arithMaxBranches) {Γ Δ : List (RTy tsPrimSig)}
-    (path : PathFrame tsPrimSig pol m Γ Δ) (check : Term tsPrimSig pol m Δ .bool)
-    (init : List (SymPathBranch tsSymPrimSig (fun _ => Unit) Γ)) : Bool :=
-  match symEvalPath tsSymPrimSig maxBranches path init with
-  | none => false
-  | some bs => bs.all fun br =>
-      let (sCheck, cs, _) := symDenote tsSymPrimSig check br.senv br.nextId
-      arithCheckGuardedBool (cs ++ br.guards) sCheck maxBranches
-
-private theorem arithCheckPath_sound {pol : BoundaryPolicy} {m : Mod} {maxBranches : Nat}
-    {Γ Δ : List (RTy tsPrimSig)}
-    (path : PathFrame tsPrimSig pol m Γ Δ) (check : Term tsPrimSig pol m Δ .bool)
-    (init : List (SymPathBranch tsSymPrimSig (fun _ => Unit) Γ))
-    (hCheck : arithCheckPath maxBranches path check init = true) :
-    ∀ (γ : SemEnv (fun _ => Unit) Γ) (δ : SemEnv (fun _ => Unit) Δ) (env : SymValEnv),
-      evalPath (ρ := fun _ => Unit) path γ = some δ →
-      (∃ br ∈ init, (∀ g ∈ br.guards, StableTrue br.nextId env g) ∧ SymEnv.Rel br.nextId env br.senv γ) →
-      denote (ρ := fun _ => Unit) check δ = true := by
-  dsimp [arithCheckPath] at hCheck
-  cases hev : symEvalPath tsSymPrimSig maxBranches path init with
-  | none => simp [hev] at hCheck
-  | some bs =>
-    simp only [hev] at hCheck
-    intro γ δ env hp hCov
-    rcases symEvalPath_sound tsSymPrimSig path init bs hev γ δ env hp hCov with
-      ⟨br', hm', env1, hgs1, hr1⟩
-    rcases symDenote_sound tsSymPrimSig check br'.senv δ br'.nextId env1 hr1 with
-      ⟨_, env2, hAg2, hcs2, hr2⟩
-    have hGs2 : ∀ g ∈ (symDenote tsSymPrimSig check br'.senv br'.nextId).2.1 ++ br'.guards,
-        g.eval env2 = true :=
-      fun g hg => (List.mem_append.mp hg).elim (fun h1 => (hcs2 g h1).eval) (fun h2 => hgs1 g h2 env2 hAg2)
-    have hEv := arithCheckGuardedBool_sound _ _ maxBranches (List.all_eq_true.mp hCheck br' hm') env2 hGs2
-    exact (hr2 env2 (AgreesBelow.refl _ env2)).symm.trans hEv
 
 private theorem castSymEnv_rel {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁ = Γ₂)
     {n : Nat} {env : SymValEnv}
@@ -1842,8 +2306,8 @@ private theorem castSymEnv_rel {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁
   cases hEq
   exact hR
 
-/-- Computable symbolic linear-arithmetic & string-equality discharger for an `ensures` `ModObl`
-    using a precomputed `ProjectSymTable`. -/
+/-- Computable modular symbolic linear-arithmetic & string-equality discharger for an `ensures`
+    `ModObl`, backed directly by upstream `Residual.symCheckPath` / `Residual.symCheckGuardedBool`. -/
 def arithDischargeEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches) : Bool :=
@@ -1858,23 +2322,25 @@ def arithDischargeEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable 
           | some (refGuard, refCs, nRef) =>
               let initBranch : SymPathBranch tsSymPrimSig (fun _ => Unit)
                   (mobl.obl.paramΓ ++ (p.dag.impl i).impTys) :=
-                { guards := refGuard :: refCs ++ tbl.guards
+                { guards := refGuard :: refCs ++ tbl.guardsFor i
                   senv   := appendSymEnv (mobl.hParamΓ.symm ▸ paramSymEnv) depSymEnv
                   nextId := nRef }
-              arithCheckPath maxBranches mobl.obl.path mobl.obl.check [initBranch]
+              symCheckPath tsSymPrimSig maxBranches mobl.obl.path mobl.obl.check [initBranch]
 
-/-- Standalone computable `ensures` discharger (builds `buildProjectSymTable p` on demand). -/
+/-- Standalone computable modular `ensures` discharger (builds `buildModularSymTable p`). -/
 def arithDischargeEnsures (p : VerifiedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches) : Bool :=
-  arithDischargeEnsuresWithTable p (buildProjectSymTable p) i mobl maxBranches
+  arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches
 
 private theorem arithDischargeEnsuresWithTable_sound_aux (p : VerifiedProject)
-    (tbl : ProjectSymTable p) {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0)
-    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    {k : Nat} (M : ModularProjectEnv p k)
+    (tbl : ProjectSymTable p) {env0 : SymValEnv} (hTbl : ModularTableSoundUpTo p M tbl env0)
+    (i : Fin p.numMods) (hi : i.val ≤ k)
+    (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
     (h : arithDischargeEnsuresWithTable p tbl i mobl maxBranches = true) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
+    mobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) := by
   dsimp [arithDischargeEnsuresWithTable] at h
   cases hDep : tbl.depSymEnv i with
   | none => simp [hDep] at h
@@ -1894,51 +2360,69 @@ private theorem arithDischargeEnsuresWithTable_sound_aux (p : VerifiedProject)
           (mobl.paramTys.map DataTy.toRTy) tbl.nextId paramSymEnv nParam hFresh
         intro γ
         dsimp [ModObl.evalAt]
-        cases hVal : mobl.paramRefs.allValidAt (p.resolvePredEnv i) γ with
+        cases hVal : mobl.paramRefs.allValidAt (M.resolvePredEnv i) γ with
         | false => trivial
         | true =>
           simp only [↓reduceIte]
           cases hp : evalPath (ρ := fun _ => Unit) mobl.obl.path
-              (appendEnv (mobl.hParamΓ.symm ▸ γ) (p.evalDepEnv i)) with
+              (appendEnv (mobl.hParamΓ.symm ▸ γ) (M.depEnv i)) with
           | none => trivial
           | some δ =>
             rcases hF.2 γ env0 with ⟨env1, hAg1, hParamRel⟩
-            rcases symValidParams_sound hTbl i mobl.paramRefs paramSymEnv γ nParam env1
+            rcases symValidParams_sound (hTbl.2.2.1 i hi) mobl.paramRefs paramSymEnv γ nParam env1
               hF.1 hAg1 hParamRel hVal hRef with ⟨hnRef, env2, hAg2, hGuardStab, hRefCsStab⟩
             have hTblLe : tbl.nextId ≤ nRef := Nat.le_trans hF.1 hnRef
             have hTblAg : AgreesBelow tbl.nextId env0 env2 := hAg1.trans (hAg2.mono hF.1)
-            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guards, StableTrue nRef env2 g := fun g hg => by
+            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guardsFor i, StableTrue nRef env2 g := fun g hg => by
               rcases List.mem_cons.mp hg with rfl | hg'
               · exact hGuardStab
               · rcases List.mem_append.mp hg' with h1 | h2
                 · exact hRefCsStab g h1
-                · exact (hTbl.1 g h2).mono hTblLe hTblAg
+                · exact (hTbl.1 i hi g h2).mono hTblLe hTblAg
             have hParamRel2 : SymEnv.Rel nRef env2 paramSymEnv γ :=
               SymEnv.Rel.mono hnRef hAg2 hParamRel
-            have hDepRel2 : SymEnv.Rel nRef env2 depSymEnv (p.evalDepEnv i) :=
-              SymEnv.Rel.mono hTblLe hTblAg (hTbl.2.1 i depSymEnv hDep)
-            exact arithCheckPath_sound mobl.obl.path mobl.obl.check _ h
-              (appendEnv (mobl.hParamΓ.symm ▸ γ) (p.evalDepEnv i)) δ env2 hp
+            have hDepRel2 : SymEnv.Rel nRef env2 depSymEnv (M.depEnv i) :=
+              SymEnv.Rel.mono hTblLe hTblAg (hTbl.2.1 i hi depSymEnv hDep)
+            exact symCheckPath_sound tsSymPrimSig mobl.obl.path mobl.obl.check _ h
+              (appendEnv (mobl.hParamΓ.symm ▸ γ) (M.depEnv i)) δ env2 hp
               ⟨_, List.mem_cons_self .., hGs,
                 appendSymEnv_rel (castSymEnv_rel mobl.hParamΓ hParamRel2) hDepRel2⟩
 
-theorem arithDischargeEnsuresWithTable_sound (p : VerifiedProject) (i : Fin p.numMods)
+/-- **General Modular Assume–Guarantee Soundness (`arithDischargeEnsures_modular_general`)**:
+    when `arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl = true`, `mobl` holds
+    under **ANY** contract-conforming `ModularProjectEnv p i.val` — proving mathematically at `[P]`
+    that NO contract-respecting upstream callee mutation can ever falsify `mobl`! -/
+theorem arithDischargeEnsures_modular_general (p : VerifiedProject) (i : Fin p.numMods)
+    (M : ModularProjectEnv p i.val)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeEnsuresWithTable p (buildProjectSymTable p) i mobl maxBranches = true) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
-  let ⟨_, hTbl⟩ := buildProjectSymTable_sound p
-  arithDischargeEnsuresWithTable_sound_aux p (buildProjectSymTable p) hTbl i mobl maxBranches h
+    (h : arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches = true) :
+    mobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) :=
+  let ⟨_, hTbl⟩ := buildModularSymTable_sound_general p i.val (Nat.le_of_lt i.isLt) M
+  arithDischargeEnsuresWithTable_sound_aux p M (buildModularSymTable p) hTbl i (Nat.le_refl i.val) mobl maxBranches h
 
-theorem arithDischargeEnsures_sound (p : VerifiedProject) (i : Fin p.numMods)
+/-- Modular Assume–Guarantee soundness specialized to concrete `p.eval` under `UpstreamContractsHold p i.val`. -/
+theorem arithDischargeEnsuresWithTable_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
+    (hUp : UpstreamContractsHold p i.val)
+    (h : arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches = true) :
+    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
+  have hGen := arithDischargeEnsures_modular_general p i (ModularProjectEnv.ofReal p i.val hUp) mobl maxBranches h
+  simpa [ModularProjectEnv.ofReal, ModularProjectEnv.depEnv, ModularProjectEnv.resolvePredEnv,
+    depEnvOf_eval, resolvePredEnvOf_eval] using hGen
+
+/-- Standalone modular Assume–Guarantee soundness theorem for `arithDischargeEnsures`. -/
+theorem arithDischargeEnsures_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
+    (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches)
+    (hUp : UpstreamContractsHold p i.val)
     (h : arithDischargeEnsures p i mobl maxBranches = true) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
-  arithDischargeEnsuresWithTable_sound p i mobl maxBranches h
+  arithDischargeEnsuresWithTable_modular_sound p i mobl maxBranches hUp h
 
-/-- Vacuity-guarded certified `ensures` discharger: returns `.proved` ONLY when BOTH
-    universal symbolic discharge succeeds AND `reachWitness? = some γ₀` evaluates to `some true`
+/-- Vacuity-guarded certified modular `ensures` discharger: returns `.proved` ONLY when BOTH
+    modular symbolic discharge succeeds AND `reachWitness? = some γ₀` evaluates to `some true`
     (guaranteeing contradictory preconditions like `x > 10 && x < 5` can NEVER launder to `[P]`). -/
 def arithCertifyEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
@@ -1961,17 +2445,18 @@ def arithCertifyEnsures (p : VerifiedProject) (i : Fin p.numMods)
     (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
     (maxBranches : Nat := arithMaxBranches) :
     DischargeOutcome (mobl.paramTys.map DataTy.toRTy) :=
-  arithCertifyEnsuresWithTable p (buildProjectSymTable p) i mobl reachWitness? maxBranches
+  arithCertifyEnsuresWithTable p (buildModularSymTable p) i mobl reachWitness? maxBranches
 
-theorem arithCertifyEnsuresWithTable_proved (p : VerifiedProject) (i : Fin p.numMods)
+theorem arithCertifyEnsuresWithTable_modular_proved (p : VerifiedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
     (maxBranches : Nat := arithMaxBranches)
-    (h : arithCertifyEnsuresWithTable p (buildProjectSymTable p) i mobl reachWitness? maxBranches = .proved) :
+    (hUp : UpstreamContractsHold p i.val)
+    (h : arithCertifyEnsuresWithTable p (buildModularSymTable p) i mobl reachWitness? maxBranches = .proved) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) ∧
     ∃ γ₀, mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ = some true := by
   dsimp [arithCertifyEnsuresWithTable] at h
-  cases hd : arithDischargeEnsuresWithTable p (buildProjectSymTable p) i mobl maxBranches with
+  cases hd : arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches with
   | false => simp [hd] at h
   | true =>
     simp only [hd, ↓reduceIte] at h
@@ -1981,18 +2466,19 @@ theorem arithCertifyEnsuresWithTable_proved (p : VerifiedProject) (i : Fin p.num
       dsimp only at h
       split at h
       · rename_i hw
-        exact ⟨arithDischargeEnsuresWithTable_sound p i mobl maxBranches hd, γ₀, eq_of_beq hw⟩
+        exact ⟨arithDischargeEnsuresWithTable_modular_sound p i mobl maxBranches hUp hd, γ₀, eq_of_beq hw⟩
       · cases h
 
-/-- Machine-checked non-vacuous certification theorem for `arithCertifyEnsures`. -/
-theorem arithCertifyEnsures_proved (p : VerifiedProject) (i : Fin p.numMods)
+/-- Machine-checked modular non-vacuous certification theorem for `arithCertifyEnsures`. -/
+theorem arithCertifyEnsures_modular_proved (p : VerifiedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
     (maxBranches : Nat := arithMaxBranches)
+    (hUp : UpstreamContractsHold p i.val)
     (h : arithCertifyEnsures p i mobl reachWitness? maxBranches = .proved) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) ∧
     ∃ γ₀, mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ = some true :=
-  arithCertifyEnsuresWithTable_proved p i mobl reachWitness? maxBranches h
+  arithCertifyEnsuresWithTable_modular_proved p i mobl reachWitness? maxBranches hUp h
 
 /-- Convert a symbolic argument tuple `SymVal _ (paramsTupleRTy ps)` into a symbolic environment
     `SymEnv _ (ps.map DataTy.toRTy)`, mirroring `tupleToEnv`. -/
@@ -2071,9 +2557,9 @@ private theorem splitSymEnv_rel :
       let ih := splitSymEnv_rel h.2
       ⟨⟨h.1, ih.1⟩, ih.2⟩
 
-/-- Computable symbolic linear-arithmetic & string-equality discharger for unified `CallObl`
-    (`callRequires` and `refinement`, both same-module and cross-module), using a precomputed
-    `ProjectSymTable`. Unreachable call sites genuinely discharge to `true` (`[P]`). -/
+/-- Computable modular symbolic linear-arithmetic & string-equality discharger for unified `CallObl`
+    (`callRequires` and `refinement`, both same-module and cross-module), backed directly by
+    upstream `Residual.symCheckGuardedBool`. Unreachable call sites discharge to `true` (`[P]`). -/
 def arithDischargeCallWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches) : Bool :=
@@ -2087,7 +2573,7 @@ def arithDischargeCallWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
           | some (refGuard, refCs, nRef) =>
               let initBranch : SymPathBranch tsSymPrimSig (fun _ => Unit)
                   ((cobl.paramTys.map DataTy.toRTy ++ (p.dag.impl i).impTys) ++ cobl.calleeImpTys) :=
-                { guards := refGuard :: refCs ++ tbl.guards
+                { guards := refGuard :: refCs ++ tbl.guardsFor i
                   senv   := appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym
                   nextId := nRef }
               match symEvalPath tsSymPrimSig maxBranches
@@ -2100,21 +2586,23 @@ def arithDischargeCallWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
                     let calleeArgSymEnv := symTupleToEnv cobl.calleeParams sArgs
                     let (sReq, csReq, _) :=
                       symDenote tsSymPrimSig cobl.calleeReq (appendSymEnv calleeArgSymEnv sCalleeDep) n1
-                    arithCheckGuardedBool (csReq ++ csArgs ++ br.guards) sReq maxBranches
+                    symCheckGuardedBool (csReq ++ csArgs ++ br.guards) sReq maxBranches
   | _, _ => false
 
-/-- Standalone computable `CallObl` discharger (builds `buildProjectSymTable p` on demand). -/
+/-- Standalone computable modular `CallObl` discharger (builds `buildModularSymTable p`). -/
 def arithDischargeCall (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches) : Bool :=
-  arithDischargeCallWithTable p (buildProjectSymTable p) i cobl maxBranches
+  arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches
 
 private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
-    (tbl : ProjectSymTable p) {env0 : SymValEnv} (hTbl : ProjectSymTableSound p tbl env0)
-    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    {k : Nat} (M : ModularProjectEnv p k)
+    (tbl : ProjectSymTable p) {env0 : SymValEnv} (hTbl : ModularTableSoundUpTo p M tbl env0)
+    (i : Fin p.numMods) (hi : i.val ≤ k)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
     (h : arithDischargeCallWithTable p tbl i cobl maxBranches = true) :
-    p.callOblHolds i cobl := by
+    M.callOblHolds i cobl := by
   dsimp [arithDischargeCallWithTable] at h
   cases hCaller : tbl.depSymEnv i with
   | none => simp [hCaller] at h
@@ -2135,38 +2623,38 @@ private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
           simp only [hRef] at h
           cases hEv : symEvalPath tsSymPrimSig maxBranches
               (weakenPathRight cobl.calleeImpTys cobl.path)
-              [{ guards := refGuard :: (refCs ++ tbl.guards)
+              [{ guards := refGuard :: (refCs ++ tbl.guardsFor i)
                  senv   := appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym
                  nextId := nRef }] with
           | none => simp [hEv] at h
           | some bs =>
             simp only [hEv] at h
-            rcases hTbl.2.2.2 i cobl calleeDepSym hCallee with ⟨calleeDepEnv, hResCallee, hCalleeRel⟩
+            rcases hTbl.2.2.2 i hi cobl calleeDepSym hCallee with ⟨calleeDepEnv, hResCallee, hCalleeRel⟩
             refine ⟨calleeDepEnv, hResCallee, fun paramEnv δ hValid hp => ?_⟩
             have hF := symFreshEnv_sound tsSymPrimSig (fun _ => Unit)
               (cobl.paramTys.map DataTy.toRTy) tbl.nextId paramSymEnv nParam hFresh
             rcases hF.2 paramEnv env0 with ⟨env1, hAg1, hParamRel⟩
-            rcases symValidParams_sound hTbl i cobl.paramRefs paramSymEnv paramEnv nParam env1
+            rcases symValidParams_sound (hTbl.2.2.1 i hi) cobl.paramRefs paramSymEnv paramEnv nParam env1
               hF.1 hAg1 hParamRel hValid hRef with ⟨hnRef, env2, hAg2, hGuardStab, hRefCsStab⟩
             have hTblLe : tbl.nextId ≤ nRef := Nat.le_trans hF.1 hnRef
             have hTblAg : AgreesBelow tbl.nextId env0 env2 := hAg1.trans (hAg2.mono hF.1)
-            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guards, StableTrue nRef env2 g := fun g hg => by
+            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guardsFor i, StableTrue nRef env2 g := fun g hg => by
               rcases List.mem_cons.mp hg with rfl | hg'
               · exact hGuardStab
               · rcases List.mem_append.mp hg' with h1 | h2
                 · exact hRefCsStab g h1
-                · exact (hTbl.1 g h2).mono hTblLe hTblAg
+                · exact (hTbl.1 i hi g h2).mono hTblLe hTblAg
             have hInitRel :
                 SymEnv.Rel nRef env2
                   (appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym)
-                  (appendEnv (appendEnv paramEnv (p.evalDepEnv i)) calleeDepEnv) :=
+                  (appendEnv (appendEnv paramEnv (M.depEnv i)) calleeDepEnv) :=
               appendSymEnv_rel
                 (appendSymEnv_rel
                   (SymEnv.Rel.mono hnRef hAg2 hParamRel)
-                  (SymEnv.Rel.mono hTblLe hTblAg (hTbl.2.1 i callerDepSym hCaller)))
+                  (SymEnv.Rel.mono hTblLe hTblAg (hTbl.2.1 i hi callerDepSym hCaller)))
                 (SymEnv.Rel.mono hTblLe hTblAg hCalleeRel)
             have hpW : evalPath (ρ := fun _ => Unit) (weakenPathRight cobl.calleeImpTys cobl.path)
-                (appendEnv (appendEnv paramEnv (p.evalDepEnv i)) calleeDepEnv) =
+                (appendEnv (appendEnv paramEnv (M.depEnv i)) calleeDepEnv) =
                 some (appendEnv δ calleeDepEnv) := by
               rw [evalPath_weakenPathRight, hp]
               rfl
@@ -2202,36 +2690,76 @@ private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
                 · exact hcsArgs g hg2 env5 hAg5
               · exact hbrGs g hg3 env5 (hAg4.trans (hAg5.mono hn1))
             have hCheck := List.all_eq_true.mp h br hbrMem
-            have hEvReq := arithCheckGuardedBool_sound _ _ maxBranches hCheck env5 hAllGs
+            have hEvReq := symCheckGuardedBool_sound _ _ maxBranches hCheck env5 hAllGs
             exact (hReqRel env5 (AgreesBelow.refl _ env5)).symm.trans hEvReq
 
-theorem arithDischargeCallWithTable_sound (p : VerifiedProject) (i : Fin p.numMods)
+/-- **General Modular Assume–Guarantee `CallObl` Soundness (`arithDischargeCall_modular_general`)**:
+    when `arithDischargeCallWithTable p (buildModularSymTable p) i cobl = true`, `cobl` holds
+    under **ANY** contract-conforming `ModularProjectEnv p i.val`! -/
+theorem arithDischargeCall_modular_general (p : VerifiedProject) (i : Fin p.numMods)
+    (M : ModularProjectEnv p i.val)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeCallWithTable p (buildProjectSymTable p) i cobl maxBranches = true) :
-    p.callOblHolds i cobl :=
-  let ⟨_, hTbl⟩ := buildProjectSymTable_sound p
-  arithDischargeCallWithTable_sound_aux p (buildProjectSymTable p) hTbl i cobl maxBranches h
+    (h : arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches = true) :
+    M.callOblHolds i cobl :=
+  let ⟨_, hTbl⟩ := buildModularSymTable_sound_general p i.val (Nat.le_of_lt i.isLt) M
+  arithDischargeCallWithTable_sound_aux p M (buildModularSymTable p) hTbl i (Nat.le_refl i.val) cobl maxBranches h
 
-theorem arithDischargeCall_sound (p : VerifiedProject) (i : Fin p.numMods)
+theorem arithDischargeCallWithTable_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
+    (hUp : UpstreamContractsHold p i.val)
+    (h : arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches = true) :
+    p.callOblHolds i cobl := by
+  have hGen := arithDischargeCall_modular_general p i (ModularProjectEnv.ofReal p i.val hUp) cobl maxBranches h
+  simpa [ModularProjectEnv.callOblHolds, ModularProjectEnv.ofReal, ModularProjectEnv.depEnv,
+    ModularProjectEnv.resolvePredEnv, ModularProjectEnv.resolveCalleeDepEnv?,
+    VerifiedProject.callOblHolds, depEnvOf_eval, resolvePredEnvOf_eval, resolveCalleeDepEnvOf_eval] using hGen
+
+/-- Standalone modular Assume–Guarantee soundness theorem for `arithDischargeCall`. -/
+theorem arithDischargeCall_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches)
+    (hUp : UpstreamContractsHold p i.val)
     (h : arithDischargeCall p i cobl maxBranches = true) :
     p.callOblHolds i cobl :=
-  arithDischargeCallWithTable_sound p i cobl maxBranches h
+  arithDischargeCallWithTable_modular_sound p i cobl maxBranches hUp h
 
-/-- End-to-end contract certificate bridge: when `arithDischargeEnsures` discharges every local
-    obligation of `root`, all export contracts of `root` hold unconditionally at `[P]`. -/
-theorem arithAllEnsuresDischarged_contracts_hold (p : VerifiedProject) (root : Fin p.numMods)
+private theorem arithAllTransitive_aux (p : VerifiedProject)
+    (maxBranches : Nat)
+    (hAll : ∀ (k : Fin p.numMods), ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
+      dischargeEnsures p k mobl = .proved ∨
+      arithDischargeEnsuresWithTable p (buildModularSymTable p) k mobl maxBranches = true) :
+    ∀ (n : Nat), n ≤ p.numMods → UpstreamContractsHold p n
+  | 0, _ => fun _ hj => absurd hj (Nat.not_lt_zero _)
+  | n + 1, hn => by
+      have hPrev : UpstreamContractsHold p n := arithAllTransitive_aux p maxBranches hAll n (Nat.le_of_succ_le hn)
+      intro j hj
+      by_cases hlt : j.val < n
+      · exact hPrev j hlt
+      · have hjEq : j.val = n := by omega
+        have hUpJ : UpstreamContractsHold p j.val := hjEq ▸ hPrev
+        apply (verifiedProject_contracts_cert p j).sound
+        intro f hf
+        dsimp [VerifiedProject.localFixedObls] at hf
+        rcases List.mem_map.mp hf with ⟨mobl, hm, rfl⟩
+        rcases hAll j mobl hm with hDis | hArith
+        · exact dischargeEnsures_proved p j mobl hDis
+        · exact arithDischargeEnsuresWithTable_modular_sound p j mobl maxBranches hUpJ hArith
+
+/-- **Unconditional Whole-Project Modular DAG Composition (`arithAllTransitive_contracts_hold`)**:
+    by strong induction across topological order `0 .. p.numMods - 1`, whenever every local
+    `ensures` obligation across the project is discharged by either `dischargeEnsures` (exact
+    finite-domain / syntactic) OR `arithDischargeEnsuresWithTable p (buildModularSymTable p)`
+    (Symbolic Contract Cut), EVERY module's export contracts hold **unconditionally** at `[P]`! -/
+theorem arithAllTransitive_contracts_hold (p : VerifiedProject)
     (maxBranches : Nat := arithMaxBranches)
-    (hAll : ∀ mobl ∈ (p.dag.impl root).contracts.localObls,
-      arithDischargeEnsures p root mobl maxBranches = true) :
-    (p.dag.impl root).contracts.allExportContractsHold
-      (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root) := by
-  apply (verifiedProject_contracts_cert p root).sound
-  intro f hf
-  dsimp [VerifiedProject.localFixedObls] at hf
-  rcases List.mem_map.mp hf with ⟨mobl, hm, rfl⟩
-  exact arithDischargeEnsures_sound p root mobl maxBranches (hAll mobl hm)
+    (hAll : ∀ (k : Fin p.numMods), ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
+      dischargeEnsures p k mobl = .proved ∨
+      arithDischargeEnsuresWithTable p (buildModularSymTable p) k mobl maxBranches = true) :
+    ∀ (k : Fin p.numMods),
+      (p.dag.impl k).contracts.allExportContractsHold
+        (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k) :=
+  fun k => arithAllTransitive_aux p maxBranches hAll p.numMods (Nat.le_refl p.numMods) k k.isLt
 
 end SoundTs

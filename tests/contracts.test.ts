@@ -840,7 +840,7 @@ export const guardedPick: Refined<
     assert.ok((branchAbs.abstractFailures?.length ?? 0) >= 1);
   });
 
-  it("13. Abstract Mode respects [P] brand parametricity: non-owner Brand pass-through PROVED [P], swap caught by ABSTRACT_FAIL", () => {
+  it("13. Abstract Mode respects [P] brand parametricity: non-owner Brand pass-through stays TESTED [T] under Symbolic Contract Cut, swap caught by ABSTRACT_FAIL", () => {
     const TOK_OWNER = `
 import { Brand, Shape, type Infer } from "sound-ts";
 
@@ -881,9 +881,11 @@ export const keepSame: Refined<(tok: Token) => Token, typeof sameTok, typeof tok
     assert.equal(okRes.ok, true, JSON.stringify(okRes));
     assert.deepEqual(okRes.refuted, []);
     assert.deepEqual(okRes.abstractFailures, []);
+    // Under Symbolic Contract Cut, chooseToken is cut to its ensures (`res !== ""`), so Verify.Arith
+    // does not unfold its body; Concrete + Abstract PBT respects [P] brand parametricity -> TESTED [T]
     const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
-    assert.equal(callerMod.grade, "PROVED");
-    assert.equal(callerMod.stratum, "[P]");
+    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.stratum, "[T]");
 
     // With two distinct Token inputs, non-owner chooseToken CAN return b instead of a -> ABSTRACT_FAIL
     const badRes = checkSources({
@@ -2067,5 +2069,79 @@ export const buggyDebit: Refined<
       buggyArith.refuted?.[0]?.counterexample &&
         buggyArith.refuted[0].counterexample.includes("bal ="),
     );
+  });
+
+  it("26. Symbolic Contract Cut Modularity: cuts upstream bodies so weak ensures hits CONTRACT_ABSTRACT_FAIL and nonlinear [T] callee proves caller locally [P] while module inherits [T]", () => {
+    // 26a. Upstream pricing.calcFee has weak ensures (res >= 0n) with body >= 10n:
+    // under Symbolic Contract Cut, checkout.run (ensures: res >= 10n) is NOT falsely proved by
+    // unfolding calcFee's body, and cleanly reports CONTRACT_ABSTRACT_FAIL!
+    const weakCut = checkSources({
+      "pricing.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const feeEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+
+export const calcFee: Refined<(x: bigint) => bigint, typeof feeEns> = (x) =>
+  x >= 0n ? x + 10n : 10n;
+`,
+      "checkout.sound.ts": `
+import type { Refined } from "sound-ts";
+import { calcFee } from "./pricing.sound.ts";
+
+const runEns = (_x: bigint, res: bigint): boolean => res >= 10n;
+
+export const run: Refined<(x: bigint) => bigint, typeof runEns> = (x) => calcFee(x);
+`,
+    });
+    assert.equal(weakCut.ok, false, JSON.stringify(weakCut));
+    assert.deepEqual(weakCut.refuted, []);
+    assert.ok((weakCut.abstractFailures?.length ?? 0) >= 1, JSON.stringify(weakCut));
+    assert.ok(weakCut.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
+    const pricingMod = weakCut.modules?.find((m) => m.modName === "pricing")!;
+    const checkoutMod = weakCut.modules?.find((m) => m.modName === "checkout")!;
+    assert.equal(pricingMod.grade, "PROVED");
+    assert.equal(pricingMod.stratum, "[P]");
+    assert.equal(checkoutMod.grade, "ABSTRACT_FAIL");
+
+    // 26b. Upstream nl.sq has nonlinear body (x * x) with linear ensures (res >= 0n) -> TESTED [T].
+    // Under Symbolic Contract Cut, caller.addTen (`sq(x) + 10n`, ensures `res >= 10n`) discharges
+    // its local obligation to PROVED [P] purely from nl.sq's linear ensures (without unfolding x * x!),
+    // while caller's overall module grade/stratum cleanly inherits TESTED [T] via Stratum.join!
+    const nlCut = checkSources({
+      "nl.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const sqEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+
+export const sq: Refined<(x: bigint) => bigint, typeof sqEns> = (x) => x * x;
+`,
+      "caller.sound.ts": `
+import type { Refined } from "sound-ts";
+import { sq } from "./nl.sound.ts";
+
+const addTenEns = (_x: bigint, res: bigint): boolean => res >= 10n;
+
+export const addTen: Refined<(x: bigint) => bigint, typeof addTenEns> = (x) => sq(x) + 10n;
+`,
+    });
+    assert.equal(nlCut.ok, true, JSON.stringify(nlCut));
+    assert.deepEqual(nlCut.refuted, []);
+    assert.deepEqual(nlCut.abstractFailures, []);
+
+    const nlMod = nlCut.modules.find((m) => m.modName === "nl")!;
+    const callerMod = nlCut.modules.find((m) => m.modName === "caller")!;
+    assert.equal(nlMod.grade, "TESTED");
+    assert.equal(nlMod.stratum, "[T]");
+    assert.equal(nlMod.obligations.length, 1);
+    assert.equal(nlMod.obligations[0]?.verdict, "TESTED");
+    assert.equal(nlMod.obligations[0]?.stratum, "[T]");
+
+    // Local obligation PROVED [P] purely from nl.sq's linear ensures, module inherits TESTED [T]!
+    assert.equal(callerMod.obligations.length, 1);
+    assert.equal(callerMod.obligations[0]?.fnName, "addTen");
+    assert.equal(callerMod.obligations[0]?.verdict, "PROVED");
+    assert.equal(callerMod.obligations[0]?.stratum, "[P]");
+    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.stratum, "[T]");
   });
 });
