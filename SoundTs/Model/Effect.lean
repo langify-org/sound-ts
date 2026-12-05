@@ -503,35 +503,30 @@ structure ResSpec where
   handleTy : DataTy
   deriving DecidableEq
 
-/-- Sequential fail-fast effect traversal over a list, built purely from `ValEff.pure` and `ValEff.bind`. -/
-def valEffForEach (dA dB : DataTy)
-    (f : SemTy tsEffTypeEnv dA.toRTy → TsEff) :
-    List (SemTy tsEffTypeEnv dA.toRTy) → TsEff
-  | [] => ValEff.pure (.list [])
-  | a :: rest =>
-      ValEff.bind (f a) fun vb =>
-        ValEff.bind (valEffForEach dA dB f rest) fun vr =>
-          match vr with
-          | .list ys => ValEff.pure (.list (vb :: ys))
-          | _        => ValEff.pure (.list [vb])
+private def tsValCons (vb vr : TsVal) : TsVal :=
+  match vr with
+  | .list ys => .list (vb :: ys)
+  | _        => .list [vb]
+
+/-- Sequential fail-fast effect traversal over a list, delegating to `Residual.valEffForEach`. -/
+def valEffForEach (dA _dB : DataTy)
+    (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
+    (xs : List (SemTy tsEffTypeEnv dA.toRTy)) : TsEff :=
+  Residual.valEffForEach (TsVal.list []) tsValCons f xs
 
 theorem valEffForEach_usesOnly (allowedCaps allowedRes : List String)
     (dA dB : DataTy) (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
-    (hf : ∀ a, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (f a)) :
-    ∀ xs, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (valEffForEach dA dB f xs)
-  | [] => .pure
-  | a :: rest =>
-      .bind (hf a) fun _ =>
-        .bind (valEffForEach_usesOnly allowedCaps allowedRes dA dB f hf rest) fun vr => by
-          cases vr <;> exact .pure
+    (hf : ∀ a, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (f a))
+    (xs : List (SemTy tsEffTypeEnv dA.toRTy)) :
+    UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (SoundTs.valEffForEach dA dB f xs) :=
+  Residual.valEffForEach_usesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (TsVal.list []) tsValCons f hf xs
 
-private theorem valEffForEach_congr (dA dB : DataTy)
+theorem valEffForEach_congr (dA dB : DataTy)
     {f₁ f₂ : SemTy tsEffTypeEnv dA.toRTy → TsEff}
-    (hf : ∀ a, f₁ a = f₂ a) :
-    ∀ xs, valEffForEach dA dB f₁ xs = valEffForEach dA dB f₂ xs
-  | [] => rfl
-  | a :: rest => by
-      simp only [valEffForEach, hf a, valEffForEach_congr dA dB hf rest]
+    (hf : ∀ a, f₁ a = f₂ a)
+    (xs : List (SemTy tsEffTypeEnv dA.toRTy)) :
+    SoundTs.valEffForEach dA dB f₁ xs = SoundTs.valEffForEach dA dB f₂ xs :=
+  Residual.valEffForEach_congr (TsVal.list []) tsValCons hf xs
 
 theorem valEffForEach_valEffRel
     (isSecretTag : Tag → Prop) (extObs resObs : String → Prop)
@@ -540,18 +535,14 @@ theorem valEffForEach_valEffRel
     (hf : ∀ a₁ a₂,
       Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
         (NegBoxRelSet isSecretTag) dA.toRTy a₁ a₂ →
-      ValEffRel extObs resObs Eq (f₁ a₁) (f₂ a₂)) :
-    ∀ {xs₁ xs₂ : List (SemTy tsEffTypeEnv dA.toRTy)},
-      ListRel (Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
-        (NegBoxRelSet isSecretTag) dA.toRTy) xs₁ xs₂ →
-      ValEffRel extObs resObs Eq (valEffForEach dA dB f₁ xs₁) (valEffForEach dA dB f₂ xs₂)
-  | [], [], .nil => .pure rfl
-  | _ :: _, _ :: _, .cons ha hrest =>
-      .bind (hf _ _ ha) fun v₁ v₂ hv => by
-        subst hv
-        exact .bind (valEffForEach_valEffRel isSecretTag extObs resObs dA dB hf hrest) fun vr₁ vr₂ hvr => by
-          subst hvr
-          cases vr₁ <;> exact .pure rfl
+      ValEffRel extObs resObs Eq (f₁ a₁) (f₂ a₂))
+    {xs₁ xs₂ : List (SemTy tsEffTypeEnv dA.toRTy)}
+    (hxs : ListRel (Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
+      (NegBoxRelSet isSecretTag) dA.toRTy) xs₁ xs₂) :
+    ValEffRel extObs resObs Eq
+      (SoundTs.valEffForEach dA dB f₁ xs₁) (SoundTs.valEffForEach dA dB f₂ xs₂) :=
+  Residual.valEffForEach_valEffRel extObs resObs _ Eq (TsVal.list []) tsValCons rfl
+    (fun _ _ _ _ hv hr => by rw [hv, hr]) hf hxs
 
 inductive EffSlot where
   | pure    (d : DataTy)
@@ -579,7 +570,7 @@ def EffSlot.eval : (s : EffSlot) → SemTy tsEffTypeEnv s.toRTy
   | .fail          => fun msg => ValEff.fail (.str msg)
   | .bind d        => fun m k => ValEff.bind m (fun v => k (decodeDataVal d v))
   | .par           => fun e₁ e₂ => ValEff.par e₁ e₂ (fun v₁ v₂ => .pair v₁ (.pair v₂ .unit))
-  | .forEach dA dB => fun xs f => valEffForEach dA dB f xs
+  | .forEach dA dB => fun xs f => SoundTs.valEffForEach dA dB f xs
   | .cap s         => fun x => ValEff.perform s.capName (encodeDataVal s.argTy x)
   | .res s         => fun x use => ValEff.bracket s.resName (encodeDataVal s.argTy x)
                         (fun h => use (decodeDataVal s.handleTy h))
@@ -718,8 +709,8 @@ private theorem evalEffSlots_valCapPreserves
               (DataTy.toRTy_noEffFirstOrder_all dA) a
             exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a a hRefl)
           exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
-            ⟨valEffForEach_congr dA dB (fun a => (hfPoint a).1) xs₁,
-             valEffForEach_usesOnly allowedCaps allowedRes dA dB f₁ (fun a => (hfPoint a).2) xs₁⟩
+            ⟨SoundTs.valEffForEach_congr dA dB (fun a => (hfPoint a).1) xs₁,
+             SoundTs.valEffForEach_usesOnly allowedCaps allowedRes dA dB f₁ (fun a => (hfPoint a).2) xs₁⟩
       | cap spec =>
           exact valCap_perform (fun _ => Unit) (· ∈ allowedCaps) (· ∈ allowedRes)
             spec.capName hs (DataTy.toRTy_noEffFirstOrder_all spec.argTy) (encodeDataVal spec.argTy)
@@ -838,7 +829,7 @@ theorem evalEffSlots_valEffRel
       | forEach dA dB =>
           intro xs₁ xs₂ hxs f₁ f₂ hf
           exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
-            (valEffForEach_valEffRel isSecretTag extObs resObs dA dB
+            (SoundTs.valEffForEach_valEffRel isSecretTag extObs resObs dA dB
               (fun a₁ a₂ ha => (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a₁ a₂ ha)) hxs)
       | cap spec =>
           cases hBox : spec.argTy.toRTy.firstOrderBoxPred isOwnedTag with

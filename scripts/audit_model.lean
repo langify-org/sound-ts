@@ -4,7 +4,7 @@ import Lean
   scripts/audit_model.lean
   =========================
   Machine-checked `.olean` layer-isolation, axiom, and computability audit run by `pnpm run test:formal`:
-  1. Verifies all 8 strict one-way architectural layer rule groups (16 module closures) over transitive
+  1. Verifies all 8 strict one-way architectural layer rule groups (17 module closures) over transitive
      `.olean` closures loaded with `trustLevel := 0`:
      - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `SoundTs.Model` only)
      - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract` or `SoundTs.Model.Effect`
@@ -13,11 +13,12 @@ import Lean
        (`Init` + `Residual` + `SoundTs.Model` + `SoundTs.Verify` only)
      - Rule 3: `SoundTs.Ts.Cst` SoundTS-agnostic
      - Rule 4: `SoundTs.Frontend.Ir` Init-only
-     - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor (NO Model/TypeRes/Narrow/ElabExpr/Elaborate)
+     - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor (NO Model/TypeRes/Narrow/ElabExpr/ElabEff/Elaborate)
      - Rule 6a: `SoundTs.Frontend.TypeRes` Model + Ir ONLY
      - Rule 6b: `SoundTs.Frontend.Narrow` Model + Ir + TypeRes ONLY
-     - Rule 6c: `SoundTs.Frontend.ElabExpr` Model + Ir + TypeRes + Narrow ONLY
-     - Rule 6d: `SoundTs.Frontend.Elaborate` pure Ir → VerifiedProject driver (NO Ts/Extract/Verify/Cli)
+     - Rule 6c: `SoundTs.Frontend.ElabExpr` Model + Ir + TypeRes + Narrow ONLY (isolated from `ElabEff`)
+     - Rule 6d: `SoundTs.Frontend.ElabEff` Model + Ir + TypeRes + Narrow + ElabExpr ONLY
+     - Rule 6e: `SoundTs.Frontend.Elaborate` pure Ir → VerifiedProject driver (NO Ts/Extract/Verify/Cli)
      - Rule 7/7c/8: `SoundTs.Cli.Manifest`, `SoundTs.Cli.Pbt`, & `SoundTs.Cli.Oracle` isolated from `Frontend` / `Ts`
   2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` and `SoundTs.Verify` theorem & key
      executable definition, asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}`
@@ -248,31 +249,39 @@ def main : IO Unit := do
   let _ ← checkRule "Rule 5 (Extract boundary)" `SoundTs.Frontend.Extract fun s =>
     !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
       s == "SoundTs.Frontend.TypeRes" || s == "SoundTs.Frontend.Narrow" ||
-      s == "SoundTs.Frontend.ElabExpr" || s == "SoundTs.Frontend.Elaborate" ||
+      s == "SoundTs.Frontend.ElabExpr" || s == "SoundTs.Frontend.ElabEff" ||
+      s == "SoundTs.Frontend.Elaborate" ||
       inPrefix s "SoundTs.Cli")
 
-  -- Rule 6a: SoundTs.Frontend.TypeRes — Model + Ir ONLY (NO Lean/Std/Ts/Extract/Narrow/ElabExpr/Elaborate/Verify/Cli)
+  -- Rule 6a: SoundTs.Frontend.TypeRes — Model + Ir ONLY (NO Lean/Std/Ts/Extract/Narrow/ElabExpr/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6a (Frontend.TypeRes boundary)" `SoundTs.Frontend.TypeRes fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes"
 
-  -- Rule 6b: SoundTs.Frontend.Narrow — Model + Ir + TypeRes ONLY (NO Lean/Std/Ts/Extract/ElabExpr/Elaborate/Verify/Cli)
+  -- Rule 6b: SoundTs.Frontend.Narrow — Model + Ir + TypeRes ONLY (NO Lean/Std/Ts/Extract/ElabExpr/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6b (Frontend.Narrow boundary)" `SoundTs.Frontend.Narrow fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" || s == "SoundTs.Frontend.Narrow"
 
-  -- Rule 6c: SoundTs.Frontend.ElabExpr — Model + Ir + TypeRes + Narrow ONLY (NO Lean/Std/Ts/Extract/Elaborate/Verify/Cli)
+  -- Rule 6c: SoundTs.Frontend.ElabExpr — Model + Ir + TypeRes + Narrow ONLY (NO Lean/Std/Ts/Extract/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6c (Frontend.ElabExpr boundary)" `SoundTs.Frontend.ElabExpr fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
       s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr"
 
-  -- Rule 6d: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject driver (NO Lean/Std/Ts/Extract/Verify/Cli)
-  let _ ← checkRule "Rule 6d (Frontend.Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
+  -- Rule 6d: SoundTs.Frontend.ElabEff — Model + Ir + TypeRes + Narrow + ElabExpr ONLY (NO Lean/Std/Ts/Extract/Elaborate/Verify/Cli)
+  let _ ← checkRule "Rule 6d (Frontend.ElabEff boundary)" `SoundTs.Frontend.ElabEff fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
       s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr" ||
-      s == "SoundTs.Frontend.Elaborate"
+      s == "SoundTs.Frontend.ElabEff"
+
+  -- Rule 6e: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject driver (NO Lean/Std/Ts/Extract/Verify/Cli)
+  let _ ← checkRule "Rule 6e (Frontend.Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+      s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
+      s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr" ||
+      s == "SoundTs.Frontend.ElabEff" || s == "SoundTs.Frontend.Elaborate"
 
   -- Rule 7, 7c & 8: SoundTs.Cli.{Manifest,Pbt,Oracle} — no Frontend/Ts dependencies
   let _ ← checkRule "Rule 7 (Cli.Manifest boundary)" `SoundTs.Cli.Manifest fun s =>
@@ -339,4 +348,4 @@ def main : IO Unit := do
   let nArith     ← checkAxioms arithEnv     "SoundTs.Verify.Arith"     auditedArithDecls
   let nTotal := nModel + nDischarge + nWitness + nArith
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (16 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (17 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

@@ -3,6 +3,7 @@ import SoundTs.Frontend.Ir
 import SoundTs.Frontend.TypeRes
 import SoundTs.Frontend.Narrow
 import SoundTs.Frontend.ElabExpr
+import SoundTs.Frontend.ElabEff
 
 /-!
   SoundTs/Frontend/Elaborate.lean
@@ -13,12 +14,13 @@ import SoundTs.Frontend.ElabExpr
             scopes (`brand owner mode` | `secret`), & type aliases in topological order using
             the unified erased mode (`predRes? := none`) of `SoundTs.Frontend.TypeRes`.
   - Pass 2 (`elabModule` / `elabDecls`): Drive `SoundTs.Frontend.ElabExpr` (`checkExpr` /
-            `checkStmts` via indexed `RefTerm`s & `coerceRefTerm`), assemble `ensures`-only
-            `ModObl`s, unified `CallObl`s, and machine-checked `ModContractInfo.SoundFor`
-            proofs → `CheckedMod` → well-linked `ModuleDAG` (`checkProject`).
+            `checkStmts` via indexed `RefTerm`s & `coerceRefTerm`) and `SoundTs.Frontend.ElabEff`
+            (`elabEffStmts`), assemble `ensures`-only `ModObl`s, unified `CallObl`s, and
+            machine-checked `ModContractInfo.SoundFor` proofs → `CheckedMod` → well-linked
+            `ModuleDAG` (`checkProject`).
 
   Frontend DAG (strictly one-way, machine-checked by `scripts/audit_model.lean`):
-    Ir → TypeRes → Narrow → ElabExpr → Elaborate
+    Ir → TypeRes → Narrow → ElabExpr → ElabEff → Elaborate
 
   ZERO `Lean`, `Std`, `Ts.Cst`, `Extract`, `Verify`, `Cli`.
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.

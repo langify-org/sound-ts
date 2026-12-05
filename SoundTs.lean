@@ -13,6 +13,7 @@ import SoundTs.Frontend.Extract
 import SoundTs.Frontend.TypeRes
 import SoundTs.Frontend.Narrow
 import SoundTs.Frontend.ElabExpr
+import SoundTs.Frontend.ElabEff
 import SoundTs.Frontend.Elaborate
 import SoundTs.Cli.Pbt
 import SoundTs.Cli.Manifest
