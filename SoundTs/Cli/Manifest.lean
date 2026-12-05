@@ -80,6 +80,9 @@ def prettyTerm {pol : BoundaryPolicy} {m : Mod} (names : List String) (depth : N
 
 /-! ## 2. Deterministic Manifest & JSON Check Report -/
 
+def soundTsSchemaVersion : Nat := 1
+def soundTsKernelVersion : String := "0.1.0"
+
 structure WrapGateJson where
   ownerMod : String
   tag      : String
@@ -100,9 +103,22 @@ structure ContractManifestJson where
   sig     : String
   hasReq  : Bool
   hasEns  : Bool
-  reqExpr : String
-  ensExpr : String
-  deriving Repr, ToJson
+  reqExpr : Option String := none
+  ensExpr : Option String := none
+  deriving Repr
+
+instance : ToJson ContractManifestJson where
+  toJson c :=
+    let base : List (String × Json) := [
+      ("fnName", toJson c.fnName),
+      ("sig",    toJson c.sig),
+      ("hasReq", toJson c.hasReq),
+      ("hasEns", toJson c.hasEns)
+    ]
+    let withIr :=
+      (match c.reqExpr with | some r => [("reqExpr", toJson r)] | none => []) ++
+      (match c.ensExpr with | some e => [("ensExpr", toJson e)] | none => [])
+    Json.mkObj (base ++ withIr)
 
 structure EffFnManifestJson where
   fnName        : String
@@ -119,6 +135,11 @@ structure EffFnManifestJson where
   stratum       : String
   deriving Repr, ToJson
 
+structure ContractSpanJson where
+  line : Nat := 0
+  col  : Nat := 0
+  deriving Repr, ToJson
+
 structure OblReportJson where
   kind           : String
   fnName         : String
@@ -128,6 +149,7 @@ structure OblReportJson where
   stratum        : String
   trials         : Nat
   valid          : Nat
+  span           : ContractSpanJson := {}
   counterexample : Option String := none
   abstractDetail : Option String := none
   deriving Repr
@@ -140,7 +162,8 @@ instance : ToJson OblReportJson where
       ("verdict", toJson o.verdict),
       ("stratum", toJson o.stratum),
       ("trials",  toJson o.trials),
-      ("valid",   toJson o.valid)
+      ("valid",   toJson o.valid),
+      ("span",    toJson o.span)
     ]
     let withCallee :=
       (match o.calleeMod with | some m => [("calleeMod", toJson m)] | none => []) ++
@@ -149,11 +172,6 @@ instance : ToJson OblReportJson where
       (match o.counterexample with | some c => [("counterexample", toJson c)] | none => []) ++
       (match o.abstractDetail with | some d => [("abstractDetail", toJson d)] | none => [])
     Json.mkObj (base ++ withCallee ++ withDetails)
-
-structure ContractSpanJson where
-  line : Nat := 0
-  col  : Nat := 0
-  deriving Repr, ToJson
 
 structure ContractDiagJson where
   filePath : String
@@ -178,6 +196,8 @@ structure ModuleManifestJson where
   deriving Repr, ToJson
 
 structure CheckReportJson where
+  schemaVersion    : Nat := soundTsSchemaVersion
+  kernelVersion    : String := soundTsKernelVersion
   ok               : Bool
   manifest         : String
   modules          : List ModuleManifestJson
@@ -190,6 +210,8 @@ structure CheckReportJson where
 instance : ToJson CheckReportJson where
   toJson r :=
     let base : List (String × Json) := [
+      ("schemaVersion",    toJson r.schemaVersion),
+      ("kernelVersion",    toJson r.kernelVersion),
       ("ok",               toJson r.ok),
       ("manifest",         toJson r.manifest),
       ("modules",          toJson r.modules),
@@ -207,9 +229,12 @@ private def wrapGateToJson? {pol : BoundaryPolicy} : MultiOwnerGate tsPrimSig po
       some { ownerMod := m, tag := tag, envTys := formatEnvTys Γ, expr := prettyTerm [] 0 inner }
   | .trySealPred .. => none
 
-private def renderWrapGateLine (g : WrapGateJson) : String :=
-  let envPart := if g.envTys.isEmpty then "" else s!" ∀[{String.intercalate ", " g.envTys}]"
-  s!"    - [wrap] {g.ownerMod}.{g.tag}{envPart}: {g.expr}"
+private def renderWrapGateLine (dumpIr : Bool) (g : WrapGateJson) : String :=
+  if dumpIr then
+    let envPart := if g.envTys.isEmpty then "" else s!" ∀[{String.intercalate ", " g.envTys}]"
+    s!"    - [wrap] {g.ownerMod}.{g.tag}{envPart}: {g.expr}"
+  else
+    s!"    - [wrap] {g.ownerMod}.{g.tag} ({g.envTys.length} env binding(s))"
 
 private def dedupStrings : List String → List String
   | []      => []
@@ -234,6 +259,7 @@ private def oblToJson (o : OblCheckResult) : OblReportJson := {
   stratum        := stratumLabel o.stratum
   trials         := o.trials
   valid          := o.valid
+  span           := { line := o.spanLine, col := o.spanCol }
   counterexample := o.counterexample
   abstractDetail := o.abstractDetail
 }
@@ -245,7 +271,9 @@ private def oblDesc (o : OblReportJson) : String :=
   | _, _, _ => s!"{o.kind} {o.fnName}"
 
 private def renderOblLine (o : OblReportJson) : String :=
-  let base := s!"    - [{o.verdict} {o.stratum}] {oblDesc o} (valid={o.valid}/{o.trials})"
+  let locPart :=
+    if o.span.line > 0 then s!" at {o.span.line}:{o.span.col}" else ""
+  let base := s!"    - [{o.verdict} {o.stratum}] {oblDesc o}{locPart} (valid={o.valid}/{o.trials})"
   let cexPart := match o.counterexample with
     | some c => s!" counterexample: {c}"
     | none   => ""
@@ -257,7 +285,7 @@ private def renderOblLine (o : OblReportJson) : String :=
     else ""
   base ++ cexPart ++ absPart ++ vacPart
 
-private def renderModuleText (mm : ModuleManifestJson) : String :=
+private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String :=
   let header := s!"module {mm.modName} ({mm.filePath}) [grade={mm.grade} {mm.stratum}]"
   let depsLine :=
     if mm.deps.isEmpty then "  deps: none"
@@ -281,20 +309,27 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
     let niTag := if e.allPurePublic then ", secret-noninterfering" else ""
     s!"  effect {e.fnName}: {bTag}({pStr}) => Eff<{rowStr}, {e.retTy}> [PROVED {e.stratum}: caps={capsStr}, res={resStr}, bracket-balanced{niTag}]"
   let contractLines := mm.contracts.map fun c =>
-    s!"  contract {c.fnName}: requires({c.reqExpr}) ensures({c.ensExpr})"
+    if dumpIr then
+      s!"  contract {c.fnName}: requires({c.reqExpr.getD ""}) ensures({c.ensExpr.getD ""})"
+    else
+      let parts :=
+        (if c.hasReq then ["[requires]"] else []) ++
+        (if c.hasEns then ["[ensures]"] else [])
+      let suffix := if parts.isEmpty then "[none]" else String.intercalate " " parts
+      s!"  contract {c.fnName}: {suffix}"
   let oblLines :=
     if mm.obligations.isEmpty then []
     else ("  obligations:" :: mm.obligations.map renderOblLine)
   let gateLines :=
     if mm.wrapGates.isEmpty then ["  wrap gates: []"]
-    else ("  wrap gates:" :: mm.wrapGates.map renderWrapGateLine)
+    else ("  wrap gates:" :: mm.wrapGates.map (renderWrapGateLine dumpIr))
   String.intercalate "\n"
     ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ effLines ++ contractLines ++ oblLines ++ gateLines)
 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
 
-def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
+def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckReportJson :=
   let pbtResults := verifyProjectContracts p
   let modList : List ModuleManifestJson := (List.finRange p.numMods).map fun i =>
     let cm := p.dag.impl i
@@ -339,8 +374,8 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
           sig     := sig.pretty
           hasReq  := !ec.req.isLitTrue
           hasEns  := !ec.ens.isLitTrue
-          reqExpr := prettyTerm pNames 0 ec.req
-          ensExpr := prettyTerm ("res" :: pNames) 0 ec.ens
+          reqExpr := if dumpIr then some (prettyTerm pNames 0 ec.req) else none
+          ensExpr := if dumpIr then some (prettyTerm ("res" :: pNames) 0 ec.ens) else none
         }
     let oblJsons := pbtRes.obligations.map oblToJson
     {
@@ -373,12 +408,14 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
             filePath := m.filePath
             code     := "CONTRACT_REFUTED"
             message  := s!"Contract obligation ({oblDesc o}) in module '{m.modName}' REFUTED by witness: {o.counterexample.getD "<unknown>"}"
+            span     := o.span
           }
         else if o.verdict == "ABSTRACT_FAIL" then
           some {
             filePath := m.filePath
             code     := "CONTRACT_ABSTRACT_FAIL"
             message  := s!"Contract obligation ({oblDesc o}) in module '{m.modName}' failed Abstract Assume-Guarantee check (counterexample: {o.counterexample.getD "<unknown>"}): {o.abstractDetail.getD "undocumented implementation dependency"}"
+            span     := o.span
           }
         else none
   let manifestHeader :=
@@ -386,7 +423,7 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
     "// [P] Intact JS realm + Term seam (parser/elaborator + V8 ≡ Residual.denote) + boundary validation + certified Witness refutation\n" ++
     "// [T] Deterministic Concrete + Abstract PBT over Residual.denote with Verify.Witness refutation\n" ++
     "// [E] External/unverified obligation (vacuous/sparse precondition below distinct-sample threshold)\n"
-  let manifestBody := String.intercalate "\n\n" (modList.map renderModuleText)
+  let manifestBody := String.intercalate "\n\n" (modList.map (renderModuleText dumpIr))
   let totalGates := modList.foldl (fun acc m => acc + m.wrapGates.length) 0
   {
     ok               := allRefuted.isEmpty && allAbstractFails.isEmpty

@@ -3,13 +3,14 @@
   "private": true,
   "packageManager": "pnpm@12.9.0",
   "engines": {
-    "node": ">=26.0.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
+    "build": "pnpm --filter sound-ts run build && pnpm --filter @sound-ts/cli run build",
     "build:model": "lake build SoundTs.Model.Cert",
     "build:kernel": "lake build sound-ts-kernel",
     "test:formal": "lake build SoundTs.Model.Cert && lake build && lake env lean --run scripts/audit_model.lean",
-    "test:ts": "pnpm -r run typecheck && pnpm --filter sound-ts-tests test",
+    "test:ts": "pnpm run build && pnpm -r run typecheck && pnpm --filter sound-ts-tests test",
     "test": "pnpm run test:formal && pnpm run test:ts"
   }
 }

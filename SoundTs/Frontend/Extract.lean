@@ -53,6 +53,7 @@ private def stripSuffix (s suf : String) : String :=
 
 private def stripSoundExt (p : String) : String :=
   if p.endsWith ".sound.ts" then stripSuffix p ".sound.ts"
+  else if p.endsWith ".sound.js" then stripSuffix p ".sound.js"
   else if p.endsWith ".ts" then stripSuffix p ".ts"
   else p
 
@@ -78,7 +79,7 @@ def resolveImportTarget (fromFile spec : String) : String × String :=
       else if dir == "/" then "/" ++ spec
       else dir ++ "/" ++ spec
     let resolved := normalizePosixPath joined
-    if resolved.endsWith ".sound.ts" && !spec.endsWith "/" then
+    if (resolved.endsWith ".sound.ts" || resolved.endsWith ".sound.js") && !spec.endsWith "/" then
       ("sound-file", stripSoundExt resolved)
     else
       ("other", spec)
@@ -498,6 +499,10 @@ mutual
               fp "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
             let some method := matchShapeMember? callee
               | fail fp "E_SYNTAX" "Expected a static Shape descriptor (Shape.str/big/bool/enum/opt/secret/record/union)." sp
+            if method == "safeParse" then
+              fail fp "E_SHAPE_OUTER_ONLY"
+                "'Shape.safeParse(...)' is only allowed in outer JS/TS, never inside '*.sound.ts'." sp
+            else
             let ⟨args, ha⟩ ← splitCommaList fp true argsNode s!"Shape.{method}"
             match hArgs : args with
             | [a] =>
@@ -806,6 +811,9 @@ mutual
                       pure (.effForbidden meth (toSpan sp))
                   | _, _ =>
                       fail fp "E_EFF_UNSUPPORTED_STMT" s!"Unsupported or malformed 'Eff.{meth}(...)' call." sp
+                else if isIdentRaw "Shape" objNode && meth == "safeParse" then
+                  fail fp "E_SHAPE_OUTER_ONLY"
+                    "'Shape.safeParse(...)' is only allowed in outer JS/TS, never inside '*.sound.ts'." sp
                 else if meth == "map" then
                   match hA : argsNodes with
                   | [cbNode] =>
@@ -1358,7 +1366,11 @@ private def zipTypedBoundaryParams (fp : String) (sp : TsSpan) (allowTrailing : 
 private def isShapeExpr (n : TsCstNode) : Bool :=
   match (unwrapParens n).1 with
   | .branch "PropertyAccessExpression" _ _ => (matchShapeMember? (unwrapParens n).1).isSome
-  | .branch "CallExpression" _ (callee :: _) => (matchShapeMember? (unwrapParens callee).1).isSome
+  | .branch "CallExpression" _ (callee :: _) =>
+      match matchShapeMember? (unwrapParens callee).1 with
+      | some "safeParse" => false
+      | some _           => true
+      | none             => false
   | _ => false
 
 private def isReservedBuilderCall (n : TsCstNode) : Bool :=
@@ -1457,6 +1469,13 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
               let meth ← expectIdent fp methNode "Eff method"
               fail fp "E_EFF_UNSUPPORTED_STMT"
                 s!"'Eff.{meth}(...)' is forbidden as an untyped top-level builder inside '*.sound.ts'." sp
+            else if isIdentRaw "Shape" objNode && isTok "DotToken" "." dot then
+              let meth ← expectIdent fp methNode "Shape method"
+              if meth == "safeParse" then
+                fail fp "E_SHAPE_OUTER_ONLY"
+                  "'Shape.safeParse(...)' is only allowed in outer JS/TS, never inside '*.sound.ts'." sp
+              else
+                fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
             else
               fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
         | _ =>

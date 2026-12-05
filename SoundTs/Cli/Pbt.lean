@@ -85,6 +85,8 @@ structure OblCheckResult where
   stratum        : Stratum
   trials         : Nat
   valid          : Nat
+  spanLine       : Nat := 0
+  spanCol        : Nat := 0
   counterexample : Option String := none
   abstractDetail : Option String := none
   deriving Repr
@@ -1502,84 +1504,88 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
   let checkScoped := fun mutDepEnv γ =>
     checkScopedWitness p i mobl (p.resolvePredEnvWithSelf i mutDepEnv) mutDepEnv γ
   let outcome0 := dischargeEnsures p i mobl
-  match outcome0 with
-  | .proved | .refuted _ | .vacuous =>
-      checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
-        mobl.paramNames mobl.paramTys mobl.paramRefs none
-        outcome0 oblPoolsThunk (fun () => projectPools)
-        evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
-  | .unknown =>
-      let symTbl := match symTbl? with
-        | some tbl => tbl
-        | none     => buildModularSymTable p
-      if arithDischargeEnsuresWithTable p symTbl i mobl then
-        let oblPools := oblPoolsThunk ()
-        let reachWitness? :=
-          findReachWitness p i oblIdx mobl.fnName mobl.paramRefs
-            oblPools projectPools evalReach maxRandTrials
-        match arithCertifyEnsuresWithTable p symTbl i mobl reachWitness? with
-        | .proved =>
-            { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
-              verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
-        | _ =>
-            runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
-              mobl.paramNames mobl.paramTys mobl.paramRefs none oblPools projectPools
-              evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
-      else
-        runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
-          mobl.paramNames mobl.paramTys mobl.paramRefs none (oblPoolsThunk ()) projectPools
+  let res : OblCheckResult :=
+    match outcome0 with
+    | .proved | .refuted _ | .vacuous =>
+        checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+          mobl.paramNames mobl.paramTys mobl.paramRefs none
+          outcome0 oblPoolsThunk (fun () => projectPools)
           evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+    | .unknown =>
+        let symTbl := match symTbl? with
+          | some tbl => tbl
+          | none     => buildModularSymTable p
+        if arithDischargeEnsuresWithTable p symTbl i mobl then
+          let oblPools := oblPoolsThunk ()
+          let reachWitness? :=
+            findReachWitness p i oblIdx mobl.fnName mobl.paramRefs
+              oblPools projectPools evalReach maxRandTrials
+          match arithCertifyEnsuresWithTable p symTbl i mobl reachWitness? with
+          | .proved =>
+              { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
+                verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+          | _ =>
+              runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
+                mobl.paramNames mobl.paramTys mobl.paramRefs none oblPools projectPools
+                evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+        else
+          runConcreteAndAbstract p i oblIdx "ensures" mobl.fnName none none
+            mobl.paramNames mobl.paramTys mobl.paramRefs none (oblPoolsThunk ()) projectPools
+            evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+  { res with spanLine := mobl.spanLine, spanCol := mobl.spanCol }
 
 def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (projectPools : ScrapedPools := {})
     (maxRandTrials : Nat := 256) (minValid : Nat := 1)
     (symTbl? : Option (ProjectSymTable p) := none) : OblCheckResult :=
-  match p.resolveCalleeDepEnv? i cobl with
-  | none =>
-      { kind := cobl.kind, fnName := cobl.fnName,
-        calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
-        verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
-        counterexample := some "<unresolved callee dependency>" }
-  | some calleeDepEnv =>
-      let depEnv := p.evalDepEnv i
-      let resolveEnv := p.resolvePredEnv i
-      let calleeHint? := cobl.calleeDepIdx?.map (fun idx => (idx, cobl.calleeName))
-      let oblPoolsThunk : Unit → ScrapedPools := fun () =>
-        (((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append
-          (scrapeTerm cobl.calleeReq)).append (scrapeRefParams cobl.paramRefs)
-      let evalReach : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy) → Bool :=
-        fun γ => cobl.paramRefs.allValidAt resolveEnv γ &&
-          (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome
-      let checkScoped mutDepEnv γ :=
-        let mutResolve := p.resolvePredEnvWithSelf i mutDepEnv
-        match cobl.calleeDepIdx? with
-        | none =>
-            if hImp : (p.dag.impl i).impTys = cobl.calleeImpTys then
-              checkScopedCallWitness cobl mutResolve mutDepEnv (hImp ▸ mutDepEnv) γ
-            else
+  let res : OblCheckResult :=
+    match p.resolveCalleeDepEnv? i cobl with
+    | none =>
+        { kind := cobl.kind, fnName := cobl.fnName,
+          calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
+          verdict := .refuted, stratum := .platform, trials := 1, valid := 1,
+          counterexample := some "<unresolved callee dependency>" }
+    | some calleeDepEnv =>
+        let depEnv := p.evalDepEnv i
+        let resolveEnv := p.resolvePredEnv i
+        let calleeHint? := cobl.calleeDepIdx?.map (fun idx => (idx, cobl.calleeName))
+        let oblPoolsThunk : Unit → ScrapedPools := fun () =>
+          (((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append
+            (scrapeTerm cobl.calleeReq)).append (scrapeRefParams cobl.paramRefs)
+        let evalReach : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy) → Bool :=
+          fun γ => cobl.paramRefs.allValidAt resolveEnv γ &&
+            (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome
+        let checkScoped mutDepEnv γ :=
+          let mutResolve := p.resolvePredEnvWithSelf i mutDepEnv
+          match cobl.calleeDepIdx? with
+          | none =>
+              if hImp : (p.dag.impl i).impTys = cobl.calleeImpTys then
+                checkScopedCallWitness cobl mutResolve mutDepEnv (hImp ▸ mutDepEnv) γ
+              else
+                checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
+          | some _ =>
               checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
-        | some _ =>
-            checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
-      let outcome0 := dischargeCall p i cobl
-      match outcome0 with
-      | .proved | .refuted _ | .vacuous =>
-          checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
-            cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
-            outcome0 oblPoolsThunk (fun () => projectPools)
-            evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
-      | .unknown =>
-          let symTbl := match symTbl? with
-            | some tbl => tbl
-            | none     => buildModularSymTable p
-          if arithDischargeCallWithTable p symTbl i cobl then
-            { kind := cobl.kind, fnName := cobl.fnName,
-              calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
-              verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
-          else
-            runConcreteAndAbstract p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
-              cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint? (oblPoolsThunk ()) projectPools
+        let outcome0 := dischargeCall p i cobl
+        match outcome0 with
+        | .proved | .refuted _ | .vacuous =>
+            checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+              cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
+              outcome0 oblPoolsThunk (fun () => projectPools)
               evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
+        | .unknown =>
+            let symTbl := match symTbl? with
+              | some tbl => tbl
+              | none     => buildModularSymTable p
+            if arithDischargeCallWithTable p symTbl i cobl then
+              { kind := cobl.kind, fnName := cobl.fnName,
+                calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
+                verdict := .proved, stratum := .platform, trials := 0, valid := 0 }
+            else
+              runConcreteAndAbstract p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+                cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint? (oblPoolsThunk ()) projectPools
+                evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
+  { res with spanLine := cobl.spanLine, spanCol := cobl.spanCol }
 
 /-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
     across `p.dag` in topological order and propagate weakest-link graded trust strata across BOTH

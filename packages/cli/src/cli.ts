@@ -5,12 +5,14 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Eff } from "sound-ts";
 import {
   CLI_USAGE_TEXT,
+  CLI_VERSION_JSON,
   CliCheckOutcomeShape,
   CliCommandShape,
   CliDiagnosticShape,
@@ -53,6 +55,7 @@ import {
 
 export {
   CLI_USAGE_TEXT,
+  CLI_VERSION_JSON,
   CliCheckOutcomeShape,
   CliCommandShape,
   CliDiagnosticShape,
@@ -121,8 +124,8 @@ export interface ContractManifest {
   readonly sig: string;
   readonly hasReq: boolean;
   readonly hasEns: boolean;
-  readonly reqExpr: string;
-  readonly ensExpr: string;
+  readonly reqExpr?: string;
+  readonly ensExpr?: string;
 }
 
 export interface EffFnManifest {
@@ -149,6 +152,7 @@ export interface OblReport {
   readonly stratum: TrustStratum;
   readonly trials: number;
   readonly valid: number;
+  readonly span: { readonly line: number; readonly col: number };
   readonly counterexample?: string;
   readonly abstractDetail?: string;
 }
@@ -168,8 +172,20 @@ export interface ModuleManifest {
   readonly obligations: readonly OblReport[];
 }
 
+export interface KernelVersionResult {
+  readonly version: string;
+  readonly schemaVersion: number;
+}
+
+export interface KernelCheckOptions {
+  readonly kernelBin?: string;
+  readonly dumpIr?: boolean;
+}
+
 export type KernelCheckResult =
   | {
+      readonly schemaVersion: number;
+      readonly kernelVersion: string;
       readonly ok: true;
       readonly modules: readonly ModuleManifest[];
       readonly totalWrapGates: number;
@@ -178,6 +194,8 @@ export type KernelCheckResult =
       readonly abstractFailures: readonly OblReport[];
     }
   | {
+      readonly schemaVersion?: number;
+      readonly kernelVersion?: string;
       readonly ok: false;
       readonly diagnostics?: readonly Diagnostic[];
       readonly error?: string;
@@ -247,18 +265,58 @@ export function decodeKernelValue(val: unknown): unknown {
   return out;
 }
 
+function readPackageVersion(pkgJsonPath: string): string | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
+      readonly version?: unknown;
+    };
+    return typeof parsed.version === "string" ? parsed.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function findKernelBin(): string {
   const fromEnv = process.env["SOUND_TS_KERNEL"];
   if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
   const here = path.dirname(fileURLToPath(import.meta.url));
+  const cliVersion = readPackageVersion(path.resolve(here, "../package.json"));
+  const pkgName = `@sound-ts/kernel-${process.platform}-${process.arch}`;
+  const binName = process.platform === "win32" ? "sound-ts-kernel.exe" : "sound-ts-kernel";
+
+  const req = createRequire(import.meta.url);
+  let kernelPkgJson: string | undefined;
+  try {
+    kernelPkgJson = req.resolve(`${pkgName}/package.json`);
+  } catch {
+    kernelPkgJson = undefined;
+  }
+  if (kernelPkgJson !== undefined) {
+    const kernelPkgVersion = readPackageVersion(kernelPkgJson);
+    if (
+      cliVersion !== undefined &&
+      kernelPkgVersion !== undefined &&
+      kernelPkgVersion !== cliVersion
+    ) {
+      throw new Error(
+        `Version mismatch between @sound-ts/cli (${cliVersion}) and ${pkgName} (${kernelPkgVersion}). Install matching versions or set SOUND_TS_KERNEL.`,
+      );
+    }
+    const packagedBin = path.join(path.dirname(kernelPkgJson), "bin", binName);
+    if (fs.existsSync(packagedBin)) return packagedBin;
+  }
+
   const candidates = [
-    path.resolve(here, "../../../.lake/build/bin/sound-ts-kernel"),
-    path.resolve(process.cwd(), ".lake/build/bin/sound-ts-kernel"),
+    path.resolve(here, "../../../.lake/build/bin", binName),
+    path.resolve(process.cwd(), ".lake/build/bin", binName),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error(`sound-ts-kernel binary not found. Run \`lake build\` first.`);
+  throw new Error(
+    `sound-ts-kernel binary not found. Install optional package '${pkgName}', set SOUND_TS_KERNEL, or run \`lake build\`.`,
+  );
 }
 
 function invokeKernel<T>(payload: unknown, kernelBin?: string): T {
@@ -275,8 +333,23 @@ function invokeKernel<T>(payload: unknown, kernelBin?: string): T {
   return JSON.parse(res.stdout.trim()) as T;
 }
 
-export function runKernelCheck(project: TsProjectSnapshot, kernelBin?: string): KernelCheckResult {
-  return invokeKernel<KernelCheckResult>({ kind: "check", project }, kernelBin);
+export function runKernelVersion(kernelBin?: string): KernelVersionResult {
+  return invokeKernel<KernelVersionResult>({ kind: "version" }, kernelBin);
+}
+
+export function runKernelCheck(
+  project: TsProjectSnapshot,
+  optionsOrBin?: string | KernelCheckOptions,
+): KernelCheckResult {
+  const kernelBin = typeof optionsOrBin === "string" ? optionsOrBin : optionsOrBin?.kernelBin;
+  const dumpIr =
+    typeof optionsOrBin === "object" && optionsOrBin !== null
+      ? (optionsOrBin.dumpIr ?? false)
+      : false;
+  return invokeKernel<KernelCheckResult>(
+    { kind: "check", project, ...(dumpIr ? { dumpIr: true } : {}) },
+    kernelBin,
+  );
 }
 
 export function runKernelEval(
@@ -414,19 +487,23 @@ export function snapshotSources(files: Readonly<Record<string, string>>): TsProj
 
 export function checkSources(
   files: Readonly<Record<string, string>>,
-  kernelBin?: string,
+  optionsOrBin?: string | KernelCheckOptions,
 ): KernelCheckResult {
-  return runKernelCheck(snapshotSources(files), kernelBin);
+  return runKernelCheck(snapshotSources(files), optionsOrBin);
 }
 
 export const CLI_COMMANDS = {
   check: {
     summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
-    usage: "sound-ts check <dir-or-file...> [--format text|json | --json]",
+    usage: "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir]",
   },
   help: {
     summary: "Show CLI usage information",
     usage: "sound-ts help",
+  },
+  version: {
+    summary: "Show CLI and kernel schema version JSON",
+    usage: "sound-ts --version",
   },
 } as const;
 
@@ -436,7 +513,9 @@ export const CLI_FORMATS = ["text", "json"] as const;
 
 export const CLI_OPTIONS = {
   help: { type: "boolean", short: "h", default: false },
+  version: { type: "boolean", short: "V", default: false },
   json: { type: "boolean", default: false },
+  "dump-ir": { type: "boolean", default: false },
   format: { type: "string", short: "f" },
 } as const;
 
@@ -468,12 +547,15 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   if (values.help) {
     return { cmd: "help" };
   }
+  if (values.version) {
+    return { cmd: "version" };
+  }
 
   if (positionals.length === 0) {
-    if (values.json || values.format !== undefined) {
+    if (values.json || values["dump-ir"] || values.format !== undefined) {
       return {
         cmd: "usageError",
-        message: "Missing subcommand. Expected one of: check, help.",
+        message: "Missing subcommand. Expected one of: check, help, version.",
       };
     }
     return { cmd: "help" };
@@ -487,6 +569,9 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   const commandName = subcmd as CliCommandName;
   if (commandName === "help") {
     return { cmd: "help" };
+  }
+  if (commandName === "version") {
+    return { cmd: "version" };
   }
 
   let format: OutputFormat = values.json ? "json" : "text";
@@ -514,7 +599,7 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     };
   }
 
-  return { cmd: "check", format, targets };
+  return { cmd: "check", format, targets, dumpIr: values["dump-ir"] };
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
@@ -527,7 +612,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       const rootDir = fs.statSync(resolvedRoot).isDirectory()
         ? resolvedRoot
         : path.dirname(resolvedRoot);
-      const res = runKernelCheck(snapshotProjectFromFiles(rootDir, files));
+      const res = runKernelCheck(snapshotProjectFromFiles(rootDir, files), {
+        dumpIr: req.dumpIr,
+      });
       const jsonReport = JSON.stringify(res, null, 2);
       if (res.ok) {
         return { kind: "ok", manifest: res.manifest, jsonReport };
@@ -563,10 +650,18 @@ export async function main(argv: readonly string[]): Promise<number> {
   return Number(outcome.value);
 }
 
+function canonicalPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 const isEntrypoint =
   process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
-  process.exit(await main(process.argv.slice(2)));
+  process.exitCode = await main(process.argv.slice(2));
 }

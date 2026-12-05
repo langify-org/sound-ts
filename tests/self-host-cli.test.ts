@@ -11,6 +11,7 @@ import {
   CLI_FORMATS,
   CLI_OPTIONS,
   CLI_USAGE_TEXT,
+  CLI_VERSION_JSON,
   CliCheckOutcomeShape,
   IoAckShape,
   TargetFilesShape,
@@ -140,13 +141,13 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       io: Eff.capability("io", IoAckShape, () => "ok"),
     };
     assert.throws(
-      () => runCli({ cmd: "check", format: "text", targets: [] }, dummyCaps),
+      () => runCli({ cmd: "check", format: "text", targets: [], dumpIr: false }, dummyCaps),
       TypeError,
     );
     assert.throws(
       () =>
         (runCli as (cmd: unknown, caps: unknown) => unknown)(
-          { cmd: "check", format: "yaml", targets: ["a.sound.ts"] },
+          { cmd: "check", format: "yaml", targets: ["a.sound.ts"], dumpIr: false },
           dummyCaps,
         ),
       TypeError,
@@ -277,6 +278,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     const expectedMultiReq: KernelReq = {
       rootTarget: "a.sound.ts",
       fileGroups: [["/abs/a.sound.ts"], ["/abs/b1.sound.ts", "/abs/b2.sound.ts"]],
+      dumpIr: false,
     };
 
     const scenarios: ReadonlyArray<{
@@ -296,6 +298,16 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
         checkTrace: (tr) => {
           assert.equal(tr.length, 1);
           assert.deepEqual(tr[0]?.arg, { channel: "stdout", text: CLI_USAGE_TEXT });
+        },
+      },
+      {
+        label: "version -> 0n",
+        command: { cmd: "version" },
+        ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
+        expectOutcome: { kind: "ok", value: 0n },
+        checkTrace: (tr) => {
+          assert.equal(tr.length, 1);
+          assert.deepEqual(tr[0]?.arg, { channel: "stdout", text: CLI_VERSION_JSON });
         },
       },
       {
@@ -322,7 +334,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check text multi-target ok -> 0n (left-to-right fs via Eff.forEach)",
-        command: { cmd: "check", format: "text", targets: ["a.sound.ts", "b.sound.ts"] },
+        command: { cmd: "check", format: "text", targets: ["a.sound.ts", "b.sound.ts"], dumpIr: false },
         ext: {
           fs: defaultFs,
           kernel: {
@@ -345,7 +357,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check text fail (unprefixed error + 2 diagnostics incl. empty filePath) -> 1n",
-        command: { cmd: "check", format: "text", targets: ["a.sound.ts"] },
+        command: { cmd: "check", format: "text", targets: ["a.sound.ts"], dumpIr: false },
         ext: {
           fs: defaultFs,
           kernel: { kind: "ok", value: failWithRawError },
@@ -367,7 +379,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check text fail (already prefixed ERROR: + 1 diagnostic) -> 1n",
-        command: { cmd: "check", format: "text", targets: ["a.sound.ts"] },
+        command: { cmd: "check", format: "text", targets: ["a.sound.ts"], dumpIr: false },
         ext: {
           fs: defaultFs,
           kernel: { kind: "ok", value: failWithPrefixedError },
@@ -388,7 +400,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check text fail (error === undefined + 1 diagnostic) -> 1n",
-        command: { cmd: "check", format: "text", targets: ["a.sound.ts"] },
+        command: { cmd: "check", format: "text", targets: ["a.sound.ts"], dumpIr: false },
         ext: {
           fs: defaultFs,
           kernel: { kind: "ok", value: failWithoutError },
@@ -408,7 +420,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check json ok -> 0n (stdout jsonReport)",
-        command: { cmd: "check", format: "json", targets: ["a.sound.ts"] },
+        command: { cmd: "check", format: "json", targets: ["a.sound.ts"], dumpIr: false },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "ok", value: 0n },
         checkTrace: (tr) => {
@@ -421,7 +433,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check json fail -> 1n (stdout jsonReport)",
-        command: { cmd: "check", format: "json", targets: ["a.sound.ts"] },
+        command: { cmd: "check", format: "json", targets: ["a.sound.ts"], dumpIr: false },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: failWithRawError }, io: okIo },
         expectOutcome: { kind: "ok", value: 1n },
         checkTrace: (tr) => {
@@ -434,7 +446,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "check fail-fast when first fs target fails (second target never called)",
-        command: { cmd: "check", format: "text", targets: ["missing.sound.ts", "b.sound.ts"] },
+        command: { cmd: "check", format: "text", targets: ["missing.sound.ts", "b.sound.ts"], dumpIr: false },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "err", reason: "ENOENT: missing.sound.ts" },
         checkTrace: (tr) => {
@@ -447,6 +459,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           cmd: "check",
           format: "text",
           targets: ["a.sound.ts", "missing.sound.ts", "b.sound.ts"],
+          dumpIr: false,
         },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "err", reason: "ENOENT: missing.sound.ts" },
@@ -479,7 +492,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       io: Eff.capability("io", IoAckShape, () => "ok"),
     };
     const quarantined = await Eff.runTraced(
-      runCli({ cmd: "check", format: "text", targets: ["a.sound.ts"] }, badKernelCaps),
+      runCli({ cmd: "check", format: "text", targets: ["a.sound.ts"], dumpIr: false }, badKernelCaps),
     );
     assert.equal(quarantined.outcome.kind, "err");
     assert.match(quarantined.outcome.reason, /capability 'kernel' returned invalid value/);
@@ -502,30 +515,44 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     assert.deepEqual(parseCliArgv(["help"]), { cmd: "help" });
     assert.deepEqual(parseCliArgv(["check", "--help"]), { cmd: "help" });
 
+    assert.deepEqual(parseCliArgv(["--version"]), { cmd: "version" });
+    assert.deepEqual(parseCliArgv(["version"]), { cmd: "version" });
+
     assert.deepEqual(parseCliArgv(["check", "dir"]), {
       cmd: "check",
       format: "text",
       targets: ["dir"],
+      dumpIr: false,
+    });
+    assert.deepEqual(parseCliArgv(["check", "dir", "--dump-ir"]), {
+      cmd: "check",
+      format: "text",
+      targets: ["dir"],
+      dumpIr: true,
     });
     assert.deepEqual(parseCliArgv(["check", "a", "b", "--json"]), {
       cmd: "check",
       format: "json",
       targets: ["a", "b"],
+      dumpIr: false,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--format", "json"]), {
       cmd: "check",
       format: "json",
       targets: ["dir"],
+      dumpIr: false,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "-f", "text"]), {
       cmd: "check",
       format: "text",
       targets: ["dir"],
+      dumpIr: false,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--json", "--format", "json"]), {
       cmd: "check",
       format: "json",
       targets: ["dir"],
+      dumpIr: false,
     });
 
     const conflict = parseCliArgv(["check", "dir", "--json", "--format", "text"]);

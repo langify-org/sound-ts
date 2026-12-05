@@ -2,14 +2,28 @@
   "name": "@sound-ts/cli",
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "exports": {
-    ".": "./src/cli.ts",
-    "./snapshot": "./src/snapshot.ts"
+    ".": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    },
+    "./snapshot": {
+      "types": "./dist/snapshot.d.ts",
+      "default": "./dist/snapshot.js"
+    }
   },
   "bin": {
-    "sound-ts": "./src/cli.ts"
+    "sound-ts": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "src"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

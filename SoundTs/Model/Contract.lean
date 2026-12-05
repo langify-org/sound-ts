@@ -728,6 +728,8 @@ structure ModObl (pol : BoundaryPolicy) (impTys : List (RTy tsPrimSig)) where
   paramRefs  : RefParams pol paramTys := RefParams.plain paramTys
   obl        : ScopedObl tsPrimSig pol impTys
   hParamΓ    : obl.paramΓ = paramTys.map DataTy.toRTy
+  spanLine   : Nat := 0
+  spanCol    : Nat := 0
 
 /-- Computable single-input evaluator for `ModObl` assuming `paramRefs.allValidAt`.
     - `none`: parameter refinement or path/precondition false at `γ`;
@@ -790,7 +792,8 @@ def ModContractInfo.ensuresOblFor {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
     (fnName : String) (paramNames : List String)
     (ec : ExportContract pol m impTys sig)
-    (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy) :
+    (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy)
+    (spanLine : Nat := 0) (spanCol : Nat := 0) :
     ModObl pol impTys where
   fnName     := fnName
   paramNames := paramNames
@@ -798,6 +801,8 @@ def ModContractInfo.ensuresOblFor {pol : BoundaryPolicy} {m : Mod}
   paramRefs  := ec.paramRefs
   obl        := ec.ensuresObl fnBody
   hParamΓ    := rfl
+  spanLine   := spanLine
+  spanCol    := spanCol
 
 theorem ExportContract.ensuresObl_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
@@ -808,8 +813,9 @@ theorem ExportContract.ensuresObl_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
     (depEnv : SemEnv (fun _ => Unit) impTys)
     (f : SemTy (fun _ => Unit) sig.toRTy)
     (hf : ∀ γ, evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ =
-          denote (ρ := fun _ => Unit) body (appendEnv γ depEnv)) :
-    (ModContractInfo.ensuresOblFor fnName paramNames ec body).holdsAt resolveEnv depEnv ↔
+          denote (ρ := fun _ => Unit) body (appendEnv γ depEnv))
+    (spanLine : Nat := 0) (spanCol : Nat := 0) :
+    (ModContractInfo.ensuresOblFor fnName paramNames ec body spanLine spanCol).holdsAt resolveEnv depEnv ↔
       ec.satisfiedAt resolveEnv depEnv f := by
   constructor
   · intro h γ hParam hReq
@@ -867,6 +873,8 @@ structure CallObl (pol : BoundaryPolicy) (callerImpTys : List (RTy tsPrimSig)) w
   argsTerm      : Term tsPrimSig pol callerMod gateΓ (paramsTupleRTy calleeParams)
   calleeReq     : Term tsPrimSig pol calleeMod (calleeParams.map DataTy.toRTy ++ calleeImpTys) .bool
   kind          : String := "callRequires"
+  spanLine      : Nat := 0
+  spanCol       : Nat := 0
 
 /-- Computable single-input evaluator for `CallObl`, plugging directly into
     `Residual.checkFiniteDomain` and `Residual.EvalHolds`:
@@ -985,10 +993,11 @@ theorem ModContractInfo.ensuresOblFor_holdsAt_iff {pol : BoundaryPolicy} {m : Mo
     (depEnv : SemEnv (fun _ => Unit) impTys)
     (f : SemTy (fun _ => Unit) sig.toRTy)
     (hf : ∀ γ, evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ =
-          denote (ρ := fun _ => Unit) fnBody (appendEnv γ depEnv)) :
-    (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody).holdsAt resolveEnv depEnv ↔
+          denote (ρ := fun _ => Unit) fnBody (appendEnv γ depEnv))
+    (spanLine : Nat := 0) (spanCol : Nat := 0) :
+    (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody spanLine spanCol).holdsAt resolveEnv depEnv ↔
       ec.satisfiedAt resolveEnv depEnv f :=
-  ExportContract.ensuresObl_holdsAt_iff fnName paramNames ec fnBody resolveEnv depEnv f hf
+  ExportContract.ensuresObl_holdsAt_iff fnName paramNames ec fnBody resolveEnv depEnv f hf spanLine spanCol
 
 /-- Proof-carrying hook assembling `ModContractInfo.SoundFor body` whenever every entry in
     `info.exportContracts` is either already satisfied (e.g., trivial) or backed by an obligation

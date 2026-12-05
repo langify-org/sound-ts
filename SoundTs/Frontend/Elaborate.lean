@@ -978,7 +978,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   req       := reqClosed
                   ens       := ensClosed
                 }
-                let ensObl := ModContractInfo.ensuresOblFor name paramNames ec fnBodyClosed
+                let ensObl := ModContractInfo.ensuresOblFor name paramNames ec fnBodyClosed sp.line sp.col
                 let allLocal := if ec.ens.isLitTrue then [] else [ensObl]
                 let cis : ContractInScope (projectPol brands) := {
                   calleeMod     := env.modName
@@ -1006,7 +1006,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                         resolveEnv depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
                         (fun γ => by
                           rw [evalAppEnv_denote_mkLams sig.params fnBodyRaw γ (lc.evalEnv depEnv)]
-                          exact (lc.denote_closeSmart (sig.params.map DataTy.toRTy) fnBodyRaw γ depEnv).symm)).mp hHolds
+                          exact (lc.denote_closeSmart (sig.params.map DataTy.toRTy) fnBodyRaw γ depEnv).symm)
+                        sp.line sp.col).mp hHolds
                 }
             -- Register unary refinement-free boolean function as a value-refinement predicate
             let (nextPredScope, nextInvalidPred, newExpPreds) :

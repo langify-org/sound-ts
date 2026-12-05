@@ -41,12 +41,12 @@ private def tryCoerceOrigVar {brands : List BrandMeta} {m : Mod}
       (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     (ctx : Ctx (projectPol brands) (extra ++ Γ_mod))
     (name : String) (origBase : BaseTy) (origRef : RefBaseTy (projectPol brands) origBase)
-    (expected : RefDataTy (projectPol brands)) :
+    (expected : RefDataTy (projectPol brands)) (sp : Span) :
     Option (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys expected) := do
   let origMem ← ctx.lookupOrigBase name origBase
   let origRt : RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys
       ⟨.plain origBase, ⟨origRef, []⟩⟩ := ⟨.var origMem, []⟩
-  coerceRefTerm octx pf origRt expected
+  coerceRefTerm octx pf origRt expected sp
 
 private def checkValidRawFields (fp : String) (fs : List (String × RawExpr)) (sp : Span) :
     ElabM { sorted : List (String × RawExpr) //
@@ -689,6 +689,8 @@ mutual
                           argsTerm      := argTermsToTuple closedArgs
                           calleeReq     := cis.calleeReq
                           kind          := "callRequires"
+                          spanLine      := sp.line
+                          spanCol       := sp.col
                         }
                         pure [cobl]
                       else
@@ -1238,13 +1240,13 @@ mutual
         | some ⟨.narrowedSub disc (vs := remVs) remRefVs _ _, mem⟩ =>
             let subRt : RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys
                 ⟨.plain (.union disc remVs), ⟨.union disc remRefVs [], []⟩⟩ := ⟨.var mem, []⟩
-            match coerceRefTerm octx pf subRt expected with
+            match coerceRefTerm octx pf subRt expected sp with
             | some coerced => pure coerced
             | none =>
                 let ⟨_, rt⟩ ← synthExpr env octx pf ctx (.var name sp)
                 coerceRefTermM env.fp sp octx pf rt expected
         | some ⟨.narrowedSingle disc tag (fs := fs) refFs origBase origRef, mem⟩ =>
-            match tryCoerceOrigVar octx pf ctx name origBase origRef expected with
+            match tryCoerceOrigVar octx pf ctx name origBase origRef expected sp with
             | some coerced => pure coerced
             | none =>
                 match expected with
@@ -1256,7 +1258,7 @@ mutual
                               ⟨.plain (.record fs), ⟨.record refFs [], []⟩⟩ := ⟨.var mem, []⟩
                           let targetRecTy : RefDataTy (projectPol brands) :=
                             ⟨.plain (.record expFs2), ⟨.record expRfs2 [], []⟩⟩
-                          match coerceRefTerm octx pf payloadRt targetRecTy with
+                          match coerceRefTerm octx pf payloadRt targetRecTy sp with
                           | some coercedPayload =>
                               match injectVariantTerm tag vs2 expFs2 coercedPayload.term with
                               | some inj =>
@@ -1286,7 +1288,7 @@ mutual
                     (RefDataTy.plain (.plain .str)) := ⟨.lit (.str lit), []⟩
                 coerceRefTermM env.fp sp octx pf litRt expected
             | ⟨⟨opt, .strEnum expLits⟩, _⟩ =>
-                match tryCoerceOrigVar octx pf ctx name origBase origRef expected with
+                match tryCoerceOrigVar octx pf ctx name origBase origRef expected sp with
                 | some coerced => pure coerced
                 | none =>
                     match injectStrEnumTerm lit expLits with
@@ -1298,7 +1300,7 @@ mutual
                         elabFail env.fp "E_TYPE_MISMATCH"
                           s!"Expected '{(⟨opt, .strEnum expLits⟩ : DataTy).pretty}', got literal '\"{lit}\"' of '{origBase.pretty}'." sp
             | _ =>
-                match tryCoerceOrigVar octx pf ctx name origBase origRef expected with
+                match tryCoerceOrigVar octx pf ctx name origBase origRef expected sp with
                 | some coerced => pure coerced
                 | none =>
                     elabFail env.fp "E_TYPE_MISMATCH"
@@ -1308,15 +1310,15 @@ mutual
                 (RefDataTy.plain (.plain (.strEnum remLits))) := ⟨.var mem, []⟩
             let exactOrStr? :=
               if expected.erased.base == .str || expected.erased.base == .strEnum remLits then
-                coerceRefTerm octx pf remRt expected
+                coerceRefTerm octx pf remRt expected sp
               else none
             match exactOrStr? with
             | some coerced => pure coerced
             | none =>
-                match tryCoerceOrigVar octx pf ctx name origBase origRef expected with
+                match tryCoerceOrigVar octx pf ctx name origBase origRef expected sp with
                 | some coerced => pure coerced
                 | none =>
-                    match coerceRefTerm octx pf remRt expected with
+                    match coerceRefTerm octx pf remRt expected sp with
                     | some coerced => pure coerced
                     | none =>
                         elabFail env.fp "E_TYPE_MISMATCH"

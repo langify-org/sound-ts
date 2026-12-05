@@ -722,7 +722,8 @@ private def emitPredListObls {pol : BoundaryPolicy} {m : Mod}
     (pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     (carrierTy : DataTy)
     (actualRefs expectedRefs : List (PredRef pol carrierTy.toRTy))
-    (valTerm : Term tsPrimSig pol m (extra ++ impTys) carrierTy.toRTy) :
+    (valTerm : Term tsPrimSig pol m (extra ++ impTys) carrierTy.toRTy)
+    (sp : Span := {}) :
     List (CallObl pol impTys) :=
   if !octx.emitCalls then []
   else
@@ -745,6 +746,8 @@ private def emitPredListObls {pol : BoundaryPolicy} {m : Mod}
         argsTerm      := .pair valTerm (.lit .unit)
         calleeReq     := pr.predTerm
         kind          := "refinement"
+        spanLine      := sp.line
+        spanCol       := sp.col
       }
 
 private def memSkipHead {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
@@ -882,7 +885,7 @@ end
 mutual
   private def emitRefIntroBase {pol : BoundaryPolicy} {m : Mod}
       {impTys Γ_mod : List (RTy tsPrimSig)}
-      (octx : OblCtx pol m impTys Γ_mod) :
+      (octx : OblCtx pol m impTys Γ_mod) (sp : Span := {}) :
       ∀ {extra : List (RTy tsPrimSig)}
         (_pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
         {b : BaseTy},
@@ -890,36 +893,36 @@ mutual
         Term tsPrimSig pol m (extra ++ impTys) b.toRTy →
         List (CallObl pol impTys)
     | _, pf, .str, .str r₁, .str r₂, t =>
-        emitPredListObls octx pf (.plain .str) r₁ r₂ t
+        emitPredListObls octx pf (.plain .str) r₁ r₂ t sp
     | _, pf, .big, .big r₁, .big r₂, t =>
-        emitPredListObls octx pf (.plain .big) r₁ r₂ t
+        emitPredListObls octx pf (.plain .big) r₁ r₂ t sp
     | _, pf, .bool, .bool r₁, .bool r₂, t =>
-        emitPredListObls octx pf (.plain .bool) r₁ r₂ t
+        emitPredListObls octx pf (.plain .bool) r₁ r₂ t sp
     | _, pf, .strEnum ls, .strEnum _ r₁, .strEnum _ r₂, t =>
-        emitPredListObls octx pf (.plain (.strEnum ls)) r₁ r₂ t
+        emitPredListObls octx pf (.plain (.strEnum ls)) r₁ r₂ t sp
     | _, pf, .list opt b, .list _ eb₁ eo₁ r₁, .list _ eb₂ eo₂ r₂, t =>
         let elemMissing := collectMissingOptPreds opt eb₁ eo₁ eb₂ eo₂
         let liftedElemRefs := elemMissing.map liftPredRefToList
-        emitPredListObls octx pf (.plain (.list opt b)) [] liftedElemRefs t ++
-          emitPredListObls octx pf (.plain (.list opt b)) r₁ r₂ t
+        emitPredListObls octx pf (.plain (.list opt b)) [] liftedElemRefs t sp ++
+          emitPredListObls octx pf (.plain (.list opt b)) r₁ r₂ t sp
     | _, pf, .record fs, .record fs₁ r₁, .record fs₂ r₂, t =>
-        (if fs₁.coversRefs fs₂ then [] else emitRefIntroFields octx pf fs₁ fs₂ t) ++
-          emitPredListObls octx pf (.plain (.record fs)) r₁ r₂ t
+        (if fs₁.coversRefs fs₂ then [] else emitRefIntroFields octx sp pf fs₁ fs₂ t) ++
+          emitPredListObls octx pf (.plain (.record fs)) r₁ r₂ t sp
     | _, pf, .union disc vs, .union _ vs₁ r₁, .union _ vs₂ r₂, t =>
-        (if vs₁.coversRefs vs₂ then [] else emitRefIntroVariants octx pf vs₁ vs₂ t) ++
-          emitPredListObls octx pf (.plain (.union disc vs)) r₁ r₂ t
+        (if vs₁.coversRefs vs₂ then [] else emitRefIntroVariants octx sp pf vs₁ vs₂ t) ++
+          emitPredListObls octx pf (.plain (.union disc vs)) r₁ r₂ t sp
     | _, pf, .brand tag car, .brand _ i₁ r₁, .brand _ i₂ r₂, t =>
         let innerObs :=
           if i₁.coversRefs i₂ then []
           else if hElim : pol.canElim tag m = true then
-            emitRefIntroBase octx pf i₁ i₂ (.unwrap tag hElim t)
+            emitRefIntroBase octx sp pf i₁ i₂ (.unwrap tag hElim t)
           else []
-        innerObs ++ emitPredListObls octx pf (.plain (.brand tag car)) r₁ r₂ t
+        innerObs ++ emitPredListObls octx pf (.plain (.brand tag car)) r₁ r₂ t sp
   termination_by _ _ b _ _ _ => (sizeOf b, 0)
 
   private def emitRefIntroFields {pol : BoundaryPolicy} {m : Mod}
       {impTys Γ_mod : List (RTy tsPrimSig)}
-      (octx : OblCtx pol m impTys Γ_mod) :
+      (octx : OblCtx pol m impTys Γ_mod) (sp : Span := {}) :
       ∀ {extra : List (RTy tsPrimSig)}
         (_pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
         {fs : List (String × Bool × BaseTy)},
@@ -929,15 +932,15 @@ mutual
     | _, _, [], .nil, .nil, _ => []
     | _, pf, (_, opt, _) :: _, .cons _ _ hb₁ o₁ tl₁, .cons _ _ hb₂ o₂ tl₂, t =>
         let headObs :=
-          emitRefIntroOpt octx pf opt hb₁ o₁ hb₂ o₂ (.fst t)
+          emitRefIntroOpt octx sp pf opt hb₁ o₁ hb₂ o₂ (.fst t)
         let tailObs :=
-          emitRefIntroFields octx pf tl₁ tl₂ (.snd t)
+          emitRefIntroFields octx sp pf tl₁ tl₂ (.snd t)
         headObs ++ tailObs
   termination_by _ _ fs _ _ _ => (sizeOf fs, 0)
 
   private def emitRefIntroVariants {pol : BoundaryPolicy} {m : Mod}
       {impTys Γ_mod : List (RTy tsPrimSig)}
-      (octx : OblCtx pol m impTys Γ_mod) :
+      (octx : OblCtx pol m impTys Γ_mod) (sp : Span := {}) :
       ∀ {extra : List (RTy tsPrimSig)}
         (_pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
         {vs : List (String × List (String × Bool × BaseTy))},
@@ -946,22 +949,22 @@ mutual
         List (CallObl pol impTys)
     | _, _, [], .nil, .nil, _ => []
     | _, pf, [(_, _)], .cons _ fs₁ .nil, .cons _ fs₂ .nil, t =>
-        emitRefIntroFields octx pf fs₁ fs₂ t
+        emitRefIntroFields octx sp pf fs₁ fs₂ t
     | extra, pf, (_, _) :: _ :: _, .cons _ fs₁ r₁, .cons _ fs₂ r₂, t =>
         let obsL :=
           if fs₁.coversRefs fs₂ then []
-          else emitRefIntroFields (extra := _ :: extra) octx (pf.append (.assumeInl t .nil))
+          else emitRefIntroFields (extra := _ :: extra) octx sp (pf.append (.assumeInl t .nil))
             fs₁ fs₂ (.var .here)
         let obsR :=
           if r₁.coversRefs r₂ then []
-          else emitRefIntroVariants (extra := _ :: extra) octx (pf.append (.assumeInr t .nil))
+          else emitRefIntroVariants (extra := _ :: extra) octx sp (pf.append (.assumeInr t .nil))
             r₁ r₂ (.var .here)
         obsL ++ obsR
   termination_by _ _ vs _ _ _ => (sizeOf vs, 0)
 
   private def emitRefIntroOpt {pol : BoundaryPolicy} {m : Mod}
       {impTys Γ_mod : List (RTy tsPrimSig)}
-      (octx : OblCtx pol m impTys Γ_mod) :
+      (octx : OblCtx pol m impTys Γ_mod) (sp : Span := {}) :
       ∀ {extra : List (RTy tsPrimSig)}
         (_pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
         (opt : Bool) {b : BaseTy},
@@ -970,14 +973,14 @@ mutual
         Term tsPrimSig pol m (extra ++ impTys) (optRTy opt b.toRTy) →
         List (CallObl pol impTys)
     | _, pf, false, b, rb₁, o₁, rb₂, o₂, t =>
-        (if rb₁.coversRefs rb₂ then [] else emitRefIntroBase octx pf rb₁ rb₂ t) ++
-          emitPredListObls octx pf ⟨false, b⟩ o₁ o₂ t
+        (if rb₁.coversRefs rb₂ then [] else emitRefIntroBase octx sp pf rb₁ rb₂ t) ++
+          emitPredListObls octx pf ⟨false, b⟩ o₁ o₂ t sp
     | extra, pf, true, b, rb₁, o₁, rb₂, o₂, t =>
         let innerObs :=
           if rb₁.coversRefs rb₂ then []
-          else emitRefIntroBase (extra := b.toRTy :: extra) octx (pf.append (.assumeInl t .nil))
+          else emitRefIntroBase (extra := b.toRTy :: extra) octx sp (pf.append (.assumeInl t .nil))
             rb₁ rb₂ (.var .here)
-        innerObs ++ emitPredListObls octx pf ⟨true, b⟩ o₁ o₂ t
+        innerObs ++ emitPredListObls octx pf ⟨true, b⟩ o₁ o₂ t sp
   termination_by _ _ _ b _ _ _ _ _ => (sizeOf b, 1)
 end
 
@@ -986,10 +989,11 @@ private def emitRefIntroOf {pol : BoundaryPolicy} {m : Mod}
     (octx : OblCtx pol m impTys Γ_mod)
     (pf : PathFrame tsPrimSig pol m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     {d : DataTy} (r₁ r₂ : RefOf pol d)
-    (t : Term tsPrimSig pol m (extra ++ Γ_mod) d.toRTy) :
+    (t : Term tsPrimSig pol m (extra ++ Γ_mod) d.toRTy)
+    (sp : Span := {}) :
     List (CallObl pol impTys) :=
   if r₁.coversRefs r₂ then []
-  else emitRefIntroOpt octx pf d.opt r₁.base r₁.optRefs r₂.base r₂.optRefs (octx.lc.closeSmart extra t)
+  else emitRefIntroOpt octx sp pf d.opt r₁.base r₁.optRefs r₂.base r₂.optRefs (octx.lc.closeSmart extra t)
 
 /-- Coerce `actual` to `expected` base type (stripping outer transparent `Brand`s and widening
     string-literal enums), returning the coerced term AND the resulting `RefBaseTy` for `expected`. -/
@@ -1058,23 +1062,24 @@ def coerceRefTerm {brands : List BrandMeta} {m : Mod}
     (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
     {actual : RefDataTy (projectPol brands)}
     (rt : RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys actual)
-    (expected : RefDataTy (projectPol brands)) :
+    (expected : RefDataTy (projectPol brands))
+    (sp : Span := {}) :
     Option (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys expected) :=
   match actual, expected, rt with
   | ⟨⟨false, _⟩, ⟨arb, _⟩⟩, ⟨⟨false, eb⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
       (coerceRefBase arb eb t).map fun (rb', t') =>
         let newObs :=
           if rb'.coversRefs erb && eopt.isEmpty then []
-          else emitRefIntroOpt octx pf false rb' [] erb eopt (octx.lc.closeSmart extra t')
+          else emitRefIntroOpt octx sp pf false rb' [] erb eopt (octx.lc.closeSmart extra t')
         ⟨t', obls ++ newObs⟩
   | ⟨⟨false, _⟩, ⟨arb, _⟩⟩, ⟨⟨true, eb⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
       (coerceRefBase arb eb t).map fun (rb', t') =>
         let baseObs :=
           if rb'.coversRefs erb then []
-          else emitRefIntroBase octx pf rb' erb (octx.lc.closeSmart extra t')
+          else emitRefIntroBase octx sp pf rb' erb (octx.lc.closeSmart extra t')
         let optT : Term tsPrimSig (projectPol brands) m (extra ++ Γ_mod) (optRTy true eb.toRTy) := .inl t'
         let optObs :=
-          emitPredListObls octx pf ⟨true, eb⟩ [] eopt (octx.lc.closeSmart extra optT)
+          emitPredListObls octx pf ⟨true, eb⟩ [] eopt (octx.lc.closeSmart extra optT) sp
         ⟨optT, obls ++ baseObs ++ optObs⟩
   | ⟨⟨true, ab⟩, ⟨arb, aopt⟩⟩, ⟨⟨true, eb⟩, ⟨erb, eopt⟩⟩, ⟨t, obls⟩ =>
       if h : ab = eb then
@@ -1082,7 +1087,7 @@ def coerceRefTerm {brands : List BrandMeta} {m : Mod}
           h ▸ t
         let arb' : RefBaseTy (projectPol brands) eb := h ▸ arb
         let aopt' : List (PredRef (projectPol brands) (optRTy true eb.toRTy)) := h ▸ aopt
-        let newObs := emitRefIntroOf octx pf (d := ⟨true, eb⟩) ⟨arb', aopt'⟩ ⟨erb, eopt⟩ t'
+        let newObs := emitRefIntroOf octx pf (d := ⟨true, eb⟩) ⟨arb', aopt'⟩ ⟨erb, eopt⟩ t' sp
         some ⟨t', obls ++ newObs⟩
       else none
   | ⟨⟨true, _⟩, _⟩, ⟨⟨false, _⟩, _⟩, _ => none
@@ -1097,7 +1102,7 @@ def coerceRefTermM {brands : List BrandMeta} {m : Mod}
     (rt : RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys actual)
     (expected : RefDataTy (projectPol brands)) :
     ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys expected) :=
-  match coerceRefTerm octx pf rt expected with
+  match coerceRefTerm octx pf rt expected sp with
   | some coerced => pure coerced
   | none =>
       elabFail fp "E_TYPE_MISMATCH"

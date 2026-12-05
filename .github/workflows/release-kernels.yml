@@ -1,0 +1,181 @@
+name: Release SoundTS Kernels & Packages
+
+# Blueprint release workflow building native Lean 4 `sound-ts-kernel` binaries into
+# platform-specific npm packages (`@sound-ts/kernel-{linux-x64,darwin-arm64,win32-x64}`)
+# resolved automatically by `@sound-ts/cli` (`findKernelBin()`).
+#
+# Each platform package ships:
+#   - `package.json` with exact matching `version`, `os`, `cpu`, `files`, and `exports`
+#   - `bin/sound-ts-kernel` (or `bin/sound-ts-kernel.exe` on win32)
+#
+# Note: `lakefile.toml` currently references `residual-verification`; ensure the
+# Lean dependency is reachable in CI (vendored or git URL) before enabling tag publishes.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built packages to npm (dry-run when false)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-kernels:
+    name: Build kernel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+            pkg_name: "@sound-ts/kernel-linux-x64"
+            npm_os: linux
+            npm_cpu: x64
+            bin_name: sound-ts-kernel
+          - target: darwin-arm64
+            runner: macos-14
+            pkg_name: "@sound-ts/kernel-darwin-arm64"
+            npm_os: darwin
+            npm_cpu: arm64
+            bin_name: sound-ts-kernel
+          - target: win32-x64
+            runner: windows-latest
+            pkg_name: "@sound-ts/kernel-win32-x64"
+            npm_os: win32
+            npm_cpu: x64
+            bin_name: sound-ts-kernel.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+
+      - name: Install Lean 4 via elan
+        shell: bash
+        run: |
+          TOOLCHAIN="$(tr -d '\r\n' < lean-toolchain)"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build and audit sound-ts-kernel
+        shell: bash
+        run: |
+          lake build SoundTs.Model.Cert
+          lake build sound-ts-kernel
+          lake env lean --run scripts/audit_model.lean
+
+      - name: Smoke test kernel version protocol
+        shell: bash
+        run: |
+          BIN=".lake/build/bin/${{ matrix.bin_name }}"
+          OUT="$(printf '%s' '{"kind":"version"}' | "$BIN")"
+          echo "Kernel version response: $OUT"
+          node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (typeof res.version !== "string" || res.schemaVersion !== 1) {
+              throw new Error("Unexpected kernel version payload: " + process.argv[1]);
+            }
+          ' "$OUT"
+
+      - name: Assemble ${{ matrix.pkg_name }} package
+        shell: bash
+        run: |
+          VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/cli/package.json", "utf8")).version')"
+          STAGE="dist-kernels/${{ matrix.target }}"
+          mkdir -p "$STAGE/bin"
+          cp ".lake/build/bin/${{ matrix.bin_name }}" "$STAGE/bin/${{ matrix.bin_name }}"
+          chmod +x "$STAGE/bin/${{ matrix.bin_name }}" || true
+          cp LICENSE "$STAGE/LICENSE"
+          node -e '
+            const fs = require("node:fs");
+            const [stage, name, version, os, cpu, binName] = process.argv.slice(1);
+            const pkg = {
+              name,
+              version,
+              description: `Prebuilt Lean 4 sound-ts-kernel binary for ${os}-${cpu}`,
+              license: "MIT",
+              os: [os],
+              cpu: [cpu],
+              files: [`bin/${binName}`, "LICENSE"],
+              exports: {
+                "./package.json": "./package.json",
+                [`./bin/${binName}`]: `./bin/${binName}`,
+              },
+            };
+            fs.writeFileSync(`${stage}/package.json`, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+          ' "$STAGE" "${{ matrix.pkg_name }}" "$VERSION" "${{ matrix.npm_os }}" "${{ matrix.npm_cpu }}" "${{ matrix.bin_name }}"
+
+      - name: Upload packaged kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.target }}
+          path: dist-kernels/${{ matrix.target }}
+
+      - name: Publish ${{ matrix.pkg_name }} (or pack dry-run)
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          STAGE="dist-kernels/${{ matrix.target }}"
+          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
+            npm publish "$STAGE" --access public --provenance
+          else
+            npm pack "$STAGE"
+          fi
+
+  build-and-publish-js:
+    name: Build & publish sound-ts + @sound-ts/cli
+    needs: build-kernels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download linux-x64 kernel artifact for verification
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-linux-x64
+          path: dist-kernels/linux-x64
+
+      - name: Install, build single ESM dist/, and run TypeScript test suite
+        shell: bash
+        env:
+          SOUND_TS_KERNEL: ${{ github.workspace }}/dist-kernels/linux-x64/bin/sound-ts-kernel
+        run: |
+          chmod +x "$SOUND_TS_KERNEL"
+          pnpm install --frozen-lockfile
+          pnpm run test:ts
+
+      - name: Publish sound-ts and @sound-ts/cli (or pack dry-run)
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
+            pnpm --filter sound-ts publish --access public --provenance --no-git-checks
+            pnpm --filter @sound-ts/cli publish --access public --provenance --no-git-checks
+          else
+            pnpm --filter sound-ts pack
+            pnpm --filter @sound-ts/cli pack
+          fi

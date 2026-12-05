@@ -174,8 +174,43 @@ export const pickBounded: Refined<
         (o) => o.kind === "callRequires" && o.calleeMod === "caller" && o.calleeName === "requireMax",
       ),
     );
-    assert.match(res.manifest, /contract clamp: requires\(/);
+    assert.match(res.manifest, /contract clamp: \[requires\] \[ensures\]/);
     assert.match(res.manifest, /\[PROVED \[P\]\]/);
+    const fullIr = checkSources(
+      {
+        "math.sound.ts": MATH_CLAMP_OK,
+        "caller.sound.ts": `
+import type { Refined } from "sound-ts";
+import { clamp } from "./math.sound.ts";
+
+const maxReq = (a: bigint, b: bigint): boolean => a <= b;
+const maxEns = (a: bigint, b: bigint, res: bigint): boolean => res === b;
+
+export const requireMax: Refined<
+  (a: bigint, b: bigint) => bigint,
+  typeof maxEns,
+  typeof maxReq
+> = (_a, b) => b;
+
+const pickEns = (_x: bigint, _a: bigint, _b: bigint, res: bigint): boolean => res >= 0n;
+
+export const pickBounded: Refined<
+  (x: bigint, a: bigint, b: bigint) => bigint,
+  typeof pickEns
+> = (x, a, b) => {
+  if (a <= b && 0n <= a) {
+    const c = clamp(x, a, b);
+    const m = requireMax(a, b);
+    return c <= m ? c : m;
+  }
+  return 0n;
+};
+`,
+      },
+      { dumpIr: true },
+    );
+    assert.equal(fullIr.ok, true);
+    assert.match(fullIr.manifest, /contract clamp: requires\(/);
   });
 
   it("3. Buggy clamp: REFUTED by Verify.Witness with concrete counterexample and CONTRACT_REFUTED diagnostic", () => {

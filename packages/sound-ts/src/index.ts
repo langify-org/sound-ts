@@ -14,6 +14,21 @@
 // - `boundary(argShapes, fn)`: validates + deep-clones + deep-freezes all incoming arguments
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
 
+// Duplicate-realm load guard: boolean sentinel ONLY (NEVER store any WeakMap vault on globalThis).
+const RUNTIME_LOADED_FLAG = Symbol.for("sound-ts.runtime.loaded.v1");
+const realmGlobal = globalThis as Record<PropertyKey, unknown>;
+if (realmGlobal[RUNTIME_LOADED_FLAG] === true) {
+  throw new Error(
+    "SoundTS runtime loaded twice in the same JS realm (duplicate 'sound-ts' instance detected). Deduplicate 'sound-ts' so WeakMap vaults are never split.",
+  );
+}
+Object.defineProperty(realmGlobal, RUNTIME_LOADED_FLAG, {
+  value: true,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+
 declare const BRAND_TAG: unique symbol;
 declare const OPAQUE_BRAND: unique symbol;
 declare const SECRET_BRAND: unique symbol;
@@ -54,6 +69,10 @@ export type SecretValue<Name extends string, T extends string | bigint | boolean
 export interface Shape<out T> {
   readonly [SHAPE_TAG]: T;
 }
+
+export type SafeParseResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: string };
 
 export type InferShape<S> = S extends Shape<infer T> ? T : never;
 
@@ -177,7 +196,10 @@ type ShapeNode =
       readonly disc: string;
       readonly variants: ReadonlyMap<string, readonly (readonly [string, ShapeNode])[]>;
     }
+  | { readonly kind: "secret"; readonly name: string; readonly inner: ShapeNode }
   | { readonly kind: "refined"; readonly inner: ShapeNode; readonly pred: (v: unknown) => boolean };
+
+type SecretShapeNode = Extract<ShapeNode, { readonly kind: "secret" }>;
 
 interface CapMeta {
   readonly name: string;
@@ -217,11 +239,34 @@ type EffNode =
     };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
-const secretVault = new WeakMap<object, ShapeNode>();
+const secretVault = new WeakMap<object, SecretShapeNode>();
 const capVault = new WeakMap<Function, CapMeta>();
 const resVault = new WeakMap<object, ResNode>();
 const effVault = new WeakMap<object, EffNode>();
 const FAIL = Symbol("SOUNDTS_VALIDATE_FAIL");
+
+interface ValidateFailBox {
+  detail: string;
+}
+
+const IDENT_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function formatFieldPath(base: string, key: string): string {
+  return IDENT_KEY_RE.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+}
+
+function describeReceivedKind(v: unknown): string {
+  if (v === null) return "null";
+  if (v === undefined) return "undefined";
+  if (Array.isArray(v)) return "array";
+  return typeof v;
+}
+
+function describeStringSet(items: Iterable<string>): string {
+  const arr = [...items];
+  const shown = arr.slice(0, 6).map((s) => JSON.stringify(s));
+  return arr.length > 6 ? `${shown.join(" | ")} | ...` : shown.join(" | ");
+}
 
 function registerShape<T>(node: ShapeNode): Shape<T> {
   const handle = Object.freeze({}) as Shape<T>;
@@ -253,37 +298,95 @@ function defineFrozenProp(out: object, key: string, value: unknown): void {
   });
 }
 
-function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<object>): unknown {
+function validateAndFreeze(
+  node: ShapeNode,
+  input: unknown,
+  path: string,
+  active: WeakSet<object>,
+  failBox: ValidateFailBox,
+): unknown {
   switch (node.kind) {
     case "str":
-      return typeof input === "string" && input.isWellFormed() ? input : FAIL;
-    case "big":
-      return typeof input === "bigint" ? input : FAIL;
-    case "bool":
-      return typeof input === "boolean" ? input : FAIL;
-    case "enum":
-      return typeof input === "string" && input.isWellFormed() && node.lits.has(input)
-        ? input
-        : FAIL;
-    case "opt":
-      return input === undefined ? undefined : validateAndFreeze(node.inner, input, active);
-    case "list": {
-      if (
-        !Array.isArray(input) ||
-        Object.getPrototypeOf(input) !== Array.prototype ||
-        active.has(input)
-      ) {
+      if (typeof input !== "string") {
+        failBox.detail = `${path}: expected string, received ${describeReceivedKind(input)}`;
         return FAIL;
       }
-      if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
-      if (Object.getOwnPropertyNames(input).length !== input.length + 1) return FAIL;
+      if (!input.isWellFormed()) {
+        failBox.detail = `${path}: expected well-formed string, received ill-formed string`;
+        return FAIL;
+      }
+      return input;
+    case "big":
+      if (typeof input !== "bigint") {
+        failBox.detail = `${path}: expected bigint, received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      return input;
+    case "bool":
+      if (typeof input !== "boolean") {
+        failBox.detail = `${path}: expected boolean, received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      return input;
+    case "enum":
+      if (typeof input !== "string") {
+        failBox.detail = `${path}: expected enum(${describeStringSet(node.lits)}), received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      if (!input.isWellFormed()) {
+        failBox.detail = `${path}: expected enum(${describeStringSet(node.lits)}), received ill-formed string`;
+        return FAIL;
+      }
+      if (!node.lits.has(input)) {
+        failBox.detail = `${path}: expected enum(${describeStringSet(node.lits)}), received string`;
+        return FAIL;
+      }
+      return input;
+    case "secret": {
+      const innerFail: ValidateFailBox = { detail: "" };
+      const checked = validateAndFreeze(node.inner, input, path, active, innerFail);
+      if (checked === FAIL) {
+        failBox.detail = `${path}: expected Secret(${node.name}), received <redacted>`;
+        return FAIL;
+      }
+      return checked;
+    }
+    case "opt":
+      return input === undefined
+        ? undefined
+        : validateAndFreeze(node.inner, input, path, active, failBox);
+    case "list": {
+      if (!Array.isArray(input)) {
+        failBox.detail = `${path}: expected list, received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      if (Object.getPrototypeOf(input) !== Array.prototype) {
+        failBox.detail = `${path}: expected plain array, received array subclass`;
+        return FAIL;
+      }
+      if (active.has(input)) {
+        failBox.detail = `${path}: cyclic array is not allowed`;
+        return FAIL;
+      }
+      if (Object.getOwnPropertySymbols(input).length > 0) {
+        failBox.detail = `${path}: symbol properties are not allowed on array`;
+        return FAIL;
+      }
+      if (Object.getOwnPropertyNames(input).length !== input.length + 1) {
+        failBox.detail = `${path}: sparse or extra-property array is not allowed`;
+        return FAIL;
+      }
       active.add(input);
       try {
         const out: unknown[] = [];
         for (let i = 0; i < input.length; i++) {
+          const elemPath = `${path}[${i}]`;
           const desc = Object.getOwnPropertyDescriptor(input, i);
-          if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
-          const v = validateAndFreeze(node.elem, desc.value, active);
+          if (!desc || !("value" in desc) || !desc.enumerable) {
+            failBox.detail = `${elemPath}: expected enumerable data element`;
+            return FAIL;
+          }
+          const v = validateAndFreeze(node.elem, desc.value, elemPath, active, failBox);
           if (v === FAIL) return FAIL;
           defineFrozenProp(out, String(i), v);
         }
@@ -293,17 +396,42 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       }
     }
     case "record": {
-      if (!isPlainObject(input) || active.has(input)) return FAIL;
-      if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
+      if (!isPlainObject(input)) {
+        failBox.detail = `${path}: expected record, received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      if (active.has(input)) {
+        failBox.detail = `${path}: cyclic object is not allowed`;
+        return FAIL;
+      }
+      if (Object.getOwnPropertySymbols(input).length > 0) {
+        failBox.detail = `${path}: symbol properties are not allowed on record`;
+        return FAIL;
+      }
       const ownNames = Object.getOwnPropertyNames(input);
-      if (ownNames.length !== node.fields.length) return FAIL;
+      for (const [key] of node.fields) {
+        const fieldPath = formatFieldPath(path, key);
+        const desc = Object.getOwnPropertyDescriptor(input, key);
+        if (!desc) {
+          failBox.detail = `${fieldPath}: missing required field`;
+          return FAIL;
+        }
+        if (!("value" in desc) || !desc.enumerable) {
+          failBox.detail = `${fieldPath}: field must be an enumerable data property`;
+          return FAIL;
+        }
+      }
+      if (ownNames.length !== node.fields.length) {
+        failBox.detail = `${path}: unexpected extra field(s) in record`;
+        return FAIL;
+      }
       active.add(input);
       try {
         const out: Record<string, unknown> = {};
         for (const [key, fieldNode] of node.fields) {
-          const desc = Object.getOwnPropertyDescriptor(input, key);
-          if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
-          const v = validateAndFreeze(fieldNode, desc.value, active);
+          const fieldPath = formatFieldPath(path, key);
+          const desc = Object.getOwnPropertyDescriptor(input, key)!;
+          const v = validateAndFreeze(fieldNode, desc.value, fieldPath, active, failBox);
           if (v === FAIL) return FAIL;
           defineFrozenProp(out, key, v);
         }
@@ -313,24 +441,67 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       }
     }
     case "union": {
-      if (!isPlainObject(input) || active.has(input)) return FAIL;
-      if (Object.getOwnPropertySymbols(input).length > 0) return FAIL;
+      if (!isPlainObject(input)) {
+        failBox.detail = `${path}: expected union(${node.disc}: ${describeStringSet(node.variants.keys())}), received ${describeReceivedKind(input)}`;
+        return FAIL;
+      }
+      if (active.has(input)) {
+        failBox.detail = `${path}: cyclic object is not allowed`;
+        return FAIL;
+      }
+      if (Object.getOwnPropertySymbols(input).length > 0) {
+        failBox.detail = `${path}: symbol properties are not allowed on union`;
+        return FAIL;
+      }
+      const discPath = formatFieldPath(path, node.disc);
       const discDesc = Object.getOwnPropertyDescriptor(input, node.disc);
-      if (!discDesc || !("value" in discDesc) || !discDesc.enumerable) return FAIL;
+      if (!discDesc) {
+        failBox.detail = `${discPath}: missing union discriminant`;
+        return FAIL;
+      }
+      if (!("value" in discDesc) || !discDesc.enumerable) {
+        failBox.detail = `${discPath}: discriminant must be an enumerable data property`;
+        return FAIL;
+      }
       const tag = discDesc.value;
-      if (typeof tag !== "string" || !tag.isWellFormed()) return FAIL;
+      if (typeof tag !== "string") {
+        failBox.detail = `${discPath}: expected union discriminant (${describeStringSet(node.variants.keys())}), received ${describeReceivedKind(tag)}`;
+        return FAIL;
+      }
+      if (!tag.isWellFormed()) {
+        failBox.detail = `${discPath}: expected union discriminant (${describeStringSet(node.variants.keys())}), received ill-formed string`;
+        return FAIL;
+      }
       const variantFields = node.variants.get(tag);
-      if (!variantFields) return FAIL;
+      if (!variantFields) {
+        failBox.detail = `${discPath}: expected union discriminant (${describeStringSet(node.variants.keys())}), received string`;
+        return FAIL;
+      }
       const ownNames = Object.getOwnPropertyNames(input);
-      if (ownNames.length !== variantFields.length + 1) return FAIL;
+      for (const [key] of variantFields) {
+        const fieldPath = formatFieldPath(path, key);
+        const desc = Object.getOwnPropertyDescriptor(input, key);
+        if (!desc) {
+          failBox.detail = `${fieldPath}: missing required field`;
+          return FAIL;
+        }
+        if (!("value" in desc) || !desc.enumerable) {
+          failBox.detail = `${fieldPath}: field must be an enumerable data property`;
+          return FAIL;
+        }
+      }
+      if (ownNames.length !== variantFields.length + 1) {
+        failBox.detail = `${path}: unexpected extra field(s) in union variant`;
+        return FAIL;
+      }
       active.add(input);
       try {
         const out: Record<string, unknown> = {};
         defineFrozenProp(out, node.disc, tag);
         for (const [key, fieldNode] of variantFields) {
-          const desc = Object.getOwnPropertyDescriptor(input, key);
-          if (!desc || !("value" in desc) || !desc.enumerable) return FAIL;
-          const v = validateAndFreeze(fieldNode, desc.value, active);
+          const fieldPath = formatFieldPath(path, key);
+          const desc = Object.getOwnPropertyDescriptor(input, key)!;
+          const v = validateAndFreeze(fieldNode, desc.value, fieldPath, active, failBox);
           if (v === FAIL) return FAIL;
           defineFrozenProp(out, key, v);
         }
@@ -340,9 +511,19 @@ function validateAndFreeze(node: ShapeNode, input: unknown, active: WeakSet<obje
       }
     }
     case "refined": {
-      const frozen = validateAndFreeze(node.inner, input, active);
+      const frozen = validateAndFreeze(node.inner, input, path, active, failBox);
       if (frozen === FAIL) return FAIL;
-      return node.pred(frozen) === true ? frozen : FAIL;
+      let predOk = false;
+      try {
+        predOk = node.pred(frozen) === true;
+      } catch {
+        predOk = false;
+      }
+      if (!predOk) {
+        failBox.detail = `${path}: failed refinement predicate`;
+        return FAIL;
+      }
+      return frozen;
     }
   }
 }
@@ -552,6 +733,17 @@ export const Shape = Object.freeze({
       pred: pred as (v: unknown) => boolean,
     });
   },
+
+  // Outer-TS safe validator (forbidden inside *.sound.ts)
+  safeParse<T>(shape: Shape<T>, input: unknown): SafeParseResult<T> {
+    const node = getShapeNode(shape, "Shape.safeParse");
+    const failBox: ValidateFailBox = { detail: "" };
+    const frozen = validateAndFreeze(node, input, "value", new WeakSet(), failBox);
+    if (frozen === FAIL) {
+      return Object.freeze({ ok: false, error: failBox.detail } as const);
+    }
+    return Object.freeze({ ok: true, value: frozen as T } as const);
+  },
 });
 
 function unwrapRefinedNode(node: ShapeNode): ShapeNode {
@@ -614,13 +806,19 @@ export function Secret<const Name extends string, T extends string | bigint | bo
   if (shapeNode.kind !== "str" && shapeNode.kind !== "big" && shapeNode.kind !== "bool") {
     throw new TypeError(`Secret(${name}): secret carrier must be a primitive Shape (str, big, or bool).`);
   }
+  const secretNode: SecretShapeNode = {
+    kind: "secret",
+    name,
+    inner: shapeNode,
+  };
   const secret: SecretBrand<Name, T> = Object.freeze({
     name,
     shape,
     conceal(value: T): SecretValue<Name, T> {
-      const checked = validateAndFreeze(shapeNode, value, new WeakSet());
+      const failBox: ValidateFailBox = { detail: "" };
+      const checked = validateAndFreeze(secretNode, value, "value", new WeakSet(), failBox);
       if (checked === FAIL) {
-        throw new TypeError(`Secret(${name}).conceal: value failed primitive carrier validation.`);
+        throw new TypeError(`Secret(${name}).conceal: ${failBox.detail}`);
       }
       return checked as unknown as SecretValue<Name, T>;
     },
@@ -628,7 +826,7 @@ export function Secret<const Name extends string, T extends string | bigint | bo
       return value as unknown as T;
     },
   });
-  secretVault.set(secret, shapeNode);
+  secretVault.set(secret, secretNode);
   return secret;
 }
 
@@ -733,9 +931,10 @@ export function boundary(
     }
     const validated: unknown[] = new Array(totalArity);
     for (let i = 0; i < nodes.length; i++) {
-      const v = validateAndFreeze(nodes[i]!, args[i], new WeakSet());
+      const failBox: ValidateFailBox = { detail: "" };
+      const v = validateAndFreeze(nodes[i]!, args[i], `arg[${i}]`, new WeakSet(), failBox);
       if (v === FAIL) {
-        throw new TypeError(`SoundTS boundary: argument ${i} failed runtime contract validation.`);
+        throw new TypeError(`SoundTS boundary: ${failBox.detail}`);
       }
       validated[i] = v;
     }
@@ -813,15 +1012,16 @@ async function execEff(
         return { kind: "err", reason: errorReason(err) };
       }
       let validated: unknown;
+      const failBox: ValidateFailBox = { detail: "" };
       try {
-        validated = validateAndFreeze(node.resNode, rawResp, new WeakSet());
+        validated = validateAndFreeze(node.resNode, rawResp, "response", new WeakSet(), failBox);
       } catch (err) {
         return { kind: "err", reason: errorReason(err) };
       }
       if (validated === FAIL) {
         return {
           kind: "err",
-          reason: `SoundTS runtime: capability '${node.name}' returned invalid value.`,
+          reason: `SoundTS runtime: capability '${node.name}' returned invalid value (${failBox.detail}).`,
         };
       }
       if (trace) {
@@ -865,15 +1065,22 @@ async function execEff(
         return { kind: "err", reason: errorReason(err) };
       }
       let validatedHandle: unknown;
+      const failBox: ValidateFailBox = { detail: "" };
       try {
-        validatedHandle = validateAndFreeze(node.res.handleNode, rawHandle, new WeakSet());
+        validatedHandle = validateAndFreeze(
+          node.res.handleNode,
+          rawHandle,
+          "handle",
+          new WeakSet(),
+          failBox,
+        );
       } catch (err) {
         return { kind: "err", reason: errorReason(err) };
       }
       if (validatedHandle === FAIL) {
         return {
           kind: "err",
-          reason: `SoundTS runtime: resource '${node.res.name}' acquired invalid handle.`,
+          reason: `SoundTS runtime: resource '${node.res.name}' acquired invalid handle (${failBox.detail}).`,
         };
       }
       if (trace) {

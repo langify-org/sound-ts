@@ -24,8 +24,13 @@ export type NonEmptyTargets = InferShape<typeof NonEmptyTargetsShape>;
 
 export const CliCommandShape = Shape.union("cmd", {
   help: Shape.record({}),
+  version: Shape.record({}),
   usageError: Shape.record({ message: Shape.str }),
-  check: Shape.record({ format: FormatShape, targets: NonEmptyTargetsShape }),
+  check: Shape.record({
+    format: FormatShape,
+    targets: NonEmptyTargetsShape,
+    dumpIr: Shape.bool,
+  }),
 });
 export type CliCommand = InferShape<typeof CliCommandShape>;
 
@@ -58,7 +63,9 @@ export const IoAckShape = Shape.str;
 // --- Pure Functional Core ---
 
 export const CLI_USAGE_TEXT: string =
-  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json]";
+  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] | --version";
+
+export const CLI_VERSION_JSON: string = '{"version":"0.1.0","schemaVersion":1}';
 
 export const isExitCode = (code: bigint): boolean => code >= 0n && code <= 2n;
 export type ExitCode = Refined<bigint, typeof isExitCode>;
@@ -122,6 +129,7 @@ export type IoMsg = Data<{
 export type KernelReq = Data<{
   rootTarget: string;
   fileGroups: List<TargetFiles>;
+  dumpIr: boolean;
 }>;
 
 export type CliCaps = Data<{
@@ -138,6 +146,9 @@ export const runCli = boundary(
         case "help":
           yield* caps.io({ channel: "stdout", text: CLI_USAGE_TEXT });
           return exitCodeFor("help");
+        case "version":
+          yield* caps.io({ channel: "stdout", text: CLI_VERSION_JSON });
+          return exitCodeFor("ok");
         case "usageError":
           yield* caps.io({ channel: "stderr", text: formatErrorLine(command.message) });
           yield* caps.io({ channel: "stderr", text: CLI_USAGE_TEXT });
@@ -145,7 +156,11 @@ export const runCli = boundary(
         case "check": {
           const fileGroups = yield* Eff.forEach(command.targets, (t) => caps.fs(t));
           const rootTarget = firstTarget(command.targets);
-          const outcome = yield* caps.kernel({ rootTarget, fileGroups });
+          const outcome = yield* caps.kernel({
+            rootTarget,
+            fileGroups,
+            dumpIr: command.dumpIr,
+          });
           switch (command.format) {
             case "json":
               switch (outcome.kind) {
