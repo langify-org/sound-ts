@@ -533,6 +533,18 @@ mutual
                           omega
                         pure (.record (← extractShapeFields fp "Shape.record" props))
                     | other => fail fp "E_SYNTAX" "Shape.record(...) requires an object literal." other.span
+                | "capRecord" =>
+                    let ⟨a', ha'⟩ := unwrapParens a
+                    match hA' : a' with
+                    | .branch "ObjectLiteralExpression" _ [lb, propsNode, rb] => do
+                        guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                          fp "Shape.capRecord(...) requires an object literal." sp
+                        let ⟨props, hp⟩ ← splitCommaList fp true propsNode "Shape.capRecord"
+                        have : sizeOf props < sizeOf argsNode := by
+                          have h1 : sizeOf propsNode < sizeOf a' := by rw [hA']; simp; omega
+                          omega
+                        pure (.capRecord (← extractShapeFields fp "Shape.capRecord" props))
+                    | other => fail fp "E_SYNTAX" "Shape.capRecord(...) requires an object literal." other.span
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | [arg1, arg2] =>
                 have hlt1 : sizeOf arg1 < sizeOf args := by rw [hArgs]; simp; omega
@@ -555,6 +567,14 @@ mutual
                     let innerShape ← extractShape fp arg1
                     let predIdent ← expectIdent fp (unwrapParens arg2).1 "Shape.refined predicate"
                     pure (.refined innerShape predIdent)
+                | "cap" =>
+                    let capName ← expectStringLit fp (unwrapParens arg1).1 "Shape.cap name"
+                    let resShape ← extractShape fp arg2
+                    pure (.cap capName resShape)
+                | "res" =>
+                    let resName ← expectStringLit fp (unwrapParens arg1).1 "Shape.res name"
+                    let handleShape ← extractShape fp arg2
+                    pure (.res resName handleShape)
                 | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
             | _ => fail fp "E_SYNTAX" s!"Unsupported Shape builder 'Shape.{method}(...)'." sp
         | _, _ =>

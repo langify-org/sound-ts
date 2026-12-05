@@ -13,6 +13,10 @@
     "./snapshot": {
       "types": "./dist/snapshot.d.ts",
       "default": "./dist/snapshot.js"
+    },
+    "./outer-imports": {
+      "types": "./dist/outer-imports.d.ts",
+      "default": "./dist/outer-imports.js"
     }
   },
   "bin": {

@@ -30,6 +30,7 @@ export const CliCommandShape = Shape.union("cmd", {
     format: FormatShape,
     targets: NonEmptyTargetsShape,
     dumpIr: Shape.bool,
+    checkOuterImports: Shape.bool,
   }),
 });
 export type CliCommand = InferShape<typeof CliCommandShape>;
@@ -63,7 +64,7 @@ export const IoAckShape = Shape.str;
 // --- Pure Functional Core ---
 
 export const CLI_USAGE_TEXT: string =
-  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] | --version";
+  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] | --version";
 
 export const CLI_VERSION_JSON: string = '{"version":"0.1.0","schemaVersion":1}';
 
@@ -130,6 +131,7 @@ export type KernelReq = Data<{
   rootTarget: string;
   fileGroups: List<TargetFiles>;
   dumpIr: boolean;
+  checkOuterImports: boolean;
 }>;
 
 export type CliCaps = Data<{
@@ -138,8 +140,14 @@ export type CliCaps = Data<{
   io: Capability<"io", IoMsg, string>;
 }>;
 
+export const CliCapsShape = Shape.capRecord({
+  fs: Shape.cap("fs", TargetFilesShape),
+  kernel: Shape.cap("kernel", CliCheckOutcomeShape),
+  io: Shape.cap("io", IoAckShape),
+});
+
 export const runCli = boundary(
-  [CliCommandShape],
+  [CliCommandShape, CliCapsShape],
   (command: CliCommand, caps: CliCaps): Eff<"fs" | "io" | "kernel", ExitCode> =>
     Eff.do(function* () {
       switch (command.cmd) {
@@ -160,6 +168,7 @@ export const runCli = boundary(
             rootTarget,
             fileGroups,
             dumpIr: command.dumpIr,
+            checkOuterImports: command.checkOuterImports,
           });
           switch (command.format) {
             case "json":

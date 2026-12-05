@@ -265,10 +265,12 @@ def exportsToRTy : List (String × ExportSig) → RTy tsPrimSig
 /-- Module surface metadata (exports and declared sound dependencies; completely contract-free
     and erasure-independent). -/
 structure ModSurfaceMeta where
-  modName  : Mod
-  filePath : String
-  exports  : List (String × ExportSig)
-  depNames : List Mod
+  modName         : Mod
+  filePath        : String
+  exports         : List (String × ExportSig)
+  depNames        : List Mod
+  exportedShapes  : List String := []
+  exportedSecrets : List String := []
 
 /-- Project a named export's semantic value out of a module's evaluated export record. -/
 def projectExportSem (target : String) :
@@ -302,6 +304,28 @@ def findBrandMeta (brands : List BrandMeta) (tag : Tag) : Option BrandMeta :=
 
 def ownerOfFromMeta (brands : List BrandMeta) (tag : Tag) : Option Mod :=
   (findBrandMeta brands tag).map (·.owner)
+
+mutual
+  def BaseTy.hasBrandTag (isOwnedBrand : Tag → Bool) : BaseTy → Bool
+    | .str | .big | .bool | .strEnum _ => false
+    | .list _ e                        => e.hasBrandTag isOwnedBrand
+    | .record fs                       => fieldsHaveBrandTag isOwnedBrand fs
+    | .union _ vs                      => variantsHaveBrandTag isOwnedBrand vs
+    | .brand t c                       => isOwnedBrand t || c.hasBrandTag isOwnedBrand
+
+  def fieldsHaveBrandTag (isOwnedBrand : Tag → Bool) : List (String × Bool × BaseTy) → Bool
+    | []                => false
+    | (_, _, b) :: rest => b.hasBrandTag isOwnedBrand || fieldsHaveBrandTag isOwnedBrand rest
+
+  def variantsHaveBrandTag (isOwnedBrand : Tag → Bool) : List (String × List (String × Bool × BaseTy)) → Bool
+    | []              => false
+    | (_, fs) :: rest => fieldsHaveBrandTag isOwnedBrand fs || variantsHaveBrandTag isOwnedBrand rest
+end
+
+/-- Structural predicate checking whether `d` contains any owned `Brand` or `Opaque` tag
+    anywhere inside `opt`, `list`, `record`, or `union` (excluding unowned `Secret` tags). -/
+def DataTy.hasBrandOrOpaque (brands : List BrandMeta) (d : DataTy) : Bool :=
+  d.base.hasBrandTag (fun t => (findBrandMeta brands t).isSome)
 
 /-- Global project 2-bit `BoundaryPolicy`:
     - `Brand`  (`.transparent`, owned): `canIntro` owner-only, `canElim` everywhere.

@@ -127,6 +127,57 @@ inductive ResolvedCapType (pol : BoundaryPolicy) where
   | res       (resName : String) (argRef : RefDataTy pol) (handleRef : RefDataTy pol)
   | capRecord (fields : List (String × ResolvedCapType pol))
 
+inductive ResolvedCapShape (pol : BoundaryPolicy) where
+  | cap       (capName : String) (resRef : RefDataTy pol)
+  | res       (resName : String) (handleRef : RefDataTy pol)
+  | capRecord (fields : List (String × ResolvedCapShape pol))
+
+structure CapShapeInfo (pol : BoundaryPolicy) where
+  shape     : ResolvedCapShape pol
+  isRuntime : Bool := true
+
+mutual
+  def ResolvedCapShape.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
+      ResolvedCapShape pol → ResolvedCapShape pol
+    | .cap n r      => .cap n (r.pinSelf modIdx)
+    | .res n h      => .res n (h.pinSelf modIdx)
+    | .capRecord fs => .capRecord (pinCapShapeFields modIdx fs)
+
+  private def pinCapShapeFields {pol : BoundaryPolicy} (modIdx : Nat) :
+      List (String × ResolvedCapShape pol) → List (String × ResolvedCapShape pol)
+    | []           => []
+    | (k, c) :: tl => (k, c.pinSelf modIdx) :: pinCapShapeFields modIdx tl
+end
+
+mutual
+  def ResolvedCapShape.hasRefs {pol : BoundaryPolicy} : ResolvedCapShape pol → Bool
+    | .cap _ r      => r.hasRefs
+    | .res _ h      => h.hasRefs
+    | .capRecord fs => capShapeFieldsHasRefs fs
+
+  private def capShapeFieldsHasRefs {pol : BoundaryPolicy} :
+      List (String × ResolvedCapShape pol) → Bool
+    | []           => false
+    | (_, c) :: tl => c.hasRefs || capShapeFieldsHasRefs tl
+end
+
+mutual
+  def ResolvedCapShape.predMods {pol : BoundaryPolicy} : ResolvedCapShape pol → List Mod
+    | .cap _ r      => r.predMods
+    | .res _ h      => h.predMods
+    | .capRecord fs => capShapeFieldsPredMods fs
+
+  private def capShapeFieldsPredMods {pol : BoundaryPolicy} :
+      List (String × ResolvedCapShape pol) → List Mod
+    | []           => []
+    | (_, c) :: tl => c.predMods ++ capShapeFieldsPredMods tl
+end
+
+def isCapRawShape (capShapeNames : List String) : RawShape → Bool
+  | .cap _ _ | .res _ _ | .capRecord _ => true
+  | .ref name => capShapeNames.contains name
+  | _ => false
+
 mutual
   def ResolvedCapType.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
       ResolvedCapType pol → ResolvedCapType pol
@@ -188,6 +239,7 @@ structure TypeResCtx (pol : BoundaryPolicy) where
   typeEnv         : List (String × RefDataTy pol)
   varEnv          : List (String × List (String × RefVariantFieldTy pol))
   shapeScope      : List (String × ShapeInfo pol) := []
+  capShapeScope   : List (String × CapShapeInfo pol) := []
   capTypeEnv      : List (String × ResolvedCapType pol) := []
   predRes?        : Option (PredResolver pol) := none
   pass1Names      : List String := []
@@ -205,6 +257,7 @@ structure ElabEnv (brands : List BrandMeta) where
   refTypeEnv      : List (String × RefDataTy (projectPol brands))
   refVarEnv       : List (String × List (String × RefVariantFieldTy (projectPol brands)))
   shapeScope      : List (String × ShapeInfo (projectPol brands))
+  capShapeScope   : List (String × CapShapeInfo (projectPol brands)) := []
   capTypeEnv      : List (String × ResolvedCapType (projectPol brands)) := []
   predScope       : List (String × PredScopeEntry (projectPol brands))
   invalidPredInfo : List (String × String)
@@ -220,7 +273,9 @@ structure ElabEnv (brands : List BrandMeta) where
   inPredFn        : Bool := false
 
 def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
-  (lookupAssoc env.tagScope name).isSome || (lookupAssoc env.shapeScope name).isSome
+  (lookupAssoc env.tagScope name).isSome ||
+  (lookupAssoc env.shapeScope name).isSome ||
+  (lookupAssoc env.capShapeScope name).isSome
 
 def ElabEnv.predResolver {brands : List BrandMeta} (env : ElabEnv brands) :
     PredResolver (projectPol brands) :=
@@ -232,6 +287,7 @@ def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     typeEnv         := env.refTypeEnv
     varEnv          := env.refVarEnv
     shapeScope      := env.shapeScope
+    capShapeScope   := env.capShapeScope
     capTypeEnv      := env.capTypeEnv
     predRes?        := some env.predResolver
     pass1Names      := env.pass1TypeNames
@@ -520,7 +576,10 @@ mutual
         match lookupAssoc tctx.shapeScope shapeName with
         | some si => pure si.ty
         | none =>
-            if tctx.pass1ShapeNames.contains shapeName then
+            if (lookupAssoc tctx.capShapeScope shapeName).isSome then
+              elabFail fp "E_UNSUPPORTED_SHAPE"
+                s!"Capability/resource shape '{shapeName}' cannot be used in InferShape<typeof {shapeName}>." sp
+            else if tctx.pass1ShapeNames.contains shapeName then
               elabFail fp "E_SHAPE_CYCLE"
                 s!"Shape '{shapeName}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
             else
@@ -679,13 +738,14 @@ mutual
 end
 
 mutual
-  /-- Unified `RawShape` resolver:
+  /-- Unified `RawShape` resolver (data Shapes only; strictly rejects `Shape.cap`/`Shape.res`/`Shape.capRecord`):
       - `.eraseRefined` (Pass 1 `shapeDecl` / `Brand` / `Opaque`): erases `Shape.refined` while tracking `hasRefined` / `topRefined`.
       - `.forbidRefined reason` (`Secret`): rejects `Shape.refined` (both inline and via named `Shape` constants).
       - `.attachRefined pr` (Pass 2 `shapeDecl` / `Brand` / `Opaque` / `boundary`): attaches runtime predicates. -/
   def resolveRawShape {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
       (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
       (allShapeNames : List String)
       (mode : ShapePredMode pol) (sp : Span) :
       RawShape → ElabM (ShapeInfo pol)
@@ -693,6 +753,9 @@ mutual
     | .prim "bigint"  => pure { ty := RefDataTy.plain (.plain .big) }
     | .prim "boolean" => pure { ty := RefDataTy.plain (.plain .bool) }
     | .prim other     => elabFail fp "E_UNSUPPORTED_SHAPE" s!"Unsupported Shape '{other}' in v0.1." sp
+    | .cap _ _ | .res _ _ | .capRecord _ =>
+        elabFail fp "E_UNSUPPORTED_SHAPE"
+          "Capability/resource shape ('Shape.cap' / 'Shape.res' / 'Shape.capRecord') cannot appear inside data Shapes, Brand, Opaque, or Secret." sp
     | .ref name =>
         match lookupAssoc shapeScope name with
         | some si =>
@@ -706,7 +769,10 @@ mutual
                   else pure { si with isRuntime := true }
               | _ => pure { si with isRuntime := true }
         | none =>
-            if allShapeNames.contains name then
+            if (lookupAssoc capShapeScope name).isSome then
+              elabFail fp "E_UNSUPPORTED_SHAPE"
+                s!"Capability/resource shape '{name}' cannot appear inside data Shapes, Brand, Opaque, or Secret." sp
+            else if allShapeNames.contains name then
               elabFail fp "E_SHAPE_CYCLE"
                 s!"Shape '{name}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
             else
@@ -719,14 +785,14 @@ mutual
           elabFail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate string literal in Shape.enum." sp
         pure { ty := RefDataTy.plain (.plain (.strEnum (sortStrings lits))) }
     | .opt inner => do
-        let res ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp inner
+        let res ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp inner
         match res.ty with
         | ⟨⟨true, _⟩, _⟩ =>
             elabFail fp "E_NESTED_OPTIONAL" "Nested 'Shape.opt(Shape.opt(...))' is not allowed." sp
         | ⟨⟨false, b⟩, ⟨rb, _⟩⟩ =>
             pure { ty := ⟨.optional b, ⟨rb, []⟩⟩, hasRefined := res.hasRefined, topRefined := false }
     | .list elem => do
-        let elemRes ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp elem
+        let elemRes ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp elem
         pure {
           ty := ⟨.plain (.list elemRes.ty.erased.opt elemRes.ty.erased.base),
                  ⟨.list elemRes.ty.erased.opt elemRes.ty.base elemRes.ty.optRefs [], []⟩⟩
@@ -742,7 +808,7 @@ mutual
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in Shape.record." sp
-        let (resolved, anyRef) ← resolveRawShapeFields fp tagScope shapeScope allShapeNames mode sp fs
+        let (resolved, anyRef) ← resolveRawShapeFields fp tagScope shapeScope capShapeScope allShapeNames mode sp fs
         let ⟨rfs, rrfs⟩ := listToRefFields (sortFields resolved)
         pure { ty := ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩, hasRefined := anyRef, topRefined := false }
     | .union disc rawVs => do
@@ -753,7 +819,7 @@ mutual
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.union requires at least 2 variants." sp
         if hasDuplicateNames (rawVs.map (·.1)) then
           elabFail fp "E_DUPLICATE_VARIANT_TAG" "Duplicate variant tag in Shape.union." sp
-        let (resolved, anyRef) ← resolveRawShapeVariants fp tagScope shapeScope allShapeNames mode disc sp rawVs
+        let (resolved, anyRef) ← resolveRawShapeVariants fp tagScope shapeScope capShapeScope allShapeNames mode disc sp rawVs
         let ⟨vs, rvs⟩ := listToRefVariants (sortFields resolved)
         pure { ty := ⟨.plain (.union disc vs), ⟨.union disc rvs [], []⟩⟩, hasRefined := anyRef, topRefined := false }
     | .refined inner predName =>
@@ -761,10 +827,10 @@ mutual
         | .forbidRefined reason =>
             elabFail fp "E_INVALID_SECRET_CARRIER" reason sp
         | .eraseRefined => do
-            let innerRes ← resolveRawShape fp tagScope shapeScope allShapeNames .eraseRefined sp inner
+            let innerRes ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames .eraseRefined sp inner
             pure { ty := innerRes.ty, hasRefined := true, topRefined := true }
         | .attachRefined pr => do
-            let innerRes ← resolveRawShape fp tagScope shapeScope allShapeNames (.attachRefined pr) sp inner
+            let innerRes ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames (.attachRefined pr) sp inner
             match lookupAssoc pr.predScope predName with
             | none => refPredCheckError fp predName pr.invalidPredInfo sp
             | some entry =>
@@ -780,19 +846,21 @@ mutual
   def resolveRawShapeFields {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
       (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
       (allShapeNames : List String)
       (mode : ShapePredMode pol) (sp : Span) :
       List (String × RawShape) → ElabM (List (String × RefDataTy pol) × Bool)
     | [] => pure ([], false)
     | (k, s) :: rest => do
         checkValidFieldName fp k sp
-        let si ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp s
-        let (rs, restRef) ← resolveRawShapeFields fp tagScope shapeScope allShapeNames mode sp rest
+        let si ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp s
+        let (rs, restRef) ← resolveRawShapeFields fp tagScope shapeScope capShapeScope allShapeNames mode sp rest
         pure ((k, si.ty) :: rs, si.hasRefined || restRef)
 
   def resolveRawShapeVariants {pol : BoundaryPolicy} (fp : String)
       (tagScope : List (String × TagInfo))
       (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
       (allShapeNames : List String)
       (mode : ShapePredMode pol)
       (disc : String) (sp : Span) :
@@ -801,7 +869,7 @@ mutual
     | [] => pure ([], false)
     | (tag, vShape) :: rest => do
         checkValidFieldName fp tag sp
-        let si ← resolveRawShape fp tagScope shapeScope allShapeNames mode sp vShape
+        let si ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp vShape
         if si.topRefined then
           elabFail fp "E_UNSUPPORTED_SHAPE"
             s!"Shape.union variant '{tag}' must be a plain Shape.record(...) (not top-level Shape.refined)." sp
@@ -810,11 +878,73 @@ mutual
             if (fs.map (·.1)).contains disc then
               elabFail fp "E_DUPLICATE_FIELD"
                 s!"Shape.union variant '{tag}' payload cannot shadow discriminant field '{disc}'." sp
-            let (rs, restRef) ← resolveRawShapeVariants fp tagScope shapeScope allShapeNames mode disc sp rest
+            let (rs, restRef) ← resolveRawShapeVariants fp tagScope shapeScope capShapeScope allShapeNames mode disc sp rest
             pure ((tag, ⟨fs, rfs⟩) :: rs, si.hasRefined || restRef)
         | _ =>
             elabFail fp "E_UNSUPPORTED_SHAPE"
               s!"Shape.union variant '{tag}' must be a Shape.record(...)." sp
+end
+
+mutual
+  /-- Capability/resource `RawShape` resolver (`Shape.cap`, `Shape.res`, `Shape.capRecord`, or named cap shape ref). -/
+  def resolveRawCapShape {pol : BoundaryPolicy} (fp : String)
+      (tagScope : List (String × TagInfo))
+      (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol) (sp : Span) :
+      RawShape → ElabM (CapShapeInfo pol)
+    | .cap capName resRaw => do
+        if capName.isEmpty then
+          elabFail fp "E_INVALID_CAP_NAME" "Shape.cap name must be a non-empty string literal." sp
+        let resInfo ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp resRaw
+        pure { shape := .cap capName resInfo.ty }
+    | .res resName handleRaw => do
+        if resName.isEmpty then
+          elabFail fp "E_INVALID_CAP_NAME" "Shape.res name must be a non-empty string literal." sp
+        let handleInfo ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp handleRaw
+        pure { shape := .res resName handleInfo.ty }
+    | .capRecord fs => do
+        if fs.isEmpty then
+          elabFail fp "E_UNSUPPORTED_SHAPE" "Shape.capRecord cannot be empty." sp
+        if hasDuplicateNames (fs.map (·.1)) then
+          elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in Shape.capRecord." sp
+        let resolved ← resolveRawCapShapeFields fp tagScope shapeScope capShapeScope allShapeNames mode sp fs
+        pure { shape := .capRecord (sortFields resolved) }
+    | .ref name =>
+        match lookupAssoc capShapeScope name with
+        | some csi =>
+            if !csi.isRuntime then
+              elabFail fp "E_UNKNOWN_SHAPE"
+                s!"Capability/resource Shape '{name}' was imported with 'import type' and cannot be used at runtime (use a value import)." sp
+            else pure { csi with isRuntime := true }
+        | none =>
+            if (lookupAssoc shapeScope name).isSome then
+              elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+                s!"Data Shape '{name}' cannot be used for a capability/resource parameter; use Shape.cap / Shape.res / Shape.capRecord." sp
+            else if allShapeNames.contains name then
+              elabFail fp "E_SHAPE_CYCLE"
+                s!"Shape '{name}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
+            else
+              elabFail fp "E_UNKNOWN_SHAPE"
+                s!"Unknown runtime capability/resource Shape '{name}' (must be declared earlier or value-imported)." sp
+    | _ =>
+        elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+          "Expected a capability/resource Shape ('Shape.cap', 'Shape.res', or 'Shape.capRecord')." sp
+
+  def resolveRawCapShapeFields {pol : BoundaryPolicy} (fp : String)
+      (tagScope : List (String × TagInfo))
+      (shapeScope : List (String × ShapeInfo pol))
+      (capShapeScope : List (String × CapShapeInfo pol))
+      (allShapeNames : List String)
+      (mode : ShapePredMode pol) (sp : Span) :
+      List (String × RawShape) → ElabM (List (String × ResolvedCapShape pol))
+    | [] => pure []
+    | (k, s) :: rest => do
+        checkValidFieldName fp k sp
+        let csi ← resolveRawCapShape fp tagScope shapeScope capShapeScope allShapeNames mode sp s
+        let rs ← resolveRawCapShapeFields fp tagScope shapeScope capShapeScope allShapeNames mode sp rest
+        pure ((k, csi.shape) :: rs)
 end
 
 /-! ## 4. Parameter & Refinement Metadata Utilities -/
@@ -891,7 +1021,7 @@ def resolveRefParams {brands : List BrandMeta} (env : ElabEnv brands)
       let tctx := env.typeResCtx
       let τ ← match isBoundary, p.shape?, p.ty? with
         | true, some rawShape, optTy => do
-            let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
+            let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
               (.attachRefined env.predResolver) sp rawShape
             let shapeRef := shapeInfo.ty
             if let some rawAnn := optTy then
@@ -1060,8 +1190,47 @@ mutual
     | _, _ => false
 end
 
-def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
-    (isBoundary : Bool) (sp : Span) :
+mutual
+  def checkBoundaryCapShapeMatch {pol : BoundaryPolicy} (fp pName : String) (sp : Span) :
+      ResolvedCapShape pol → ResolvedCapType pol → ElabM Unit
+    | .cap sName sResRef, .cap tName _ tResRef => do
+        if sName != tName then
+          elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+            s!"Boundary capability parameter '{pName}': Shape.cap name '{sName}' does not match Capability<\"{tName}\", ...>." sp
+        checkBoundaryRefMatch fp s!"{pName} (capability '{tName}' response)" sp sResRef tResRef
+    | .res sName sHandleRef, .res tName _ tHandleRef => do
+        if sName != tName then
+          elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+            s!"Boundary resource parameter '{pName}': Shape.res name '{sName}' does not match Resource<\"{tName}\", ...>." sp
+        checkBoundaryRefMatch fp s!"{pName} (resource '{tName}' handle)" sp sHandleRef tHandleRef
+    | .capRecord sFs, .capRecord tFs =>
+        checkBoundaryCapRecordFieldsMatch fp pName sp sFs tFs
+    | .cap sName _, .res tName _ _ =>
+        elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+          s!"Boundary parameter '{pName}': expected Shape.res(\"{tName}\", ...) for Resource, got Shape.cap(\"{sName}\", ...)." sp
+    | .res sName _, .cap tName _ _ =>
+        elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+          s!"Boundary parameter '{pName}': expected Shape.cap(\"{tName}\", ...) for Capability, got Shape.res(\"{sName}\", ...)." sp
+    | _, _ =>
+        elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+          s!"Boundary capability/resource parameter '{pName}' Shape kind does not match parameter type." sp
+
+  private def checkBoundaryCapRecordFieldsMatch {pol : BoundaryPolicy} (fp pName : String) (sp : Span) :
+      List (String × ResolvedCapShape pol) → List (String × ResolvedCapType pol) → ElabM Unit
+    | [], [] => pure ()
+    | (sk, sc) :: sRest, (tk, tc) :: tRest => do
+        if sk != tk then
+          elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+            s!"Boundary capability record '{pName}' fields do not match Shape.capRecord (mismatch at '{sk}' vs '{tk}')." sp
+        checkBoundaryCapShapeMatch fp s!"{pName}.{sk}" sp sc tc
+        checkBoundaryCapRecordFieldsMatch fp pName sp sRest tRest
+    | _, _ =>
+        elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
+          s!"Boundary capability record '{pName}' field count does not match Shape.capRecord." sp
+end
+
+private def resolveEffParamsAux {brands : List BrandMeta} (env : ElabEnv brands)
+    (isBoundary seenCap : Bool) (sp : Span) :
     List RawParam →
     ElabM (List (String × RefDataTy (projectPol brands)) ×
            List (String × ResolvedCapType (projectPol brands)))
@@ -1069,45 +1238,68 @@ def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
   | p :: rest => do
       let tctx := env.typeResCtx
       let capNames := env.capTypeEnv.map (·.1)
-      let (restData, restCaps) ← resolveEffParams env isBoundary sp rest
+      let capShapeNames := env.capShapeScope.map (·.1)
       if isBoundary then
         match p.shape? with
-        | some rawShape =>
-            if let some rawAnn := p.ty? then
-              if isCapRawType capNames rawAnn then
-                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
-                  s!"Capability/resource parameter '{p.name}' cannot have a runtime Shape in boundary(...)." sp
-            if let some rawRhs := p.rhsTy? then
-              if isCapRawType capNames rawRhs then
-                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
-                  s!"Capability/resource parameter '{p.name}' cannot have a runtime Shape in boundary(...)." sp
-            let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
-              (.attachRefined env.predResolver) sp rawShape
-            let shapeRef := shapeInfo.ty
-            if let some rawAnn := p.ty? then
-              let annRef ← resolveRawType env.fp tctx sp rawAnn
-              checkBoundaryRefMatch env.fp p.name sp shapeRef annRef
-            if let some rawRhs := p.rhsTy? then
-              let rhsRef ← resolveRawType env.fp tctx sp rawRhs
-              checkBoundaryRefMatch env.fp p.name sp shapeRef rhsRef
-            pure ((p.name, shapeRef) :: restData, restCaps)
         | none =>
-            let some rawTy := p.ty?
-              | elabFail env.fp "E_SYNTAX"
-                  s!"Boundary effectful parameter '{p.name}' without a Shape must be an explicitly typed Capability/Resource parameter." sp
-            if !isCapRawType capNames rawTy then
-              elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
-                s!"Boundary effectful data parameter '{p.name}' requires a matching Shape in boundary([shapes...], ...); all data parameters must precede capability parameters." sp
-            let capTy ← resolveCapType env.fp tctx sp rawTy
-            if let some rawRhs := p.rhsTy? then
-              if !isCapRawType capNames rawRhs then
+            match p.ty? with
+            | some rawTy =>
+                if isCapRawType capNames rawTy then
+                  elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                    s!"Boundary effectful capability/resource parameter '{p.name}' requires a matching Shape.cap / Shape.res / Shape.capRecord descriptor in boundary([shapes...], ...)." sp
+                else
+                  elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                    s!"Boundary effectful data parameter '{p.name}' requires a matching Shape in boundary([shapes...], ...); all data parameters must precede capability parameters." sp
+            | none =>
+                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                  s!"Boundary effectful parameter '{p.name}' requires a matching Shape in boundary([shapes...], ...)." sp
+        | some rawShape =>
+            let annIsCap := match p.ty? with | some t => isCapRawType capNames t | none => false
+            let rhsIsCap := match p.rhsTy? with | some t => isCapRawType capNames t | none => false
+            let shapeIsCap := isCapRawShape capShapeNames rawShape
+            if annIsCap || rhsIsCap then
+              let some rawTy := p.ty?
+                | elabFail env.fp "E_SYNTAX"
+                    s!"Boundary capability/resource parameter '{p.name}' requires an explicit Capability/Resource type annotation." sp
+              if !isCapRawType capNames rawTy then
                 elabFail env.fp "E_TYPE_MISMATCH"
                   s!"Arrow parameter '{p.name}' must match capability/resource type." sp
-              let rhsCap ← resolveCapType env.fp tctx sp rawRhs
-              if !capTy.equiv rhsCap then
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"Arrow capability parameter '{p.name}' does not match function type." sp
-            pure (restData, (p.name, capTy) :: restCaps)
+              let capShapeInfo ← resolveRawCapShape env.fp env.tagScope env.shapeScope env.capShapeScope
+                env.pass1ShapeNames (.attachRefined env.predResolver) sp rawShape
+              let capTy ← resolveCapType env.fp tctx sp rawTy
+              if let some rawRhs := p.rhsTy? then
+                if !isCapRawType capNames rawRhs then
+                  elabFail env.fp "E_TYPE_MISMATCH"
+                    s!"Arrow parameter '{p.name}' must match capability/resource type." sp
+                let rhsCap ← resolveCapType env.fp tctx sp rawRhs
+                if !capTy.equiv rhsCap then
+                  elabFail env.fp "E_TYPE_MISMATCH"
+                    s!"Arrow capability parameter '{p.name}' does not match function type." sp
+              checkBoundaryCapShapeMatch env.fp p.name sp capShapeInfo.shape capTy
+              let (restData, restCaps) ← resolveEffParamsAux env true true sp rest
+              pure (restData, (p.name, capTy) :: restCaps)
+            else if shapeIsCap then
+              if p.ty?.isNone then
+                elabFail env.fp "E_SYNTAX"
+                  s!"Boundary capability/resource parameter '{p.name}' with Shape.cap/Shape.res/Shape.capRecord requires an explicit Capability/Resource type annotation." sp
+              else
+                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                  s!"Boundary parameter '{p.name}' has a capability/resource Shape but a non-capability type annotation." sp
+            else
+              if seenCap then
+                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                  s!"Boundary effectful data parameter '{p.name}' must precede capability/resource parameters." sp
+              let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope
+                env.pass1ShapeNames (.attachRefined env.predResolver) sp rawShape
+              let shapeRef := shapeInfo.ty
+              if let some rawAnn := p.ty? then
+                let annRef ← resolveRawType env.fp tctx sp rawAnn
+                checkBoundaryRefMatch env.fp p.name sp shapeRef annRef
+              if let some rawRhs := p.rhsTy? then
+                let rhsRef ← resolveRawType env.fp tctx sp rawRhs
+                checkBoundaryRefMatch env.fp p.name sp shapeRef rhsRef
+              let (restData, restCaps) ← resolveEffParamsAux env true false sp rest
+              pure ((p.name, shapeRef) :: restData, restCaps)
       else
         let some rawTy := p.ty?
           | elabFail env.fp "E_SYNTAX" s!"Parameter '{p.name}' requires an explicit type annotation." sp
@@ -1121,6 +1313,7 @@ def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
             if !capTy.equiv rhsCap then
               elabFail env.fp "E_TYPE_MISMATCH"
                 s!"Arrow capability parameter '{p.name}' does not match function type." sp
+          let (restData, restCaps) ← resolveEffParamsAux env false true sp rest
           pure (restData, (p.name, capTy) :: restCaps)
         else
           let dataTy ← resolveRawType env.fp tctx sp rawTy
@@ -1129,6 +1322,13 @@ def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
             if !refDataEq dataTy rhsRef then
               elabFail env.fp "E_TYPE_MISMATCH"
                 s!"Arrow parameter '{p.name}' annotation does not match function type." sp
+          let (restData, restCaps) ← resolveEffParamsAux env false seenCap sp rest
           pure ((p.name, dataTy) :: restData, restCaps)
+
+def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
+    (isBoundary : Bool) (sp : Span) (params : List RawParam) :
+    ElabM (List (String × RefDataTy (projectPol brands)) ×
+           List (String × ResolvedCapType (projectPol brands))) :=
+  resolveEffParamsAux env isBoundary false sp params
 
 end SoundTs

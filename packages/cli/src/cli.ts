@@ -13,6 +13,7 @@ import { Eff } from "sound-ts";
 import {
   CLI_USAGE_TEXT,
   CLI_VERSION_JSON,
+  CliCapsShape,
   CliCheckOutcomeShape,
   CliCommandShape,
   CliDiagnosticShape,
@@ -21,14 +22,6 @@ import {
   IoChannelShape,
   NonEmptyTargetsShape,
   TargetFilesShape,
-  exitCodeEns,
-  exitCodeFor,
-  firstTarget,
-  formatDiagnostic,
-  formatDiagnostics,
-  formatErrorLine,
-  isExitCode,
-  isNonEmptyTargets,
   runCli,
   type CliCaps,
   type CliCheckOutcome,
@@ -43,6 +36,7 @@ import {
   type OutputFormat,
   type TargetFiles,
 } from "./cli.sound.ts";
+import { checkOuterImports } from "./outer-imports.ts";
 import {
   snapshotFiles,
   snapshotSource,
@@ -56,6 +50,7 @@ import {
 export {
   CLI_USAGE_TEXT,
   CLI_VERSION_JSON,
+  CliCapsShape,
   CliCheckOutcomeShape,
   CliCommandShape,
   CliDiagnosticShape,
@@ -64,14 +59,7 @@ export {
   IoChannelShape,
   NonEmptyTargetsShape,
   TargetFilesShape,
-  exitCodeEns,
-  exitCodeFor,
-  firstTarget,
-  formatDiagnostic,
-  formatDiagnostics,
-  formatErrorLine,
-  isExitCode,
-  isNonEmptyTargets,
+  checkOuterImports,
   runCli,
 };
 export type {
@@ -157,11 +145,16 @@ export interface OblReport {
   readonly abstractDetail?: string;
 }
 
+export type ExportKind = "boundary" | "internal" | "value";
+
 export interface ModuleManifest {
   readonly modName: string;
   readonly filePath: string;
   readonly deps: readonly string[];
   readonly exports: readonly (readonly [string, string])[];
+  readonly exportKinds: Readonly<Record<string, ExportKind>>;
+  readonly shapes: readonly string[];
+  readonly exportedSecrets?: readonly string[];
   readonly brands: readonly BrandManifest[];
   readonly secrets: readonly string[];
   readonly wrapGates: readonly WrapGateManifest[];
@@ -495,7 +488,8 @@ export function checkSources(
 export const CLI_COMMANDS = {
   check: {
     summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
-    usage: "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir]",
+    usage:
+      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports]",
   },
   help: {
     summary: "Show CLI usage information",
@@ -516,6 +510,7 @@ export const CLI_OPTIONS = {
   version: { type: "boolean", short: "V", default: false },
   json: { type: "boolean", default: false },
   "dump-ir": { type: "boolean", default: false },
+  "check-outer-imports": { type: "boolean", default: false },
   format: { type: "string", short: "f" },
 } as const;
 
@@ -552,7 +547,12 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   }
 
   if (positionals.length === 0) {
-    if (values.json || values["dump-ir"] || values.format !== undefined) {
+    if (
+      values.json ||
+      values["dump-ir"] ||
+      values["check-outer-imports"] ||
+      values.format !== undefined
+    ) {
       return {
         cmd: "usageError",
         message: "Missing subcommand. Expected one of: check, help, version.",
@@ -599,7 +599,13 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     };
   }
 
-  return { cmd: "check", format, targets, dumpIr: values["dump-ir"] };
+  return {
+    cmd: "check",
+    format,
+    targets,
+    dumpIr: values["dump-ir"],
+    checkOuterImports: values["check-outer-imports"],
+  };
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
@@ -615,9 +621,26 @@ export async function main(argv: readonly string[]): Promise<number> {
       const res = runKernelCheck(snapshotProjectFromFiles(rootDir, files), {
         dumpIr: req.dumpIr,
       });
-      const jsonReport = JSON.stringify(res, null, 2);
       if (res.ok) {
-        return { kind: "ok", manifest: res.manifest, jsonReport };
+        if (req.checkOuterImports) {
+          const outerDiags = checkOuterImports(rootDir, res.modules);
+          if (outerDiags.length > 0) {
+            const failedReport = { ...res, ok: false as const, diagnostics: outerDiags };
+            const diagnostics: CliDiagnostic[] = outerDiags.map((d) => ({
+              filePath: d.filePath,
+              lineCol: `${d.span.line}:${d.span.col}`,
+              code: d.code,
+              message: d.message,
+            }));
+            return {
+              kind: "fail",
+              error: undefined,
+              diagnostics,
+              jsonReport: JSON.stringify(failedReport, null, 2),
+            };
+          }
+        }
+        return { kind: "ok", manifest: res.manifest, jsonReport: JSON.stringify(res, null, 2) };
       }
       const diagnostics: CliDiagnostic[] = (res.diagnostics ?? []).map((d) => ({
         filePath: d.filePath,
@@ -629,7 +652,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         kind: "fail",
         error: res.error,
         diagnostics,
-        jsonReport,
+        jsonReport: JSON.stringify(res, null, 2),
       };
     }),
     io: Eff.capability("io", IoAckShape, (msg) => {

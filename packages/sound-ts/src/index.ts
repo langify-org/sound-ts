@@ -33,6 +33,9 @@ declare const BRAND_TAG: unique symbol;
 declare const OPAQUE_BRAND: unique symbol;
 declare const SECRET_BRAND: unique symbol;
 declare const SHAPE_TAG: unique symbol;
+declare const CAP_SHAPE_TAG: unique symbol;
+declare const RES_SHAPE_TAG: unique symbol;
+declare const CAP_RECORD_SHAPE_TAG: unique symbol;
 declare const EFF_CAP: unique symbol;
 declare const EFF_VAL: unique symbol;
 declare const RES_NAME: unique symbol;
@@ -69,6 +72,25 @@ export type SecretValue<Name extends string, T extends string | bigint | boolean
 export interface Shape<out T> {
   readonly [SHAPE_TAG]: T;
 }
+
+export interface CapShape<out Name extends string, out Res> {
+  readonly [CAP_SHAPE_TAG]: { readonly name: Name; readonly res: Res };
+}
+
+export interface ResShape<out Name extends string, out Handle> {
+  readonly [RES_SHAPE_TAG]: { readonly name: Name; readonly handle: Handle };
+}
+
+export type CapSlotShape =
+  | CapShape<string, any>
+  | ResShape<string, any>
+  | CapRecordShape<any>;
+
+export interface CapRecordShape<out Fields extends Record<string, CapSlotShape>> {
+  readonly [CAP_RECORD_SHAPE_TAG]: Fields;
+}
+
+export type BoundaryShape = Shape<any> | CapSlotShape;
 
 export type SafeParseResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -201,6 +223,11 @@ type ShapeNode =
 
 type SecretShapeNode = Extract<ShapeNode, { readonly kind: "secret" }>;
 
+type CapShapeNode =
+  | { readonly kind: "cap"; readonly name: string; readonly resNode: ShapeNode }
+  | { readonly kind: "res"; readonly name: string; readonly handleNode: ShapeNode }
+  | { readonly kind: "capRecord"; readonly fields: readonly (readonly [string, CapShapeNode])[] };
+
 interface CapMeta {
   readonly name: string;
   readonly resNode: ShapeNode;
@@ -239,6 +266,7 @@ type EffNode =
     };
 
 const shapeVault = new WeakMap<object, ShapeNode>();
+const capShapeVault = new WeakMap<object, CapShapeNode>();
 const secretVault = new WeakMap<object, SecretShapeNode>();
 const capVault = new WeakMap<Function, CapMeta>();
 const resVault = new WeakMap<object, ResNode>();
@@ -281,6 +309,86 @@ function getShapeNode(s: unknown, context: string): ShapeNode {
   const node = shapeVault.get(s);
   if (!node) throw new TypeError(`${context}: unrecognized Shape descriptor.`);
   return node;
+}
+
+function registerCapShape<T extends object>(node: CapShapeNode): T {
+  const handle = Object.freeze({}) as T;
+  capShapeVault.set(handle, node);
+  return handle;
+}
+
+function getCapShapeNode(s: unknown, context: string): CapShapeNode {
+  if (typeof s !== "object" || s === null) {
+    throw new TypeError(`${context}: expected a SoundTS CapShape, ResShape, or CapRecordShape.`);
+  }
+  const node = capShapeVault.get(s);
+  if (!node) throw new TypeError(`${context}: unrecognized capability/resource Shape descriptor.`);
+  return node;
+}
+
+function recordFieldsEqual(
+  a: readonly (readonly [string, ShapeNode])[],
+  b: readonly (readonly [string, ShapeNode])[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const mapB = new Map<string, ShapeNode>();
+  for (const [k, v] of b) {
+    mapB.set(k, v);
+  }
+  if (mapB.size !== a.length) return false;
+  for (const [k, va] of a) {
+    const vb = mapB.get(k);
+    if (!vb || !shapeNodesEqual(va, vb)) return false;
+  }
+  return true;
+}
+
+function shapeNodesEqual(a: ShapeNode, b: ShapeNode): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "str":
+    case "big":
+    case "bool":
+      return true;
+    case "enum": {
+      const bEnum = b as Extract<ShapeNode, { readonly kind: "enum" }>;
+      if (a.lits.size !== bEnum.lits.size) return false;
+      for (const lit of a.lits) {
+        if (!bEnum.lits.has(lit)) return false;
+      }
+      return true;
+    }
+    case "opt": {
+      const bOpt = b as Extract<ShapeNode, { readonly kind: "opt" }>;
+      return shapeNodesEqual(a.inner, bOpt.inner);
+    }
+    case "list": {
+      const bList = b as Extract<ShapeNode, { readonly kind: "list" }>;
+      return shapeNodesEqual(a.elem, bList.elem);
+    }
+    case "record": {
+      const bRec = b as Extract<ShapeNode, { readonly kind: "record" }>;
+      return recordFieldsEqual(a.fields, bRec.fields);
+    }
+    case "union": {
+      const bUnion = b as Extract<ShapeNode, { readonly kind: "union" }>;
+      if (a.disc !== bUnion.disc || a.variants.size !== bUnion.variants.size) return false;
+      for (const [tag, aFields] of a.variants) {
+        const bFields = bUnion.variants.get(tag);
+        if (!bFields || !recordFieldsEqual(aFields, bFields)) return false;
+      }
+      return true;
+    }
+    case "secret": {
+      const bSec = b as Extract<ShapeNode, { readonly kind: "secret" }>;
+      return a.name === bSec.name && shapeNodesEqual(a.inner, bSec.inner);
+    }
+    case "refined": {
+      const bRef = b as Extract<ShapeNode, { readonly kind: "refined" }>;
+      return a.pred === bRef.pred && shapeNodesEqual(a.inner, bRef.inner);
+    }
+  }
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -734,6 +842,57 @@ export const Shape = Object.freeze({
     });
   },
 
+  cap<const Name extends string, Res>(
+    name: Name,
+    resShape: Shape<Res>,
+  ): CapShape<Name, Res> {
+    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+      throw new TypeError("Shape.cap: name must be a non-empty well-formed string.");
+    }
+    const resNode = getShapeNode(resShape, `Shape.cap(${name})`);
+    return registerCapShape<CapShape<Name, Res>>({ kind: "cap", name, resNode });
+  },
+
+  res<const Name extends string, Handle>(
+    name: Name,
+    handleShape: Shape<Handle>,
+  ): ResShape<Name, Handle> {
+    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+      throw new TypeError("Shape.res: name must be a non-empty well-formed string.");
+    }
+    const handleNode = getShapeNode(handleShape, `Shape.res(${name})`);
+    return registerCapShape<ResShape<Name, Handle>>({ kind: "res", name, handleNode });
+  },
+
+  capRecord<const Fields extends Record<string, CapSlotShape>>(
+    fields: Fields,
+  ): CapRecordShape<Fields> {
+    if (!isPlainObject(fields) || Object.getOwnPropertySymbols(fields).length > 0) {
+      throw new TypeError("Shape.capRecord: fields must be a plain object.");
+    }
+    const ownNames = Object.getOwnPropertyNames(fields);
+    if (ownNames.length === 0) {
+      throw new TypeError("Shape.capRecord: fields cannot be empty.");
+    }
+    const entries: [string, CapShapeNode][] = [];
+    for (const key of ownNames) {
+      if (key === "__proto__") {
+        throw new TypeError("Shape.capRecord: '__proto__' field is forbidden.");
+      }
+      const desc = Object.getOwnPropertyDescriptor(fields, key);
+      if (!desc || !("value" in desc) || !desc.enumerable) {
+        throw new TypeError(
+          `Shape.capRecord: field '${key}' must be an enumerable data property.`,
+        );
+      }
+      entries.push([key, getCapShapeNode(desc.value, `Shape.capRecord.${key}`)]);
+    }
+    return registerCapShape<CapRecordShape<Fields>>({
+      kind: "capRecord",
+      fields: Object.freeze(entries),
+    });
+  },
+
   // Outer-TS safe validator (forbidden inside *.sound.ts)
   safeParse<T>(shape: Shape<T>, input: unknown): SafeParseResult<T> {
     const node = getShapeNode(shape, "Shape.safeParse");
@@ -834,60 +993,202 @@ type ShapeTupleValues<Shapes extends readonly Shape<any>[]> = {
   [K in keyof Shapes]: InferShape<Shapes[K]>;
 };
 
-type ValidEffCapTail<Data extends readonly unknown[], All extends readonly unknown[]> =
-  Data extends readonly [infer DH, ...infer DT]
-    ? All extends readonly [infer AH, ...infer AT]
-      ? [DH] extends [AH]
-        ? ValidEffCapTail<DT, AT>
-        : never
-      : never
-    : All extends readonly [CapArg, ...CapArg[]]
-      ? All
-      : never;
+type ContextualBoundaryParam<S> =
+  S extends Shape<infer T>
+    ? T
+    : S extends CapShape<infer Name, infer Res>
+      ? Capability<Name, never, Res>
+      : S extends ResShape<infer Name, infer Handle>
+        ? Resource<Name, unknown, Handle>
+        : S extends CapRecordShape<infer Fields>
+          ? { readonly [K in keyof Fields]: ContextualBoundaryParam<Fields[K]> }
+          : never;
 
-function validateCapArg(input: unknown, context: string, active: WeakSet<object>): unknown {
-  if (typeof input === "function") {
-    if (capVault.has(input)) return input;
-    throw new TypeError(
-      `${context}: unrecognized or raw capability function (must be created with Eff.capability).`,
-    );
-  }
-  if (typeof input === "object" && input !== null) {
-    if (resVault.has(input)) return input;
-    if (!isPlainObject(input)) {
-      throw new TypeError(`${context}: expected a Capability, Resource, or plain capability record.`);
+type ContextualBoundaryParams<Shapes extends readonly BoundaryShape[]> = {
+  [K in keyof Shapes]: ContextualBoundaryParam<Shapes[K]>;
+};
+
+type IsDataThenCap<
+  Shapes extends readonly BoundaryShape[],
+  SeenCap extends boolean = false,
+> = Shapes extends readonly [infer H, ...infer T extends readonly BoundaryShape[]]
+  ? H extends Shape<any>
+    ? SeenCap extends true
+      ? false
+      : IsDataThenCap<T, false>
+    : H extends CapSlotShape
+      ? IsDataThenCap<T, true>
+      : false
+  : SeenCap;
+
+type ExactKeyMatch<A, B> =
+  [keyof A] extends [keyof B]
+    ? [keyof B] extends [keyof A]
+      ? true
+      : false
+    : false;
+
+type MatchCapSlot<S, P> =
+  S extends CapShape<infer Name, infer Res>
+    ? P extends Capability<infer PName, never, infer PRes>
+      ? [PName] extends [Name]
+        ? [Name] extends [PName]
+          ? [PRes] extends [Res]
+            ? [Res] extends [PRes]
+              ? true
+              : false
+            : false
+          : false
+        : false
+      : false
+    : S extends ResShape<infer Name, infer H>
+      ? P extends Resource<infer PName, any, infer PH>
+        ? [PName] extends [Name]
+          ? [Name] extends [PName]
+            ? [PH] extends [H]
+              ? [H] extends [PH]
+                ? true
+                : false
+              : false
+            : false
+          : false
+        : false
+      : S extends CapRecordShape<infer Fields>
+        ? P extends Record<string, any>
+          ? ExactKeyMatch<Fields, P> extends true
+            ? ({
+                [K in keyof Fields]: K extends keyof P ? MatchCapSlot<Fields[K], P[K]> : false;
+              }[keyof Fields] extends true
+                ? true
+                : false)
+            : false
+          : false
+        : false;
+
+type MatchBoundarySlots<
+  Shapes extends readonly BoundaryShape[],
+  All extends readonly unknown[],
+> = Shapes extends readonly [infer SH, ...infer ST extends readonly BoundaryShape[]]
+  ? All extends readonly [infer AH, ...infer AT]
+    ? SH extends Shape<infer T>
+      ? [T] extends [AH]
+        ? MatchBoundarySlots<ST, AT>
+        : false
+      : MatchCapSlot<SH, AH> extends true
+        ? MatchBoundarySlots<ST, AT>
+        : false
+    : false
+  : All extends readonly []
+    ? true
+    : false;
+
+type ValidBoundaryEff<
+  Shapes extends readonly BoundaryShape[],
+  All extends readonly unknown[],
+> = IsDataThenCap<Shapes> extends true
+  ? MatchBoundarySlots<Shapes, All>
+  : false;
+
+function validateCapSlot(
+  expected: CapShapeNode,
+  input: unknown,
+  path: string,
+  active: WeakSet<object>,
+): unknown {
+  switch (expected.kind) {
+    case "cap": {
+      if (typeof input !== "function") {
+        throw new TypeError(
+          `${path}: expected Capability '${expected.name}', received ${describeReceivedKind(input)}.`,
+        );
+      }
+      const meta = capVault.get(input);
+      if (!meta) {
+        throw new TypeError(
+          `${path}: unrecognized or raw capability function for '${expected.name}' (must be created with Eff.capability).`,
+        );
+      }
+      if (meta.name !== expected.name) {
+        throw new TypeError(
+          `${path}: capability name mismatch (expected '${expected.name}', received '${meta.name}').`,
+        );
+      }
+      if (!shapeNodesEqual(meta.resNode, expected.resNode)) {
+        throw new TypeError(
+          `${path}: capability '${expected.name}' response Shape does not match expected Shape.`,
+        );
+      }
+      return input;
     }
-    if (active.has(input)) {
-      throw new TypeError(`${context}: cyclic capability record is not allowed.`);
+    case "res": {
+      if (typeof input !== "object" || input === null) {
+        throw new TypeError(
+          `${path}: expected Resource '${expected.name}', received ${describeReceivedKind(input)}.`,
+        );
+      }
+      const node = resVault.get(input);
+      if (!node) {
+        throw new TypeError(
+          `${path}: unrecognized Resource for '${expected.name}' (must be created with Eff.resource).`,
+        );
+      }
+      if (node.name !== expected.name) {
+        throw new TypeError(
+          `${path}: resource name mismatch (expected '${expected.name}', received '${node.name}').`,
+        );
+      }
+      if (!shapeNodesEqual(node.handleNode, expected.handleNode)) {
+        throw new TypeError(
+          `${path}: resource '${expected.name}' handle Shape does not match expected Shape.`,
+        );
+      }
+      return input;
     }
-    if (Object.getOwnPropertySymbols(input).length > 0) {
-      throw new TypeError(`${context}: symbol properties are not allowed on capability records.`);
-    }
-    const ownNames = Object.getOwnPropertyNames(input);
-    if (ownNames.length === 0) {
-      throw new TypeError(`${context}: capability record cannot be empty.`);
-    }
-    active.add(input);
-    try {
-      const out: Record<string, unknown> = {};
-      for (const key of ownNames) {
-        if (key === "__proto__") {
-          throw new TypeError(`${context}: '__proto__' field is forbidden in capability record.`);
-        }
+    case "capRecord": {
+      if (!isPlainObject(input)) {
+        throw new TypeError(
+          `${path}: expected capability record, received ${describeReceivedKind(input)}.`,
+        );
+      }
+      if (resVault.has(input)) {
+        throw new TypeError(`${path}: expected capability record, received Resource.`);
+      }
+      if (active.has(input)) {
+        throw new TypeError(`${path}: cyclic capability record is not allowed.`);
+      }
+      if (Object.getOwnPropertySymbols(input).length > 0) {
+        throw new TypeError(`${path}: symbol properties are not allowed on capability records.`);
+      }
+      const ownNames = Object.getOwnPropertyNames(input);
+      for (const [key] of expected.fields) {
+        const fieldPath = formatFieldPath(path, key);
         const desc = Object.getOwnPropertyDescriptor(input, key);
-        if (!desc || !("value" in desc) || !desc.enumerable) {
+        if (!desc) {
+          throw new TypeError(`${fieldPath}: missing required capability/resource field.`);
+        }
+        if (!("value" in desc) || !desc.enumerable) {
           throw new TypeError(
-            `${context}: capability record field '${key}' must be an enumerable data property.`,
+            `${fieldPath}: capability record field must be an enumerable data property.`,
           );
         }
-        defineFrozenProp(out, key, validateCapArg(desc.value, `${context}.${key}`, active));
       }
-      return Object.freeze(out);
-    } finally {
-      active.delete(input);
+      if (ownNames.length !== expected.fields.length) {
+        throw new TypeError(`${path}: unexpected extra field(s) in capability record.`);
+      }
+      active.add(input);
+      try {
+        const out: Record<string, unknown> = {};
+        for (const [key, fieldExpected] of expected.fields) {
+          const fieldPath = formatFieldPath(path, key);
+          const desc = Object.getOwnPropertyDescriptor(input, key)!;
+          defineFrozenProp(out, key, validateCapSlot(fieldExpected, desc.value, fieldPath, active));
+        }
+        return Object.freeze(out);
+      } finally {
+        active.delete(input);
+      }
     }
   }
-  throw new TypeError(`${context}: expected a Capability, Resource, or plain capability record.`);
 }
 
 export function boundary<const Shapes extends readonly Shape<any>[], R>(
@@ -895,17 +1196,17 @@ export function boundary<const Shapes extends readonly Shape<any>[], R>(
   fn: (...args: ShapeTupleValues<Shapes>) => R,
 ): (...args: ShapeTupleValues<Shapes>) => R;
 export function boundary<
-  const Shapes extends readonly Shape<any>[],
-  All extends readonly [...ShapeTupleValues<Shapes>, ...any[]],
+  const Shapes extends readonly BoundaryShape[],
+  All extends ContextualBoundaryParams<Shapes>,
   Cap extends string,
   A,
 >(
   argShapes: Shapes,
   fn: (...args: All) => Eff<Cap, A>,
-  ..._check: ValidEffCapTail<ShapeTupleValues<Shapes>, All> extends never ? [never] : []
+  ..._check: ValidBoundaryEff<Shapes, All> extends true ? [] : [never]
 ): (...args: All) => Eff<Cap, A>;
 export function boundary(
-  argShapes: readonly Shape<any>[],
+  argShapes: readonly BoundaryShape[],
   fn: (...args: any[]) => unknown,
   ..._check: never[]
 ): (...args: any[]) => unknown {
@@ -915,14 +1216,39 @@ export function boundary(
   if (typeof fn !== "function") {
     throw new TypeError("boundary: second argument must be a function.");
   }
-  const nodes = argShapes.map((s, idx) => getShapeNode(s, `boundary.arg[${idx}]`));
-  if (fn.length < nodes.length) {
+  const dataNodes: ShapeNode[] = [];
+  const capNodes: CapShapeNode[] = [];
+  let seenCap = false;
+  for (let idx = 0; idx < argShapes.length; idx++) {
+    const s = argShapes[idx];
+    if (typeof s !== "object" || s === null) {
+      throw new TypeError(`boundary.arg[${idx}]: expected a SoundTS Shape descriptor.`);
+    }
+    const dataNode = shapeVault.get(s);
+    if (dataNode) {
+      if (seenCap) {
+        throw new TypeError(
+          `boundary.arg[${idx}]: data Shape cannot follow a capability/resource Shape.`,
+        );
+      }
+      dataNodes.push(dataNode);
+      continue;
+    }
+    const capNode = capShapeVault.get(s);
+    if (capNode) {
+      seenCap = true;
+      capNodes.push(capNode);
+      continue;
+    }
+    throw new TypeError(`boundary.arg[${idx}]: unrecognized Shape descriptor.`);
+  }
+  const totalArity = dataNodes.length + capNodes.length;
+  if (fn.length !== totalArity) {
     throw new TypeError(
-      `boundary: expected function with at least ${nodes.length} parameter(s), got ${fn.length}.`,
+      `boundary: expected function with ${totalArity} parameter(s) matching argShapes, got ${fn.length}.`,
     );
   }
-  const totalArity = fn.length;
-  const hasCapParams = totalArity > nodes.length;
+  const hasCapParams = capNodes.length > 0;
   return (...args: unknown[]): unknown => {
     if (args.length !== totalArity) {
       throw new TypeError(
@@ -930,16 +1256,22 @@ export function boundary(
       );
     }
     const validated: unknown[] = new Array(totalArity);
-    for (let i = 0; i < nodes.length; i++) {
+    for (let i = 0; i < dataNodes.length; i++) {
       const failBox: ValidateFailBox = { detail: "" };
-      const v = validateAndFreeze(nodes[i]!, args[i], `arg[${i}]`, new WeakSet(), failBox);
+      const v = validateAndFreeze(dataNodes[i]!, args[i], `arg[${i}]`, new WeakSet(), failBox);
       if (v === FAIL) {
         throw new TypeError(`SoundTS boundary: ${failBox.detail}`);
       }
       validated[i] = v;
     }
-    for (let i = nodes.length; i < totalArity; i++) {
-      validated[i] = validateCapArg(args[i], `SoundTS boundary: argument ${i}`, new WeakSet());
+    for (let j = 0; j < capNodes.length; j++) {
+      const idx = dataNodes.length + j;
+      validated[idx] = validateCapSlot(
+        capNodes[j]!,
+        args[idx],
+        `SoundTS boundary: arg[${idx}]`,
+        new WeakSet(),
+      );
     }
     const result = fn(...validated);
     if (hasCapParams) {

@@ -39,15 +39,18 @@ inductive RawType where
   deriving Repr
 
 inductive RawShape where
-  | prim    (name : String)
-  | ref     (name : String)
-  | strEnum (lits : List String)
-  | opt     (inner : RawShape)
-  | list    (elem : RawShape)
-  | secret  (secretName : String)
-  | record  (fields : List (String × RawShape))
-  | union   (disc : String) (variants : List (String × RawShape))
-  | refined (inner : RawShape) (predName : String)
+  | prim      (name : String)
+  | ref       (name : String)
+  | strEnum   (lits : List String)
+  | opt       (inner : RawShape)
+  | list      (elem : RawShape)
+  | secret    (secretName : String)
+  | record    (fields : List (String × RawShape))
+  | union     (disc : String) (variants : List (String × RawShape))
+  | refined   (inner : RawShape) (predName : String)
+  | cap       (capName : String) (resShape : RawShape)
+  | res       (resName : String) (handleShape : RawShape)
+  | capRecord (fields : List (String × RawShape))
   deriving Repr
 
 mutual

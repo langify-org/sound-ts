@@ -1044,8 +1044,14 @@ export type BatchCaps = Data<{
   db: Resource<"db", string, string>;
 }>;
 
+export const BatchCapsShape = Shape.capRecord({
+  step: Shape.cap("step", Shape.str),
+  vault: Shape.cap("vault", Shape.str),
+  db: Shape.res("db", Shape.str),
+});
+
 export const runBatch = boundary(
-  [Shape.list(Shape.str)],
+  [Shape.list(Shape.str), BatchCapsShape],
   (items, caps: BatchCaps): Eff<"step" | "db", List<string>> =>
     Eff.do(function* () {
       const out = yield* Eff.forEach(items, (item) =>
@@ -1056,7 +1062,7 @@ export const runBatch = boundary(
 );
 
 export const runSecretBatch = boundary(
-  [Shape.list(Shape.secret(ApiKey)), Shape.list(Shape.str)],
+  [Shape.list(Shape.secret(ApiKey)), Shape.list(Shape.str), BatchCapsShape],
   (keys, labels, caps: BatchCaps): Eff<"step" | "vault", List<string>> =>
     Eff.do(function* () {
       const _v = yield* Eff.forEach(keys, (k) => caps.vault(k));

@@ -33,23 +33,25 @@ open Residual
 /-! ## 1. Pass 1: Erased Types, Tags & Global Brand Collection -/
 
 private structure Pass1Mod where
-  file             : RawFile
-  depNames         : List Mod
-  typeEnv          : List (String × RefDataTy pass1Pol)
-  varEnv           : List (String × List (String × RefVariantFieldTy pass1Pol))
-  shapeScope       : List (String × ShapeInfo pass1Pol)
-  capTypeEnv       : List (String × ResolvedCapType pass1Pol) := []
-  tagScope         : List (String × TagInfo)
-  exportedTypes    : List (String × RefDataTy pass1Pol)
-  exportedVarEnv   : List (String × List (String × RefVariantFieldTy pass1Pol))
-  exportedShapes   : List (String × ShapeInfo pass1Pol)
-  exportedCapTypes : List (String × ResolvedCapType pass1Pol) := []
-  exportedTags     : List (String × TagInfo)
-  hasDataImport    : Bool := false
-  hasListImport    : Bool := false
-  hasEffImport     : Bool := false
-  hasCapImport     : Bool := false
-  hasResImport     : Bool := false
+  file              : RawFile
+  depNames          : List Mod
+  typeEnv           : List (String × RefDataTy pass1Pol)
+  varEnv            : List (String × List (String × RefVariantFieldTy pass1Pol))
+  shapeScope        : List (String × ShapeInfo pass1Pol)
+  capShapeScope     : List (String × CapShapeInfo pass1Pol) := []
+  capTypeEnv        : List (String × ResolvedCapType pass1Pol) := []
+  tagScope          : List (String × TagInfo)
+  exportedTypes     : List (String × RefDataTy pass1Pol)
+  exportedVarEnv    : List (String × List (String × RefVariantFieldTy pass1Pol))
+  exportedShapes    : List (String × ShapeInfo pass1Pol)
+  exportedCapShapes : List (String × CapShapeInfo pass1Pol) := []
+  exportedCapTypes  : List (String × ResolvedCapType pass1Pol) := []
+  exportedTags      : List (String × TagInfo)
+  hasDataImport     : Bool := false
+  hasListImport     : Bool := false
+  hasEffImport      : Bool := false
+  hasCapImport      : Bool := false
+  hasResImport      : Bool := false
 
 private def soundTsRuntimeImports : List String :=
   ["Brand", "Opaque", "Secret", "Shape", "boundary", "Eff"]
@@ -66,6 +68,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
   let mut typeEnv : List (String × RefDataTy pass1Pol) := []
   let mut varEnv : List (String × List (String × RefVariantFieldTy pass1Pol)) := []
   let mut shapeScope : List (String × ShapeInfo pass1Pol) := []
+  let mut capShapeScope : List (String × CapShapeInfo pass1Pol) := []
   let mut capTypeEnv : List (String × ResolvedCapType pass1Pol) := []
   let mut tagScope : List (String × TagInfo) := []
   let mut seenTop : List String := []
@@ -125,6 +128,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
                   varEnv := (n.localName, vfs) :: varEnv
                 else if let some si := lookupAssoc pm.exportedShapes n.imported then
                   shapeScope := (n.localName, { si with isRuntime := false }) :: shapeScope
+                else if let some csi := lookupAssoc pm.exportedCapShapes n.imported then
+                  capShapeScope := (n.localName, { csi with isRuntime := false }) :: capShapeScope
                 else if let some cty := lookupAssoc pm.exportedCapTypes n.imported then
                   capTypeEnv := (n.localName, cty) :: capTypeEnv
                 else
@@ -137,12 +142,15 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
                     typeEnv := (n.localName, ty) :: typeEnv
                 else if let some si := lookupAssoc pm.exportedShapes n.imported then
                   shapeScope := (n.localName, { si with isRuntime := true }) :: shapeScope
+                else if let some csi := lookupAssoc pm.exportedCapShapes n.imported then
+                  capShapeScope := (n.localName, { csi with isRuntime := true }) :: capShapeScope
     | _ =>
         elabFail f.filePath "E_EXTERNAL_IMPORT"
           s!"Cannot import non-sound module '{imp.specifier}' inside '*.sound.ts'." imp.span
   let mut exportedTypes : List (String × RefDataTy pass1Pol) := []
   let mut exportedVarEnv : List (String × List (String × RefVariantFieldTy pass1Pol)) := []
   let mut exportedShapes : List (String × ShapeInfo pass1Pol) := []
+  let mut exportedCapShapes : List (String × CapShapeInfo pass1Pol) := []
   let mut exportedCapTypes : List (String × ResolvedCapType pass1Pol) := []
   let mut exportedTags : List (String × TagInfo) := []
   let mut p1Brands : List BrandMeta := []
@@ -153,11 +161,18 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
         checkValidIdent f.filePath name sp
         if seenTop.contains name then
           elabFail f.filePath "E_SHADOWING" s!"Duplicate declaration, shape, or import '{name}'." sp
-        let si ← resolveRawShape f.filePath tagScope shapeScope allShapeNames .eraseRefined sp shape
-        seenTop := name :: seenTop
-        shapeScope := (name, si) :: shapeScope
-        if exported then
-          exportedShapes := (name, si) :: exportedShapes
+        if isCapRawShape (capShapeScope.map (·.1)) shape then
+          let csi ← resolveRawCapShape f.filePath tagScope shapeScope capShapeScope allShapeNames .eraseRefined sp shape
+          seenTop := name :: seenTop
+          capShapeScope := (name, csi) :: capShapeScope
+          if exported then
+            exportedCapShapes := (name, csi) :: exportedCapShapes
+        else
+          let si ← resolveRawShape f.filePath tagScope shapeScope capShapeScope allShapeNames .eraseRefined sp shape
+          seenTop := name :: seenTop
+          shapeScope := (name, si) :: shapeScope
+          if exported then
+            exportedShapes := (name, si) :: exportedShapes
     | .typeAlias exported name rawTy sp =>
         checkValidIdent f.filePath name sp
         if hasRefinedReq rawTy then
@@ -179,7 +194,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           seenTop := name :: seenTop
           let tctx : TypeResCtx pass1Pol := {
             typeEnv := typeEnv, varEnv := varEnv, shapeScope := shapeScope,
-            capTypeEnv := capTypeEnv,
+            capShapeScope := capShapeScope, capTypeEnv := capTypeEnv,
             pass1ShapeNames := allShapeNames, hasDataImport := hasDataImport,
             hasListImport := hasListImport,
             hasEffImport := hasEffImport, hasCapImport := hasCapImport, hasResImport := hasResImport
@@ -213,7 +228,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           elabFail f.filePath "E_INVALID_TAG" "Brand/Opaque tag must be a non-empty string." sp
         if seenTop.contains name then
           elabFail f.filePath "E_SHADOWING" s!"Duplicate brand, opaque, secret, import, or type name '{name}'." sp
-        let carrierInfo ← resolveRawShape f.filePath tagScope shapeScope allShapeNames .eraseRefined sp shape
+        let carrierInfo ← resolveRawShape f.filePath tagScope shapeScope capShapeScope allShapeNames .eraseRefined sp shape
         let carrierData := carrierInfo.ty.erased
         if carrierData.opt then
           elabFail f.filePath "E_OPTIONAL_CARRIER"
@@ -238,7 +253,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           elabFail f.filePath "E_INVALID_TAG" "Secret tag must be a non-empty string." sp
         if seenTop.contains name then
           elabFail f.filePath "E_SHADOWING" s!"Duplicate brand, opaque, secret, import, or type name '{name}'." sp
-        let carrierInfo ← resolveRawShape f.filePath tagScope shapeScope allShapeNames
+        let carrierInfo ← resolveRawShape f.filePath tagScope shapeScope capShapeScope allShapeNames
           (.forbidRefined s!"Secret '{tag}' carrier must be a plain primitive (Shape.str, Shape.big, or Shape.bool); Shape.refined(...) is not allowed.") sp shape
         let carrierData := carrierInfo.ty.erased
         let carrierBase ← match carrierData with
@@ -261,10 +276,10 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     | .fnDecl .. | .valDecl .. => pure ()
   pure ({
     file := f, depNames := depNames, typeEnv := typeEnv, varEnv := varEnv,
-    shapeScope := shapeScope, capTypeEnv := capTypeEnv, tagScope := tagScope,
+    shapeScope := shapeScope, capShapeScope := capShapeScope, capTypeEnv := capTypeEnv, tagScope := tagScope,
     exportedTypes := exportedTypes, exportedVarEnv := exportedVarEnv,
-    exportedShapes := exportedShapes, exportedCapTypes := exportedCapTypes,
-    exportedTags := exportedTags,
+    exportedShapes := exportedShapes, exportedCapShapes := exportedCapShapes,
+    exportedCapTypes := exportedCapTypes, exportedTags := exportedTags,
     hasDataImport := hasDataImport, hasListImport := hasListImport, hasEffImport := hasEffImport,
     hasCapImport := hasCapImport, hasResImport := hasResImport
   }, p1Brands, p1SecretTags)
@@ -433,6 +448,9 @@ mutual
     | .record fs => collectRawShapeFieldsPreds fs
     | .union _ vs => collectRawShapeFieldsPreds vs
     | .refined inner pred => pred :: collectRawShapePreds inner
+    | .cap _ resShape => collectRawShapePreds resShape
+    | .res _ handleShape => collectRawShapePreds handleShape
+    | .capRecord fs => collectRawShapeFieldsPreds fs
     | _ => []
   termination_by s => sizeOf s
 
@@ -559,14 +577,16 @@ private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
   exportContracts  : List (String × Σ sig : FnSig, ExportContract pol m impTys sig)
   localObls        : List (ModObl pol impTys)
   callObls         : List (CallObl pol impTys)
-  effFns           : List (EffFnDecl pol m impTys) := []
-  exportedRefTypes : List (String × RefDataTy pol)
-  exportedRefVars  : List (String × List (String × RefVariantFieldTy pol))
-  exportedShapes   : List (String × ShapeInfo pol)
-  exportedCapTypes : List (String × ResolvedCapType pol) := []
-  exportedEffFns   : List String := []
-  exportedPreds    : List (String × Σ c : DataTy, PredRef pol c.toRTy)
-  exportedValRefs  : List (String × RefDataTy pol)
+  effFns            : List (EffFnDecl pol m impTys) := []
+  exportedRefTypes  : List (String × RefDataTy pol)
+  exportedRefVars   : List (String × List (String × RefVariantFieldTy pol))
+  exportedShapes    : List (String × ShapeInfo pol)
+  exportedCapShapes : List (String × CapShapeInfo pol) := []
+  exportedCapTypes  : List (String × ResolvedCapType pol) := []
+  exportedEffFns    : List String := []
+  exportedSecrets   : List String := []
+  exportedPreds     : List (String × Σ c : DataTy, PredRef pol c.toRTy)
+  exportedValRefs   : List (String × RefDataTy pol)
   hSound           : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys),
     AllHold (fun mobl => mobl.holdsAt resolveEnv depEnv) localObls →
     ∀ (name : String) (sig : FnSig) (ec : ExportContract pol m impTys sig),
@@ -598,7 +618,7 @@ private structure FnContractPack (pol : BoundaryPolicy) (m : Mod)
     ∀ ec, ec? = some ec →
       ec.satisfiedAt resolveEnv depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
 
-private def collectValidatedCapSpecs {pol : BoundaryPolicy} (fp : String) (sp : Span)
+private def collectValidatedCapSpecs {pol : BoundaryPolicy} (brands : List BrandMeta) (fp : String) (sp : Span)
     (capParams : List (String × ResolvedCapType pol)) :
     ElabM (List CapSpec × List ResSpec) := do
   let mut caps : List CapSpec := []
@@ -606,6 +626,9 @@ private def collectValidatedCapSpecs {pol : BoundaryPolicy} (fp : String) (sp : 
   for (_, ct) in capParams do
     let (cs, rs) := ct.collectSpecs
     for c in cs do
+      if c.resTy.hasBrandOrOpaque brands then
+        elabFail fp "E_CAP_BRAND_RETURN"
+          s!"Capability '{c.capName}' cannot return Brand/Opaque type from unverified outer JS; return the plain carrier and wrap it inside the owner module." sp
       match caps.find? (fun x => x.capName == c.capName) with
       | some prev =>
           if prev != c then
@@ -613,6 +636,9 @@ private def collectValidatedCapSpecs {pol : BoundaryPolicy} (fp : String) (sp : 
               s!"Conflicting declarations for capability '{c.capName}'." sp
       | none => caps := caps ++ [c]
     for r in rs do
+      if r.handleTy.hasBrandOrOpaque brands then
+        elabFail fp "E_CAP_BRAND_RETURN"
+          s!"Resource '{r.resName}' cannot return Brand/Opaque type from unverified outer JS; return the plain carrier and wrap it inside the owner module." sp
       match ress.find? (fun x => x.resName == r.resName) with
       | some prev =>
           if prev != r then
@@ -655,17 +681,27 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       match decl with
       | .shapeDecl exported name shape sp => do
           checkNoEffPredRefs env.fp env.effFnNames (collectRawShapePreds shape) sp
-          let si ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
-            (.attachRefined env.predResolver) sp shape
-          let env' := { env with shapeScope := (name, si) :: env.shapeScope }
-          let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
-          let expShapes :=
-            if exported then (name, si) :: tailRes.exportedShapes
-            else tailRes.exportedShapes
-          pure { tailRes with exportedShapes := expShapes }
+          if isCapRawShape (env.capShapeScope.map (·.1)) shape then
+            let csi ← resolveRawCapShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
+              (.attachRefined env.predResolver) sp shape
+            let env' := { env with capShapeScope := (name, csi) :: env.capShapeScope }
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+            let expCapShapes :=
+              if exported then (name, csi) :: tailRes.exportedCapShapes
+              else tailRes.exportedCapShapes
+            pure { tailRes with exportedCapShapes := expCapShapes }
+          else
+            let si ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
+              (.attachRefined env.predResolver) sp shape
+            let env' := { env with shapeScope := (name, si) :: env.shapeScope }
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+            let expShapes :=
+              if exported then (name, si) :: tailRes.exportedShapes
+              else tailRes.exportedShapes
+            pure { tailRes with exportedShapes := expShapes }
       | .brandDecl _ exported name tag shape sp => do
           checkNoEffPredRefs env.fp env.effFnNames (collectRawShapePreds shape) sp
-          let carrierInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
+          let carrierInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
             (.attachRefined env.predResolver) sp shape
           if carrierInfo.ty.erased.opt then
             elabFail env.fp "E_OPTIONAL_CARRIER"
@@ -682,7 +718,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             else tailRes.exportedRefTypes
           pure { tailRes with exportedRefTypes := expTypes }
       | .secretDecl exported name tag shape sp => do
-          let carrierInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
+          let carrierInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
             (.forbidRefined s!"Secret '{tag}' carrier must be a plain primitive (Shape.str, Shape.big, or Shape.bool); Shape.refined(...) is not allowed.") sp shape
           let secretRef : RefDataTy (projectPol brands) :=
             RefDataTy.plain (.plain (.brand tag carrierInfo.ty.erased.base))
@@ -692,7 +728,10 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           let expTypes :=
             if exported then (name, secretRef) :: tailRes.exportedRefTypes
             else tailRes.exportedRefTypes
-          pure { tailRes with exportedRefTypes := expTypes }
+          let expSecrets :=
+            if exported then name :: tailRes.exportedSecrets
+            else tailRes.exportedSecrets
+          pure { tailRes with exportedRefTypes := expTypes, exportedSecrets := expSecrets }
       | .typeAlias exported name rawTy sp => do
           checkNoEffPredRefs env.fp env.effFnNames (collectRawTypePreds rawTy) sp
           let isCompanion := match unwrapRefinedBase rawTy with
@@ -776,20 +815,22 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             pendingCompanions used' referencedPreds rest
           if exported then
             pure {
-              exports          := (name, .val dRef.erased) :: tailRes.exports
-              body             := termLetIn rhs (.pair (.var .here) tailRes.body)
-              exportContracts  := tailRes.exportContracts
-              localObls        := tailRes.localObls
-              callObls         := initObs ++ tailRes.callObls
-              effFns           := tailRes.effFns
-              exportedRefTypes := tailRes.exportedRefTypes
-              exportedRefVars  := tailRes.exportedRefVars
-              exportedShapes   := tailRes.exportedShapes
-              exportedCapTypes := tailRes.exportedCapTypes
-              exportedEffFns   := tailRes.exportedEffFns
-              exportedPreds    := tailRes.exportedPreds
-              exportedValRefs  := (name, dRef) :: tailRes.exportedValRefs
-              hSound           := fun resolveEnv depEnv hAll target sig ec hMem f hProj => by
+              exports           := (name, .val dRef.erased) :: tailRes.exports
+              body              := termLetIn rhs (.pair (.var .here) tailRes.body)
+              exportContracts   := tailRes.exportContracts
+              localObls         := tailRes.localObls
+              callObls          := initObs ++ tailRes.callObls
+              effFns            := tailRes.effFns
+              exportedRefTypes  := tailRes.exportedRefTypes
+              exportedRefVars   := tailRes.exportedRefVars
+              exportedShapes    := tailRes.exportedShapes
+              exportedCapShapes := tailRes.exportedCapShapes
+              exportedCapTypes  := tailRes.exportedCapTypes
+              exportedEffFns    := tailRes.exportedEffFns
+              exportedSecrets   := tailRes.exportedSecrets
+              exportedPreds     := tailRes.exportedPreds
+              exportedValRefs   := (name, dRef) :: tailRes.exportedValRefs
+              hSound            := fun resolveEnv depEnv hAll target sig ec hMem f hProj => by
                 dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                 split at hProj
                 · cases hProj
@@ -797,20 +838,22 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             }
           else
             pure {
-              exports          := tailRes.exports
-              body             := termLetIn rhs tailRes.body
-              exportContracts  := tailRes.exportContracts
-              localObls        := tailRes.localObls
-              callObls         := initObs ++ tailRes.callObls
-              effFns           := tailRes.effFns
-              exportedRefTypes := tailRes.exportedRefTypes
-              exportedRefVars  := tailRes.exportedRefVars
-              exportedShapes   := tailRes.exportedShapes
-              exportedCapTypes := tailRes.exportedCapTypes
-              exportedEffFns   := tailRes.exportedEffFns
-              exportedPreds    := tailRes.exportedPreds
-              exportedValRefs  := tailRes.exportedValRefs
-              hSound           := tailRes.hSound
+              exports           := tailRes.exports
+              body              := termLetIn rhs tailRes.body
+              exportContracts   := tailRes.exportContracts
+              localObls         := tailRes.localObls
+              callObls          := initObs ++ tailRes.callObls
+              effFns            := tailRes.effFns
+              exportedRefTypes  := tailRes.exportedRefTypes
+              exportedRefVars   := tailRes.exportedRefVars
+              exportedShapes    := tailRes.exportedShapes
+              exportedCapShapes := tailRes.exportedCapShapes
+              exportedCapTypes  := tailRes.exportedCapTypes
+              exportedEffFns    := tailRes.exportedEffFns
+              exportedSecrets   := tailRes.exportedSecrets
+              exportedPreds     := tailRes.exportedPreds
+              exportedValRefs   := tailRes.exportedValRefs
+              hSound            := tailRes.hSound
             }
       | .fnDecl exported isBoundary name rawParams rawRet body sp fnRef? rhsRetTy? => do
           checkFreshBind env ctx name sp
@@ -856,7 +899,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             for p in rawParams do
               checkFreshBind fnEnv ctx p.name sp
             let (dataParams, capParams) ← resolveEffParams fnEnv isBoundary sp rawParams
-            let (capSpecs, resSpecs) ← collectValidatedCapSpecs fnEnv.fp sp capParams
+            let (capSpecs, resSpecs) ← collectValidatedCapSpecs brands fnEnv.fp sp capParams
             let resNames := resSpecs.map (·.resName)
             let allowedRes := rowNames.filter (fun n => resNames.contains n)
             let allowedCaps := rowNames.filter (fun n => !resNames.contains n)
@@ -1073,20 +1116,22 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   | some ec => (name, ⟨sig, ec⟩) :: tailRes.exportContracts
                   | none    => tailRes.exportContracts
                 pure {
-                  exports          := (name, .fn sig) :: tailRes.exports
-                  body             := termLetIn fnT (.pair (.var .here) tailRes.body)
-                  exportContracts  := newContracts
-                  localObls        := pack.localObls ++ tailRes.localObls
-                  callObls         := pack.callObls ++ tailRes.callObls
-                  effFns           := tailRes.effFns
-                  exportedRefTypes := tailRes.exportedRefTypes
-                  exportedRefVars  := tailRes.exportedRefVars
-                  exportedShapes   := tailRes.exportedShapes
-                  exportedCapTypes := tailRes.exportedCapTypes
-                  exportedEffFns   := tailRes.exportedEffFns
-                  exportedPreds    := newExpPreds ++ tailRes.exportedPreds
-                  exportedValRefs  := tailRes.exportedValRefs
-                  hSound           := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj => by
+                  exports           := (name, .fn sig) :: tailRes.exports
+                  body              := termLetIn fnT (.pair (.var .here) tailRes.body)
+                  exportContracts   := newContracts
+                  localObls         := pack.localObls ++ tailRes.localObls
+                  callObls          := pack.callObls ++ tailRes.callObls
+                  effFns            := tailRes.effFns
+                  exportedRefTypes  := tailRes.exportedRefTypes
+                  exportedRefVars   := tailRes.exportedRefVars
+                  exportedShapes    := tailRes.exportedShapes
+                  exportedCapShapes := tailRes.exportedCapShapes
+                  exportedCapTypes  := tailRes.exportedCapTypes
+                  exportedEffFns    := tailRes.exportedEffFns
+                  exportedSecrets   := tailRes.exportedSecrets
+                  exportedPreds     := newExpPreds ++ tailRes.exportedPreds
+                  exportedValRefs   := tailRes.exportedValRefs
+                  hSound            := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj => by
                     dsimp only [projectExportSem, termLetIn, denote, lookup] at hProj
                     split at hProj
                     · rename_i hEq
@@ -1128,35 +1173,38 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                 }
             else
               pure {
-                exports          := tailRes.exports
-                body             := termLetIn fnT tailRes.body
-                exportContracts  := tailRes.exportContracts
-                localObls        := pack.localObls ++ tailRes.localObls
-                callObls         := pack.callObls ++ tailRes.callObls
-                effFns           := tailRes.effFns
-                exportedRefTypes := tailRes.exportedRefTypes
-                exportedRefVars  := tailRes.exportedRefVars
-                exportedShapes   := tailRes.exportedShapes
-                exportedCapTypes := tailRes.exportedCapTypes
-                exportedEffFns   := tailRes.exportedEffFns
-                exportedPreds    := tailRes.exportedPreds
-                exportedValRefs  := tailRes.exportedValRefs
-                hSound           := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj =>
+                exports           := tailRes.exports
+                body              := termLetIn fnT tailRes.body
+                exportContracts   := tailRes.exportContracts
+                localObls         := pack.localObls ++ tailRes.localObls
+                callObls          := pack.callObls ++ tailRes.callObls
+                effFns            := tailRes.effFns
+                exportedRefTypes  := tailRes.exportedRefTypes
+                exportedRefVars   := tailRes.exportedRefVars
+                exportedShapes    := tailRes.exportedShapes
+                exportedCapShapes := tailRes.exportedCapShapes
+                exportedCapTypes  := tailRes.exportedCapTypes
+                exportedEffFns    := tailRes.exportedEffFns
+                exportedSecrets   := tailRes.exportedSecrets
+                exportedPreds     := tailRes.exportedPreds
+                exportedValRefs   := tailRes.exportedValRefs
+                hSound            := fun resolveEnv depEnv hAll target sig' ec' hMem f hProj =>
                   tailRes.hSound resolveEnv depEnv
                     (fun mobl hm => hAll mobl (List.mem_append_right _ hm))
                     target sig' ec' hMem f hProj
               }
 
 private structure Pass2ModInfo (pol : BoundaryPolicy) where
-  modIdx           : Nat
-  cm               : CheckedMod pol
-  exportedRefTypes : List (String × RefDataTy pol)
-  exportedRefVars  : List (String × List (String × RefVariantFieldTy pol))
-  exportedShapes   : List (String × ShapeInfo pol)
-  exportedCapTypes : List (String × ResolvedCapType pol) := []
-  exportedEffFns   : List String := []
-  exportedPreds    : List (String × Σ c : DataTy, PredRef pol c.toRTy)
-  exportedValRefs  : List (String × RefDataTy pol)
+  modIdx            : Nat
+  cm                : CheckedMod pol
+  exportedRefTypes  : List (String × RefDataTy pol)
+  exportedRefVars   : List (String × List (String × RefVariantFieldTy pol))
+  exportedShapes    : List (String × ShapeInfo pol)
+  exportedCapShapes : List (String × CapShapeInfo pol) := []
+  exportedCapTypes  : List (String × ResolvedCapType pol) := []
+  exportedEffFns    : List String := []
+  exportedPreds     : List (String × Σ c : DataTy, PredRef pol c.toRTy)
+  exportedValRefs   : List (String × RefDataTy pol)
 
 private def lookupImportedFnInfo {pol : BoundaryPolicy}
     (fp : String) (sp : Span) (dep : Pass2ModInfo pol) (importedName : String) (sig : FnSig) :
@@ -1221,20 +1269,22 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                   let tailRes ← bindImports env depInfos (.cons localName (.val valRef) ctx) lc'
                     contractScope fnScope referencedPreds remDecls rest
                   pure {
-                    exports          := tailRes.exports
-                    body             := termLetIn rhs tailRes.body
-                    exportContracts  := tailRes.exportContracts
-                    localObls        := tailRes.localObls
-                    callObls         := tailRes.callObls
-                    effFns           := tailRes.effFns
-                    exportedRefTypes := tailRes.exportedRefTypes
-                    exportedRefVars  := tailRes.exportedRefVars
-                    exportedShapes   := tailRes.exportedShapes
-                    exportedCapTypes := tailRes.exportedCapTypes
-                    exportedEffFns   := tailRes.exportedEffFns
-                    exportedPreds    := tailRes.exportedPreds
-                    exportedValRefs  := tailRes.exportedValRefs
-                    hSound           := tailRes.hSound
+                    exports           := tailRes.exports
+                    body              := termLetIn rhs tailRes.body
+                    exportContracts   := tailRes.exportContracts
+                    localObls         := tailRes.localObls
+                    callObls          := tailRes.callObls
+                    effFns            := tailRes.effFns
+                    exportedRefTypes  := tailRes.exportedRefTypes
+                    exportedRefVars   := tailRes.exportedRefVars
+                    exportedShapes    := tailRes.exportedShapes
+                    exportedCapShapes := tailRes.exportedCapShapes
+                    exportedCapTypes  := tailRes.exportedCapTypes
+                    exportedEffFns    := tailRes.exportedEffFns
+                    exportedSecrets   := tailRes.exportedSecrets
+                    exportedPreds     := tailRes.exportedPreds
+                    exportedValRefs   := tailRes.exportedValRefs
+                    hSound            := tailRes.hSound
                   }
               | .fn f, rhs =>
                   let (paramRefs, retRef, cis?) ← lookupImportedFnInfo env.fp sp depInfo imported f
@@ -1258,20 +1308,22 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                   let tailRes ← bindImports env' depInfos (.cons localName (.fn f paramRefs retRef) ctx)
                     lc' nextScope ((localName, fnEntry) :: fnScope) referencedPreds remDecls rest
                   pure {
-                    exports          := tailRes.exports
-                    body             := termLetIn rhs tailRes.body
-                    exportContracts  := tailRes.exportContracts
-                    localObls        := tailRes.localObls
-                    callObls         := tailRes.callObls
-                    effFns           := tailRes.effFns
-                    exportedRefTypes := tailRes.exportedRefTypes
-                    exportedRefVars  := tailRes.exportedRefVars
-                    exportedShapes   := tailRes.exportedShapes
-                    exportedCapTypes := tailRes.exportedCapTypes
-                    exportedEffFns   := tailRes.exportedEffFns
-                    exportedPreds    := tailRes.exportedPreds
-                    exportedValRefs  := tailRes.exportedValRefs
-                    hSound           := tailRes.hSound
+                    exports           := tailRes.exports
+                    body              := termLetIn rhs tailRes.body
+                    exportContracts   := tailRes.exportContracts
+                    localObls         := tailRes.localObls
+                    callObls          := tailRes.callObls
+                    effFns            := tailRes.effFns
+                    exportedRefTypes  := tailRes.exportedRefTypes
+                    exportedRefVars   := tailRes.exportedRefVars
+                    exportedShapes    := tailRes.exportedShapes
+                    exportedCapShapes := tailRes.exportedCapShapes
+                    exportedCapTypes  := tailRes.exportedCapTypes
+                    exportedEffFns    := tailRes.exportedEffFns
+                    exportedSecrets   := tailRes.exportedSecrets
+                    exportedPreds     := tailRes.exportedPreds
+                    exportedValRefs   := tailRes.exportedValRefs
+                    hSound            := tailRes.hSound
                   }
           | none => do
               let depInfo? := depInfos.find? (fun d => d.cm.surface.modName == depMod)
@@ -1306,10 +1358,11 @@ private def elabModule {brands : List BrandMeta}
     match prev.find? (fun info => info.cm.base.modName == depMod) with
     | some info => pure info
     | none      => elabFail pm.file.filePath "E_UNKNOWN_MOD" s!"Dependency '{depMod}' not elaborated."
-  -- Populate initial refTypeEnv / refVarEnv / shapeScope / capTypeEnv / specDepNames from sound-file imports
+  -- Populate initial refTypeEnv / refVarEnv / shapeScope / capShapeScope / capTypeEnv / specDepNames from sound-file imports
   let mut initRefTypeEnv : List (String × RefDataTy (projectPol brands)) := []
   let mut initRefVarEnv : List (String × List (String × RefVariantFieldTy (projectPol brands))) := []
   let mut initShapeScope : List (String × ShapeInfo (projectPol brands)) := []
+  let mut initCapShapeScope : List (String × CapShapeInfo (projectPol brands)) := []
   let mut initCapTypeEnv : List (String × ResolvedCapType (projectPol brands)) := []
   let mut specDepNames : List Mod := []
   for imp in pm.file.imports do
@@ -1333,6 +1386,11 @@ private def elabModule {brands : List BrandMeta}
             if si.ty.hasRefs then
               specDepNames := addSpecDeps pm.file.modName pm.depNames specDepNames
                 (imp.resolvedMod :: si.ty.predMods)
+          else if let some csi := lookupAssoc srcInfo.exportedCapShapes n.imported then
+            initCapShapeScope := (n.localName, { csi with isRuntime := false }) :: initCapShapeScope
+            if csi.shape.hasRefs then
+              specDepNames := addSpecDeps pm.file.modName pm.depNames specDepNames
+                (imp.resolvedMod :: csi.shape.predMods)
           else if let some cty := lookupAssoc srcInfo.exportedCapTypes n.imported then
             initCapTypeEnv := (n.localName, cty) :: initCapTypeEnv
             if cty.hasRefs then
@@ -1353,6 +1411,11 @@ private def elabModule {brands : List BrandMeta}
             if si.ty.hasRefs then
               specDepNames := addSpecDeps pm.file.modName pm.depNames specDepNames
                 (imp.resolvedMod :: si.ty.predMods)
+          else if let some csi := lookupAssoc srcInfo.exportedCapShapes n.imported then
+            initCapShapeScope := (n.localName, { csi with isRuntime := true }) :: initCapShapeScope
+            if csi.shape.hasRefs then
+              specDepNames := addSpecDeps pm.file.modName pm.depNames specDepNames
+                (imp.resolvedMod :: csi.shape.predMods)
   let pass1TypeNames := pm.typeEnv.map (·.1) ++ pm.varEnv.map (·.1)
   let pass1ShapeNames := pm.file.decls.filterMap fun
     | .shapeDecl _ n _ _ => some n
@@ -1363,6 +1426,7 @@ private def elabModule {brands : List BrandMeta}
     refTypeEnv      := initRefTypeEnv
     refVarEnv       := initRefVarEnv
     shapeScope      := initShapeScope
+    capShapeScope   := initCapShapeScope
     capTypeEnv      := initCapTypeEnv
     predScope       := []
     invalidPredInfo := []
@@ -1386,10 +1450,12 @@ private def elabModule {brands : List BrandMeta}
   let referencedPreds := collectReferencedPreds pm.file.decls
   let res ← bindImports env depInfos depCtx .nil [] [] referencedPreds pm.file.decls valueImps
   let surface : ModSurfaceMeta := {
-    modName  := pm.file.modName
-    filePath := pm.file.filePath
-    exports  := res.exports
-    depNames := pm.depNames
+    modName         := pm.file.modName
+    filePath        := pm.file.filePath
+    exports         := res.exports
+    depNames        := pm.depNames
+    exportedShapes  := res.exportedShapes.map (·.1) ++ res.exportedCapShapes.map (·.1)
+    exportedSecrets := res.exportedSecrets
   }
   let impTys := depInfos.map (fun d => exportsToRTy d.cm.surface.exports)
   let contracts : ModContractInfo (projectPol brands) surface impTys := {
@@ -1408,15 +1474,16 @@ private def elabModule {brands : List BrandMeta}
     effFns     := res.effFns
   }
   pure {
-    modIdx           := curModIdx
-    cm               := cm
-    exportedRefTypes := res.exportedRefTypes.map fun (k, τ) => (k, τ.pinSelf curModIdx)
-    exportedRefVars  := res.exportedRefVars.map fun (k, vfs) => (k, pinRefVariantList curModIdx vfs)
-    exportedShapes   := res.exportedShapes.map fun (k, si) => (k, { si with ty := si.ty.pinSelf curModIdx })
-    exportedCapTypes := res.exportedCapTypes.map fun (k, c) => (k, c.pinSelf curModIdx)
-    exportedEffFns   := res.exportedEffFns
-    exportedPreds    := res.exportedPreds.map fun (k, ⟨c, pr⟩) => (k, ⟨c, pr.pinSelf curModIdx⟩)
-    exportedValRefs  := res.exportedValRefs.map fun (k, τ) => (k, τ.pinSelf curModIdx)
+    modIdx            := curModIdx
+    cm                := cm
+    exportedRefTypes  := res.exportedRefTypes.map fun (k, τ) => (k, τ.pinSelf curModIdx)
+    exportedRefVars   := res.exportedRefVars.map fun (k, vfs) => (k, pinRefVariantList curModIdx vfs)
+    exportedShapes    := res.exportedShapes.map fun (k, si) => (k, { si with ty := si.ty.pinSelf curModIdx })
+    exportedCapShapes := res.exportedCapShapes.map fun (k, csi) => (k, { csi with shape := csi.shape.pinSelf curModIdx })
+    exportedCapTypes  := res.exportedCapTypes.map fun (k, c) => (k, c.pinSelf curModIdx)
+    exportedEffFns    := res.exportedEffFns
+    exportedPreds     := res.exportedPreds.map fun (k, ⟨c, pr⟩) => (k, ⟨c, pr.pinSelf curModIdx⟩)
+    exportedValRefs   := res.exportedValRefs.map fun (k, τ) => (k, τ.pinSelf curModIdx)
   }
 
 /-! ## 3. Entrypoint `checkProject` -/

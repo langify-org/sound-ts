@@ -264,12 +264,14 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
     assert.equal(releasedTxId, "tx-42");
   });
 
-  it("boundary([DataShapes...], (data..., caps...): Eff<...>) validates data, quarantines cap records, and rejects raw functions/hazards", async () => {
+  it("boundary([DataShapes..., CapShapes...], (data..., caps...): Eff<...>) validates data, per-slot (name, resShape) caps, and rejects swaps/weak shapes/raw functions/hazards", async () => {
     const NonNegShape = Shape.refined(Shape.big, (n) => n >= 0n);
+    const DbHandleShape = Shape.record({ id: Shape.str });
     const logCap = Eff.capability("log", Shape.str, (s: string) => `logged:${s}`);
+    const otherCap = Eff.capability("other", Shape.str, (s: string) => `other:${s}`);
     const dbRes = Eff.resource(
       "db",
-      Shape.record({ id: Shape.str }),
+      DbHandleShape,
       (k: string) => ({ id: k }),
       () => {},
     );
@@ -279,8 +281,13 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
       readonly db: Resource<"db", string, { readonly id: string }>;
     };
 
+    const MyCapsShape = Shape.capRecord({
+      log: Shape.cap("log", Shape.str),
+      db: Shape.res("db", DbHandleShape),
+    });
+
     const entry = boundary(
-      [NonNegShape],
+      [NonNegShape, MyCapsShape],
       (n, caps: MyCaps): Eff<"log" | "db", string> =>
         Eff.bracket(caps.db, "h1", (h) =>
           Eff.do(function* () {
@@ -308,6 +315,51 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
       () => entry(5n, { log: logCap, db: {} as MyCaps["db"] }),
       TypeError,
     );
+    // Per-slot hardening: name swap, wrong resShape, resource in cap slot, cap in res slot, missing/extra fields
+    assert.throws(
+      () => entry(5n, { log: otherCap as unknown as MyCaps["log"], db: dbRes }),
+      /capability name mismatch/,
+    );
+    assert.throws(
+      () =>
+        entry(5n, {
+          log: Eff.capability("log", Shape.big, () => 1n) as unknown as MyCaps["log"],
+          db: dbRes,
+        }),
+      /response Shape does not match/,
+    );
+    assert.throws(
+      () =>
+        entry(5n, {
+          log: dbRes as unknown as MyCaps["log"],
+          db: dbRes,
+        }),
+      /expected Capability 'log'/,
+    );
+    assert.throws(
+      () =>
+        entry(5n, {
+          log: logCap,
+          db: logCap as unknown as MyCaps["db"],
+        }),
+      /expected Resource 'db'/,
+    );
+    assert.throws(
+      () =>
+        entry(5n, {
+          log: logCap,
+          db: Eff.resource("db", Shape.record({ wrong: Shape.str }), () => ({ wrong: "x" }), () => {}) as unknown as MyCaps["db"],
+        }),
+      /handle Shape does not match/,
+    );
+    assert.throws(
+      () => entry(5n, { log: logCap } as unknown as MyCaps),
+      /missing required capability\/resource field/,
+    );
+    assert.throws(
+      () => entry(5n, { log: logCap, db: dbRes, extra: otherCap } as unknown as MyCaps),
+      /unexpected extra field/,
+    );
     const getterCaps = {
       get log() {
         return logCap;
@@ -324,13 +376,53 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
 
     // Non-Eff return from effectful boundary with trailing cap param MUST throw TypeError
     const forgedNonEff = boundary(
-      [Shape.str],
+      [Shape.str, MyCapsShape],
       ((_s: string, _c: MyCaps) => "not-an-eff") as unknown as (
         s: string,
         c: MyCaps,
       ) => Eff<"log", string>,
     );
     assert.throws(() => forgedNonEff("hi", { log: logCap, db: dbRes }), TypeError);
+
+    // Weak unrefined capability resShape rejected when Shape.refined expected!
+    const isPos = (n: bigint): boolean => n > 0n;
+    const PosShape = Shape.refined(Shape.big, isPos);
+    const PosCapShape = Shape.cap("score", PosShape);
+    const scoreEntry = boundary(
+      [Shape.str, PosCapShape],
+      (k, score: Capability<"score", string, bigint>): Eff<"score", bigint> => score(k),
+    );
+    const strongScore = Eff.capability("score", PosShape, () => 42n);
+    const weakScore = Eff.capability("score", Shape.big, () => -99n);
+    const differentPredScore = Eff.capability("score", Shape.refined(Shape.big, (n) => n >= 0n), () => 0n);
+    assert.deepEqual(await Eff.run(scoreEntry("k", strongScore)), { kind: "ok", value: 42n });
+    assert.throws(() => scoreEntry("k", weakScore), /response Shape does not match/);
+    assert.throws(() => scoreEntry("k", differentPredScore), /response Shape does not match/);
+
+    // Swapping two capabilities inside a capRecord via `as any` throws TypeError!
+    const DualCapsShape = Shape.capRecord({
+      fraud: Shape.cap("fraud", Shape.bool),
+      log: Shape.cap("log", Shape.str),
+    });
+    const dualEntry = boundary(
+      [Shape.str, DualCapsShape],
+      (
+        s,
+        caps: {
+          readonly fraud: Capability<"fraud", string, boolean>;
+          readonly log: Capability<"log", string, string>;
+        },
+      ): Eff<"fraud" | "log", string> =>
+        Eff.do(function* () {
+          const ok = yield* caps.fraud(s);
+          return yield* caps.log(ok ? "ok" : "no");
+        }),
+    );
+    const fraudCap = Eff.capability("fraud", Shape.bool, () => true);
+    assert.throws(
+      () => dualEntry("ord-1", { fraud: logCap, log: fraudCap } as any),
+      /capability name mismatch/,
+    );
 
     // 0-cap Eff boundary works cleanly
     const pureEffEntry = boundary([NonNegShape], (n): Eff<never, bigint> => Eff.pure(n + 1n));
@@ -748,7 +840,7 @@ export const f = (): Eff<never, bigint> => {
     }
   });
 
-  it("supports boundary([DataShapes...], (data..., caps...): Eff<...>) with [boundary]/[internal] manifest, E_BOUNDARY_UNREFINED_SHAPE, and rejects Brand/Opaque/cap shapes", () => {
+  it("supports boundary([DataShapes..., CapShapes...], (data..., caps...): Eff<...>) with [boundary]/[internal] manifest, per-slot CapShape verification, E_BOUNDARY_UNREFINED_SHAPE, and rejects Brand/Opaque/cap shapes", () => {
     const okRes = checkSources({
       "svc.sound.ts": `
 import { Eff, Shape, boundary, type Capability, type Data, type InferShape, type Refined } from "sound-ts";
@@ -761,8 +853,12 @@ export type Caps = Data<{
   log: Capability<"log", bigint, string>;
 }>;
 
+export const CapsShape = Shape.capRecord({
+  log: Shape.cap("log", Shape.str),
+});
+
 export const entryEff = boundary(
-  [NonNegShape],
+  [NonNegShape, CapsShape],
   (n: NonNeg, caps: Caps): Eff<"log", bigint> =>
     Eff.do(function* () {
       yield* caps.log(n);
@@ -799,7 +895,7 @@ import { Eff, Shape, boundary, type Capability, type Refined } from "sound-ts";
 const isNonNeg = (n: bigint): boolean => n >= 0n;
 type NonNeg = Refined<bigint, typeof isNonNeg>;
 export const f = boundary(
-  [Shape.big],
+  [Shape.big, Shape.cap("log", Shape.str)],
   (n: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", bigint> =>
     Eff.do(function* () { yield* log(n); return n; }),
 );
@@ -815,7 +911,7 @@ import { Brand, Eff, Shape, boundary, type Capability, type Infer } from "sound-
 const Tok = Brand("Tok", Shape.str);
 type Tok = Infer<typeof Tok>;
 export const f = boundary(
-  [Shape.str],
+  [Shape.str, Shape.cap("log", Shape.str)],
   (t: Tok, log: Capability<"log", string, string>): Eff<"log", string> => log(t),
 );
 `,
@@ -823,7 +919,7 @@ export const f = boundary(
     assert.equal(brandRes.ok, false);
     assert.equal(brandRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
 
-    // 3. Passing a Shape for a capability param -> E_BOUNDARY_TYPE_MISMATCH
+    // 3. Passing a data Shape for a capability param -> E_BOUNDARY_TYPE_MISMATCH
     const capShapeRes = checkSources({
       "bad_cap_shape.sound.ts": `
 import { Eff, Shape, boundary, type Capability } from "sound-ts";
@@ -836,19 +932,260 @@ export const f = boundary(
     assert.equal(capShapeRes.ok, false);
     assert.equal(capShapeRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
 
-    // 4. Data parameter after capability parameter / missing Shape -> E_BOUNDARY_TYPE_MISMATCH
+    // 4. Omitting CapShape on an Eff boundary function -> E_BOUNDARY_TYPE_MISMATCH
+    const omitCapShape = checkSources({
+      "omit_cap_shape.sound.ts": `
+import { Eff, Shape, boundary, type Capability } from "sound-ts";
+export const f = boundary(
+  [Shape.str],
+  (s: string, log: Capability<"log", string, string>): Eff<"log", string> => log(s),
+);
+`,
+    });
+    assert.equal(omitCapShape.ok, false);
+    assert.equal(omitCapShape.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 5. Data parameter after capability parameter -> E_BOUNDARY_TYPE_MISMATCH
     const orderRes = checkSources({
       "bad_order.sound.ts": `
 import { Eff, Shape, boundary, type Capability } from "sound-ts";
 export const f = boundary(
-  [Shape.str],
-  (s: string, n: bigint, log: Capability<"log", string, string>): Eff<"log", bigint> =>
-    Eff.do(function* () { yield* log(s); return n; }),
+  [Shape.cap("log", Shape.str), Shape.str],
+  (log: Capability<"log", string, string>, s: string): Eff<"log", string> => log(s),
 );
 `,
     });
     assert.equal(orderRes.ok, false);
     assert.equal(orderRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 6. Mismatched capability name in Shape.cap -> E_BOUNDARY_TYPE_MISMATCH
+    const badCapName = checkSources({
+      "bad_cap_name.sound.ts": `
+import { Eff, Shape, boundary, type Capability } from "sound-ts";
+export const f = boundary(
+  [Shape.str, Shape.cap("other", Shape.str)],
+  (s: string, log: Capability<"log", string, string>): Eff<"log", string> => log(s),
+);
+`,
+    });
+    assert.equal(badCapName.ok, false);
+    assert.equal(badCapName.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 7. Resource vs Capability mismatch -> E_BOUNDARY_TYPE_MISMATCH
+    const badResKind = checkSources({
+      "bad_res_kind.sound.ts": `
+import { Eff, Shape, boundary, type Resource } from "sound-ts";
+export const f = boundary(
+  [Shape.str, Shape.cap("db", Shape.str)],
+  (s: string, db: Resource<"db", string, string>): Eff<"db", string> =>
+    Eff.bracket(db, s, (h) => Eff.pure(h)),
+);
+`,
+    });
+    assert.equal(badResKind.ok, false);
+    assert.equal(badResKind.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 8. Unrefined resShape on Capability / handleShape on Resource -> E_BOUNDARY_UNREFINED_SHAPE
+    const unrefCapRes = checkSources({
+      "unref_cap_res.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type Refined } from "sound-ts";
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+type NonNeg = Refined<bigint, typeof isNonNeg>;
+export const f = boundary(
+  [Shape.str, Shape.cap("get", Shape.big)],
+  (s: string, get: Capability<"get", string, NonNeg>): Eff<"get", NonNeg> => get(s),
+);
+`,
+    });
+    assert.equal(unrefCapRes.ok, false);
+    assert.equal(unrefCapRes.diagnostics?.[0]?.code, "E_BOUNDARY_UNREFINED_SHAPE");
+
+    const unrefResHandle = checkSources({
+      "unref_res_handle.sound.ts": `
+import { Eff, Shape, boundary, type Refined, type Resource } from "sound-ts";
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+type NonNeg = Refined<bigint, typeof isNonNeg>;
+export const f = boundary(
+  [Shape.str, Shape.res("db", Shape.big)],
+  (s: string, db: Resource<"db", string, NonNeg>): Eff<"db", NonNeg> =>
+    Eff.bracket(db, s, (h) => Eff.pure(h)),
+);
+`,
+    });
+    assert.equal(unrefResHandle.ok, false);
+    assert.equal(unrefResHandle.diagnostics?.[0]?.code, "E_BOUNDARY_UNREFINED_SHAPE");
+
+    // 9. Shape.capRecord missing/extra field -> E_BOUNDARY_TYPE_MISMATCH
+    const badCapRecFields = checkSources({
+      "bad_cap_rec.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type Data } from "sound-ts";
+type Caps = Data<{
+  a: Capability<"a", string, string>;
+  b: Capability<"b", string, string>;
+}>;
+const BadShape = Shape.capRecord({ a: Shape.cap("a", Shape.str) });
+export const f = boundary(
+  [Shape.str, BadShape],
+  (s: string, caps: Caps): Eff<"a", string> => caps.a(s),
+);
+`,
+    });
+    assert.equal(badCapRecFields.ok, false);
+    assert.equal(badCapRecFields.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 10. Reject using Shape.cap / Shape.res / Shape.capRecord inside Brand / Opaque / Secret / Shape.record / InferShape
+    const capShapeInDataCases: readonly (readonly [string, string])[] = [
+      [
+        "Brand with Shape.cap",
+        `import { Brand, Shape } from "sound-ts"; export const B = Brand("B", Shape.cap("x", Shape.str));`,
+      ],
+      [
+        "Opaque with named CapShape",
+        `import { Opaque, Shape } from "sound-ts"; const C = Shape.cap("x", Shape.str); export const O = Opaque("O", C);`,
+      ],
+      [
+        "Secret with Shape.res",
+        `import { Secret, Shape } from "sound-ts"; export const S = Secret("S", Shape.res("db", Shape.str));`,
+      ],
+      [
+        "Shape.record containing Shape.cap",
+        `import { Shape } from "sound-ts"; export const R = Shape.record({ x: Shape.cap("x", Shape.str) });`,
+      ],
+      [
+        "Shape.record containing named CapRecordShape",
+        `import { Shape } from "sound-ts"; const C = Shape.capRecord({ a: Shape.cap("a", Shape.str) }); export const R = Shape.record({ c: C });`,
+      ],
+      [
+        "InferShape over CapShape",
+        `import { Shape, type InferShape } from "sound-ts"; const C = Shape.cap("x", Shape.str); export type Bad = InferShape<typeof C>;`,
+      ],
+    ];
+    for (const [label, src] of capShapeInDataCases) {
+      const r = checkSources({ "bad_cap_in_data.sound.ts": src });
+      assert.equal(r.ok, false, `${label} should fail`);
+      assert.equal(
+        r.diagnostics?.[0]?.code,
+        "E_UNSUPPORTED_SHAPE",
+        `${label}: ${JSON.stringify(r.diagnostics)}`,
+      );
+    }
+  });
+
+  it("closes #13 (Strict Option A): forbids Brand and Opaque in Capability returns & Resource handles with E_CAP_BRAND_RETURN while allowing Secret", () => {
+    const forbiddenReturnCases: readonly (readonly [string, string])[] = [
+      [
+        "Capability returning direct Brand",
+        `
+import { Brand, Eff, Shape, type Capability, type Infer } from "sound-ts";
+export const Approved = Brand("Approved", Shape.str);
+export type Approved = Infer<typeof Approved>;
+export const f = (forge: Capability<"forge", string, Approved>): Eff<"forge", Approved> =>
+  forge("x");
+`,
+      ],
+      [
+        "Capability returning record containing Brand",
+        `
+import { Brand, Eff, Shape, type Capability, type Data, type Infer } from "sound-ts";
+export const Approved = Brand("Approved", Shape.str);
+export type Approved = Infer<typeof Approved>;
+type Resp = Data<{ ok: boolean; id: Approved }>;
+export const f = (forge: Capability<"forge", string, Resp>): Eff<"forge", Resp> =>
+  forge("x");
+`,
+      ],
+      [
+        "Capability returning List<Opaque>",
+        `
+import { Eff, Opaque, Shape, type Capability, type Infer, type List } from "sound-ts";
+export const UserId = Opaque("UserId", Shape.str);
+export type UserId = Infer<typeof UserId>;
+export const f = (listUsers: Capability<"listUsers", string, List<UserId>>): Eff<"listUsers", List<UserId>> =>
+  listUsers("all");
+`,
+      ],
+      [
+        "Capability returning optional Brand",
+        `
+import { Brand, Eff, Shape, type Capability, type Infer } from "sound-ts";
+export const Token = Brand("Token", Shape.str);
+export type Token = Infer<typeof Token>;
+export const f = (getTok: Capability<"getTok", string, Token | undefined>): Eff<"getTok", Token | undefined> =>
+  getTok("k");
+`,
+      ],
+      [
+        "Capability returning union containing Opaque",
+        `
+import { Eff, Opaque, Shape, type Capability, type Data, type Infer } from "sound-ts";
+export const Money = Opaque("Money", Shape.big);
+export type Money = Infer<typeof Money>;
+type Resp = Data<{ kind: "ok"; amount: Money } | { kind: "err"; msg: string }>;
+export const f = (fetchAmt: Capability<"fetchAmt", string, Resp>): Eff<"fetchAmt", Resp> =>
+  fetchAmt("k");
+`,
+      ],
+      [
+        "Resource returning Brand handle",
+        `
+import { Brand, Eff, Shape, type Infer, type Resource } from "sound-ts";
+export const ConnToken = Brand("ConnToken", Shape.str);
+export type ConnToken = Infer<typeof ConnToken>;
+export const f = (db: Resource<"db", string, ConnToken>): Eff<"db", string> =>
+  Eff.bracket(db, "main", (h) => Eff.pure(h));
+`,
+      ],
+      [
+        "Resource returning record containing Opaque handle",
+        `
+import { Eff, Opaque, Shape, type Data, type Infer, type Resource } from "sound-ts";
+export const TxSecretId = Opaque("TxSecretId", Shape.str);
+export type TxSecretId = Infer<typeof TxSecretId>;
+type TxHandle = Data<{ txId: TxSecretId }>;
+export const f = (db: Resource<"db", string, TxHandle>): Eff<"db", string> =>
+  Eff.bracket(db, "main", (_h) => Eff.pure("ok"));
+`,
+      ],
+    ];
+
+    for (const [label, src] of forbiddenReturnCases) {
+      const res = checkSources({ "cap_brand.sound.ts": src });
+      assert.equal(res.ok, false, `${label} should fail`);
+      assert.equal(
+        res.diagnostics?.[0]?.code,
+        "E_CAP_BRAND_RETURN",
+        `${label}: ${JSON.stringify(res.diagnostics)}`,
+      );
+    }
+
+    // Secret in capability args AND Secret in capability return (with Shape.secret) MUST still succeed,
+    // and passing a Brand/Opaque OUT as a capability argument is also sound and allowed!
+    const allowedRes = checkSources({
+      "cap_ok.sound.ts": `
+import { Brand, Eff, Secret, Shape, boundary, type Capability, type Data, type Infer } from "sound-ts";
+export const ApiKey = Secret("ApiKey", Shape.str);
+export type ApiKey = Infer<typeof ApiKey>;
+export const OrderTag = Brand("OrderTag", Shape.str);
+export type OrderTag = Infer<typeof OrderTag>;
+type Caps = Data<{
+  loadKey: Capability<"loadKey", string, ApiKey>;
+  send: Capability<"send", { readonly tag: OrderTag; readonly key: ApiKey }, string>;
+}>;
+const CapsShape = Shape.capRecord({
+  loadKey: Shape.cap("loadKey", Shape.secret(ApiKey)),
+  send: Shape.cap("send", Shape.str),
+});
+export const run = boundary(
+  [Shape.str, CapsShape],
+  (id: string, caps: Caps): Eff<"loadKey" | "send", string> =>
+    Eff.do(function* () {
+      const key = yield* caps.loadKey(id);
+      return yield* caps.send({ tag: OrderTag.wrap(id), key });
+    }),
+);
+`,
+    });
+    assert.equal(allowedRes.ok, true, JSON.stringify(allowedRes));
   });
 
   it("proves return-type Σ-refinement Eff<Cap, Refined<R, typeof inv>> at PROVED [P] via frozen Verify/Arith and refutes buggy return at REFUTED [P]", () => {
@@ -863,7 +1200,7 @@ export type NonNeg = InferShape<typeof NonNegShape>;
 export type Pos = Refined<bigint, typeof isPos>;
 
 export const bump = boundary(
-  [NonNegShape],
+  [NonNegShape, Shape.cap("log", Shape.str)],
   (x: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", Pos> =>
     Eff.do(function* () {
       yield* log(x);
@@ -893,7 +1230,7 @@ export type NonNeg = InferShape<typeof NonNegShape>;
 export type Pos = Refined<bigint, typeof isPos>;
 
 export const badBump = boundary(
-  [NonNegShape],
+  [NonNegShape, Shape.cap("log", Shape.str)],
   (x: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", Pos> =>
     Eff.do(function* () {
       yield* log(x);

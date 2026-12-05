@@ -150,7 +150,7 @@ assert.equal(parsed.ok, true);
 assert.equal(Object.isFrozen(parsed.value), true);
 
 const cjsCap = cjs.Eff.capability("ping", cjs.Shape.str, (s) => "pong:" + s);
-const esmEffBoundary = esmBoundary([cjs.Shape.str], (s, cap) => cap(s));
+const esmEffBoundary = esmBoundary([cjs.Shape.str, cjs.Shape.cap("ping", cjs.Shape.str)], (s, cap) => cap(s));
 const effRes = await EsmEff.run(esmEffBoundary("hi", cjsCap));
 assert.deepEqual(effRes, { kind: "ok", value: "pong:hi" });
 console.log("CJS_ESM_VAULT_SHARED_OK");

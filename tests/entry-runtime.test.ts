@@ -643,7 +643,7 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     void _badEnv;
   });
 
-  it("enforces compile-time and runtime Effect boundary & capability Shape contracts", async () => {
+  it("enforces compile-time and runtime Effect boundary & per-slot capability Shape contracts", async () => {
     const PosShape = Shape.refined(Shape.big, (n) => n > 0n);
     const ResShape = Shape.record({ ok: Shape.bool });
     type Caps = Data<{
@@ -651,8 +651,13 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
       db: Resource<"db", string, string>;
     }>;
 
+    const CapsShape = Shape.capRecord({
+      ping: Shape.cap("ping", ResShape),
+      db: Shape.res("db", Shape.str),
+    });
+
     const okEntry = boundary(
-      [PosShape],
+      [PosShape, CapsShape],
       (n, caps: Caps): Eff<"ping" | "db", boolean> =>
         Eff.bracket(caps.db, "k", (_h) =>
           Eff.do(function* () {
@@ -680,13 +685,45 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
       TypeError,
     );
 
-    // Compile-time checks: non-CapArg trailing param and non-Eff return with extra param rejected
-    // @ts-expect-error trailing non-capability parameter must be rejected by boundary
-    const _badTail = boundary([PosShape], (n: bigint, bad: bigint): Eff<never, bigint> => Eff.pure(n + bad));
-    // @ts-expect-error non-Eff return with trailing capability parameter must be rejected
-    const _badRet = boundary([PosShape], (n: bigint, _caps: Caps): bigint => n);
-    void _badTail;
-    void _badRet;
+    // Runtime vault isolation: CapShape/ResShape/CapRecordShape NEVER accepted by data Shapes/Brand/Opaque/Secret/safeParse
+    const pingCapShape = Shape.cap("ping", ResShape);
+    const dbResShape = Shape.res("db", Shape.str);
+    assert.throws(() => Shape.record({ c: pingCapShape as unknown as Shape<string> }), TypeError);
+    assert.throws(() => Shape.safeParse(pingCapShape as unknown as Shape<string>, caps.ping), TypeError);
+    assert.throws(() => Brand("BadCapBrand", pingCapShape as unknown as Shape<string>), TypeError);
+    assert.throws(() => Opaque("BadCapOpaque", dbResShape as unknown as Shape<string>), TypeError);
+    assert.throws(() => Secret("BadCapSecret", CapsShape as unknown as Shape<string>), TypeError);
+    assert.throws(() => Shape.capRecord({}), TypeError);
+    assert.throws(
+      () => Shape.capRecord({ bad: Shape.str as unknown as typeof pingCapShape }),
+      TypeError,
+    );
+
+    // Compile-time + runtime checks: omitting CapShape, wrong cap name, data after cap, non-Eff return rejected
+    assert.throws(
+      () =>
+        // @ts-expect-error trailing non-capability parameter without Shape must be rejected by boundary
+        boundary([PosShape], (n: bigint, bad: bigint): Eff<never, bigint> => Eff.pure(n + bad)),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        // @ts-expect-error omitting CapShape on Eff boundary must be rejected by boundary
+        boundary([PosShape], (n: bigint, _caps: Caps): Eff<never, bigint> => Eff.pure(n)),
+      TypeError,
+    );
+    assert.throws(
+      () =>
+        // @ts-expect-error data Shape after CapShape must be rejected
+        boundary([Shape.cap("a", Shape.str), Shape.str], (_c: Capability<"a", string, string>, s: string): Eff<"a", string> => Eff.pure(s)),
+      TypeError,
+    );
+    // @ts-expect-error non-Eff return with capability Shape must be rejected at compile time
+    const _badRet = boundary([PosShape, CapsShape], (n: bigint, _caps: Caps): bigint => n);
+    // @ts-expect-error capability name mismatch between Shape.cap and Capability<Name, ...> must be rejected
+    const _badName = boundary([Shape.cap("wrong", Shape.str)], (_c: Capability<"right", string, string>): Eff<"right", string> => Eff.pure("x"));
+    assert.throws(() => _badRet(3n, caps), TypeError);
+    void _badName;
   });
 
   it("supports List<T>, Shape.list validation & deep-freezing, array return cloning, and host-hazard hardening", () => {

@@ -386,8 +386,14 @@ export type Caps = Data<{
   db: Resource<"db", string, { readonly tx: string }>;
 }>;
 
+export const CapsShape = Shape.capRecord({
+  send: Shape.cap("send", Shape.big),
+  auth: Shape.cap("auth", Shape.str),
+  db: Shape.res("db", Shape.record({ tx: Shape.str })),
+});
+
 export const processItems = boundary(
-  [Shape.list(Shape.str)],
+  [Shape.list(Shape.str), CapsShape],
   (xs, caps: Caps): Eff<"send" | "db", List<bigint>> =>
     Eff.do(function* () {
       const results = yield* Eff.forEach(xs, (item) =>

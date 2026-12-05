@@ -77,6 +77,14 @@ export type OrderCaps = Data<{
   log: Capability<"log", LogEntry, string>;
 }>;
 
+export const OrderCapsShape = Shape.capRecord({
+  fraud: Shape.cap("fraud", FraudResShape),
+  stock: Shape.cap("stock", StockResShape),
+  db: Shape.res("db", DbTxShape),
+  gateway: Shape.cap("gateway", GatewayResShape),
+  log: Shape.cap("log", LogResShape),
+});
+
 export type OrderServiceResult = Data<
   | {
       kind: "completed";
@@ -97,7 +105,7 @@ export type OrderServiceResult = Data<
 >;
 
 export const processOrder = boundary(
-  [CheckoutInputShape],
+  [CheckoutInputShape, OrderCapsShape],
   (
     input: CheckoutInput,
     caps: OrderCaps,

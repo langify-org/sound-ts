@@ -181,19 +181,41 @@ structure ContractDiagJson where
   deriving Repr, ToJson
 
 structure ModuleManifestJson where
-  modName     : String
-  filePath    : String
-  deps        : List String
-  exports     : List (String × String)
-  brands      : List BrandManifestJson
-  secrets     : List String
-  wrapGates   : List WrapGateJson
-  grade       : String
-  stratum     : String
-  contracts   : List ContractManifestJson
-  effects     : List EffFnManifestJson
-  obligations : List OblReportJson
-  deriving Repr, ToJson
+  modName         : String
+  filePath        : String
+  deps            : List String
+  exports         : List (String × String)
+  exportKinds     : List (String × String)
+  shapes          : List String
+  exportedSecrets : List String
+  brands          : List BrandManifestJson
+  secrets         : List String
+  wrapGates       : List WrapGateJson
+  grade           : String
+  stratum         : String
+  contracts       : List ContractManifestJson
+  effects         : List EffFnManifestJson
+  obligations     : List OblReportJson
+  deriving Repr
+
+instance : ToJson ModuleManifestJson where
+  toJson m := Json.mkObj [
+    ("modName",         toJson m.modName),
+    ("filePath",        toJson m.filePath),
+    ("deps",            toJson m.deps),
+    ("exports",         toJson m.exports),
+    ("exportKinds",     Json.mkObj (m.exportKinds.map fun (k, v) => (k, Json.str v))),
+    ("shapes",          toJson m.shapes),
+    ("exportedSecrets", toJson m.exportedSecrets),
+    ("brands",          toJson m.brands),
+    ("secrets",         toJson m.secrets),
+    ("wrapGates",       toJson m.wrapGates),
+    ("grade",           toJson m.grade),
+    ("stratum",         toJson m.stratum),
+    ("contracts",       toJson m.contracts),
+    ("effects",         toJson m.effects),
+    ("obligations",     toJson m.obligations)
+  ]
 
 structure CheckReportJson where
   schemaVersion    : Nat := soundTsSchemaVersion
@@ -378,23 +400,33 @@ def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckRepor
           ensExpr := if dumpIr then some (prettyTerm ("res" :: pNames) 0 ec.ens) else none
         }
     let oblJsons := pbtRes.obligations.map oblToJson
+    let pureExportKinds : List (String × String) := sm.exports.map fun (n, s) =>
+      let kind := match s with
+        | .fn f  => if f.isBoundary then "boundary" else "internal"
+        | .val _ => "value"
+      (n, kind)
+    let effExportKinds : List (String × String) := cm.effFns.map fun fn =>
+      (fn.fnName, if fn.isBoundary then "boundary" else "internal")
     {
-      modName     := sm.modName
-      filePath    := sm.filePath
-      deps        := sm.depNames
-      exports     := sm.exports.map fun (n, s) =>
+      modName         := sm.modName
+      filePath        := sm.filePath
+      deps            := sm.depNames
+      exports         := sm.exports.map fun (n, s) =>
         let tag := match s with
           | .fn f => if f.isBoundary then "[boundary] " else "[internal] "
           | .val _ => "[value] "
         (n, tag ++ s.pretty)
-      brands      := brandJsons
-      secrets     := secretTags
-      wrapGates   := gates
-      grade       := pbtRes.grade.pretty
-      stratum     := stratumLabel pbtRes.stratum
-      contracts   := contractJsons
-      effects     := effJsons
-      obligations := oblJsons
+      exportKinds     := pureExportKinds ++ effExportKinds
+      shapes          := dedupStrings sm.exportedShapes
+      exportedSecrets := dedupStrings sm.exportedSecrets
+      brands          := brandJsons
+      secrets         := secretTags
+      wrapGates       := gates
+      grade           := pbtRes.grade.pretty
+      stratum         := stratumLabel pbtRes.stratum
+      contracts       := contractJsons
+      effects         := effJsons
+      obligations     := oblJsons
     }
   let allRefuted : List OblReportJson :=
     modList.flatMap fun m => m.obligations.filter (fun o => o.verdict == "REFUTED")
