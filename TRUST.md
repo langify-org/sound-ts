@@ -11,6 +11,8 @@ SoundTS separates **machine-checked proofs (`[P]`)** from **empirical testing (`
 | **`VACUOUS [E]`** | Precondition is unsatisfiable or too sparse to reach the distinct-sample threshold. Reported honestly as `[E]` rather than silently passing. |
 | **`REFUTED [P]`** | Falsified by a concrete counterexample re-verified by the theorem-backed witness checker (`SoundTs/Verify/Witness.lean`). Fails verification (`ok: false`, exit 1). |
 
+**Per-claim ledger (`claims` / `given:`):** Alongside the conservative whole-module grade (`module.grade` / `module.stratum`), SoundTS reports a per-claim grade for each exported contract or effect together with its transitive referenced dependencies (`given: [...]`). If dependency graph traversal exhausts fuel, it fails closed to `[T]`. Until a formal per-claim frame lemma is proved in Lean, a claim-level `[P]` inside a non-`[P]` module relies on the unproved Frontend's dependency graph scan (whereas a whole-module `[P]` is backed directly by `verifiedProject_transitive_contracts_gradedCert`).
+
 ## 2. Exact Trusted Computing Base (TCB)
 
 Any bug in the following components can invalidate guarantees claimed at `[P]`:
@@ -19,7 +21,7 @@ Any bug in the following components can invalidate guarantees claimed at `[P]`:
 2. **`SoundTs/Model/` & `SoundTs/Verify/`**: The formal semantics, 2-bit boundary policies, algebraic-effect model, finite-domain/linear-arithmetic dischargers, and witness verifier (strictly isolated via 8 `.olean` layer-boundary rule groups / 17 closures).
 3. **Unproved `SoundTs/Frontend/`**: Total, `partial`-free TypeScript CST → IR → `VerifiedProject` elaborator. **Not** proved equivalent to TypeScript/JS in Lean; guarded by Lean leaf spell-check (`verifyLeavesSpellSource`) and bit-for-bit `Lean ≡ V8` differential oracle tests (`tests/differential.test.ts`, `tests/self-host-cli.test.ts`).
 4. **`packages/sound-ts` runtime**: Module-private `WeakMap` vaults (`shapeVault`, `capShapeVault`, `secretVault`, `capVault`, `resVault`, `effVault`), single-realm load guard, `boundary(...)` validation/deep-freeze, and inbound capability/resource `Shape` quarantine.
-5. **`snapshot.ts`, TS parser & V8 execution parity**: Syntax-only `ts.createSourceFile` CST extraction and direct Node.js `erasableSyntaxOnly` type-stripping on V8. Callers **must not** transpile/downlevel `function*` generators or `bigint`, and must deduplicate `"sound-ts"` to one instance per JS realm.
+5. **`snapshot.ts`, TS parser & V8 execution parity**: Syntax-only `ts.createSourceFile` CST extraction and erasure-only TypeScript execution on V8 — including direct Node.js `erasableSyntaxOnly` type-stripping and erasure-only `tsc` ESM/CJS emit (`target >= ES2022`). Callers **must not** transpile/downlevel `function*` generators or `bigint`, and must deduplicate `"sound-ts"` to one instance per JS realm.
 6. **Prebuilt `sound-ts-kernel` binary**: Platform binary distributed via `@sound-ts/kernel-<os>-<arch>` (version-matched against `@sound-ts/cli`) or built from source with `lake build`.
 
 ## 3. Threat Model

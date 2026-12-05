@@ -30,13 +30,7 @@ export const soundTsEslintConfig: SoundTsEslintFlatConfig = Object.freeze({
   name: "sound-ts/verified-modules",
   files: Object.freeze(["**/*.sound.ts"]),
   rules: Object.freeze({
-    "no-unused-vars": Object.freeze([
-      "error",
-      Object.freeze({
-        varsIgnorePattern: SOUND_TS_UNUSED_VARS_IGNORE_PATTERN,
-        argsIgnorePattern: "^_",
-      }),
-    ]),
+    "no-unused-vars": "off",
     "@typescript-eslint/no-unused-vars": Object.freeze([
       "error",
       Object.freeze({

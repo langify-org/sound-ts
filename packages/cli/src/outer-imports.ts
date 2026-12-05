@@ -71,6 +71,31 @@ function spanAt(sf: ts.SourceFile, pos: number): { readonly line: number; readon
   return { line: line + 1, col: character + 1 };
 }
 
+function looksLikeSoundSpecifier(specifier: string): boolean {
+  return /(?:^|\/)[^/]+\.sound(?:\.(?:[cm]?ts|[cm]?js))?$/.test(specifier);
+}
+
+function hasRuntimeImportSpecifiers(clause: ts.ImportClause | undefined): boolean {
+  if (!clause || clause.isTypeOnly) return false;
+  if (clause.name) return true;
+  const bindings = clause.namedBindings;
+  if (!bindings) return false;
+  if (ts.isNamespaceImport(bindings)) return true;
+  if (ts.isNamedImports(bindings)) {
+    return bindings.elements.some((el) => !el.isTypeOnly);
+  }
+  return false;
+}
+
+function hasRuntimeExportSpecifiers(stmt: ts.ExportDeclaration): boolean {
+  if (stmt.isTypeOnly) return false;
+  if (!stmt.exportClause || ts.isNamespaceExport(stmt.exportClause)) return true;
+  if (ts.isNamedExports(stmt.exportClause)) {
+    return stmt.exportClause.elements.some((el) => !el.isTypeOnly);
+  }
+  return false;
+}
+
 function resolveSoundModule(
   fromAbsFile: string,
   specifier: string,
@@ -160,8 +185,19 @@ export function checkOuterImports(
     for (const stmt of sf.statements) {
       if (ts.isImportDeclaration(stmt)) {
         if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-        const targetMod = resolveSoundModule(absFile, stmt.moduleSpecifier.text, modulesByAbsPath);
-        if (!targetMod) continue;
+        const spec = stmt.moduleSpecifier.text;
+        const targetMod = resolveSoundModule(absFile, spec, modulesByAbsPath);
+        if (!targetMod) {
+          if (looksLikeSoundSpecifier(spec) && hasRuntimeImportSpecifiers(stmt.importClause)) {
+            diagnostics.push({
+              filePath: relPath,
+              code: "E_OUTER_UNRESOLVED_SOUND_IMPORT",
+              message: `Outer code imports unresolved SoundTS module '${spec}'; include the target '*.sound.ts' file in the checked project or use a direct relative '.sound.ts'/'.sound.js' path.`,
+              span: spanAt(sf, stmt.moduleSpecifier.getStart(sf)),
+            });
+          }
+          continue;
+        }
 
         const clause = stmt.importClause;
         if (!clause || clause.isTypeOnly) continue;
@@ -200,8 +236,19 @@ export function checkOuterImports(
       } else if (ts.isExportDeclaration(stmt)) {
         if (stmt.isTypeOnly) continue;
         if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
-        const targetMod = resolveSoundModule(absFile, stmt.moduleSpecifier.text, modulesByAbsPath);
-        if (!targetMod) continue;
+        const spec = stmt.moduleSpecifier.text;
+        const targetMod = resolveSoundModule(absFile, spec, modulesByAbsPath);
+        if (!targetMod) {
+          if (looksLikeSoundSpecifier(spec) && hasRuntimeExportSpecifiers(stmt)) {
+            diagnostics.push({
+              filePath: relPath,
+              code: "E_OUTER_UNRESOLVED_SOUND_IMPORT",
+              message: `Outer code re-exports unresolved SoundTS module '${spec}'; include the target '*.sound.ts' file in the checked project or use a direct relative '.sound.ts'/'.sound.js' path.`,
+              span: spanAt(sf, stmt.moduleSpecifier.getStart(sf)),
+            });
+          }
+          continue;
+        }
 
         if (!stmt.exportClause || ts.isNamespaceExport(stmt.exportClause)) {
           diagnostics.push({
@@ -226,6 +273,27 @@ export function checkOuterImports(
         }
       }
     }
+
+    // Fail closed on dynamic `import("...sound...")` and CommonJS `require("...sound...")`
+    const walkDynamic = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+        const arg0 = node.arguments[0]!;
+        if (ts.isStringLiteralLike(arg0) && looksLikeSoundSpecifier(arg0.text)) {
+          const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+          const isRequireCall = ts.isIdentifier(node.expression) && node.expression.text === "require";
+          if (isDynamicImport || isRequireCall) {
+            diagnostics.push({
+              filePath: relPath,
+              code: "E_OUTER_NON_BOUNDARY_IMPORT",
+              message: `Outer code cannot dynamically load SoundTS module '${arg0.text}' via ${isDynamicImport ? "import()" : "require()"}; use static named imports of [boundary] exports, Shapes, Secrets, [value] constants, or 'import type'.`,
+              span: spanAt(sf, node.getStart(sf)),
+            });
+          }
+        }
+      }
+      ts.forEachChild(node, walkDynamic);
+    };
+    ts.forEachChild(sf, walkDynamic);
   }
 
   return diagnostics;

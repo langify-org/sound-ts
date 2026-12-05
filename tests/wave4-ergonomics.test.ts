@@ -956,6 +956,7 @@ export function f(s: "a" | "b", flag: boolean, log: Capability<"log", string, st
   it("8. @sound-ts/cli/eslint exports valid ESLint 9/10 flat-config & oxlint override objects", () => {
     assert.strictEqual(defaultEslintConfig, soundTsEslintConfig);
     assert.deepEqual(soundTsEslintConfig.files, ["**/*.sound.ts"]);
+    assert.equal(soundTsEslintConfig.rules["no-unused-vars"], "off");
     assert.equal(soundTsEslintConfig.rules["no-fallthrough"], "off");
     assert.equal(SOUND_TS_OXLINT_OVERRIDE.rules["no-fallthrough"], "off");
     assert.deepEqual(SOUND_TS_OXLINT_OVERRIDE.files, ["**/*.sound.ts"]);

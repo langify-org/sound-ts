@@ -292,4 +292,48 @@ export const used = [domain, internalPure, internalEff, OrderTag, Money];
       assert.match(cliRes.stdout, /PROVED \[P\]/);
     }
   });
+
+  it("fails closed on unresolved .sound specifiers and dynamic import()/require() escape hatches", () => {
+    const tmp = makeTempDir("soundts-outer-failclosed-");
+    try {
+      const soundFile = path.join(tmp, "domain.sound.ts");
+      fs.writeFileSync(soundFile, DOMAIN_SOUND_SRC, "utf8");
+
+      const okTypeOnly = path.join(tmp, "ok-type-only.ts");
+      fs.writeFileSync(
+        okTypeOnly,
+        `import type { NonNeg } from "#modules/missing.sound.js";\nexport type X = NonNeg;\n`,
+        "utf8",
+      );
+
+      const badUnresolved = path.join(tmp, "bad-unresolved.ts");
+      fs.writeFileSync(
+        badUnresolved,
+        `import { internalHelper } from "#modules/domain.sound.js";\nexport { other } from "./missing.sound.ts";\nexport const x = internalHelper;\n`,
+        "utf8",
+      );
+
+      const badDynamic = path.join(tmp, "bad-dynamic.ts");
+      fs.writeFileSync(
+        badDynamic,
+        `export async function load() {\n  const a = await import("./domain.sound.ts");\n  const b = require("./domain.sound.js");\n  return [a, b];\n}\n`,
+        "utf8",
+      );
+
+      const res = runKernelCheck(snapshotProjectFromFiles(tmp, [soundFile]));
+      assert.equal(res.ok, true, JSON.stringify(res));
+
+      assert.deepEqual(checkOuterImports(tmp, res.modules, [okTypeOnly]), []);
+
+      const unresDiags = checkOuterImports(tmp, res.modules, [badUnresolved]);
+      assert.equal(unresDiags.length, 2, JSON.stringify(unresDiags));
+      assert.ok(unresDiags.every((d) => d.code === "E_OUTER_UNRESOLVED_SOUND_IMPORT"));
+
+      const dynDiags = checkOuterImports(tmp, res.modules, [badDynamic]);
+      assert.equal(dynDiags.length, 2, JSON.stringify(dynDiags));
+      assert.ok(dynDiags.every((d) => d.code === "E_OUTER_NON_BOUNDARY_IMPORT"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

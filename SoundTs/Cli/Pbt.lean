@@ -1631,16 +1631,17 @@ private def pushUnvisitedSyms (xs : List (String × String))
 private def reachSymsAux
     (lookupEdges : String → String → List (String × String)) :
     Nat → List (String × String) → Std.HashSet String → List (String × String) →
-    List (String × String)
-  | 0, _, _, acc => acc
-  | _ + 1, [], _, acc => acc
+    List (String × String) × Bool
+  | 0, [], _, acc => (acc, false)
+  | 0, _ :: _, _, acc => (acc, true)
+  | _ + 1, [], _, acc => (acc, false)
   | fuel + 1, (m, s) :: rest, visited, acc =>
       let (visited', work', acc') := pushUnvisitedSyms (lookupEdges m s) visited rest acc
       reachSymsAux lookupEdges fuel work' visited' acc'
 
 private def reachSyms
     (lookupEdges : String → String → List (String × String))
-    (fuel : Nat) (selfMod selfFn : String) : List (String × String) :=
+    (fuel : Nat) (selfMod selfFn : String) : List (String × String) × Bool :=
   let visited0 : Std.HashSet String := ({} : Std.HashSet String).insert (symKey selfMod selfFn)
   let (visited1, work1, acc1) := pushUnvisitedSyms (lookupEdges selfMod selfFn) visited0 [] []
   reachSymsAux lookupEdges fuel work1 visited1 acc1
@@ -1757,11 +1758,12 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
       let (lg, ls) := match lookupSymLocal symLocals m s with
         | some info => (info.localGrade, info.localStrat)
         | none      => (.proved, .platform)
-      let reached := reachSyms lookupEdges graphFuel m s
+      let (reached, exhausted) := reachSyms lookupEdges graphFuel m s
+      let (g0, st0) := if exhausted then (lg.join .tested, ls.join .testing) else (lg, ls)
       reached.foldl (fun (g, st) (rm, rs) =>
         match lookupSymLocal symLocals rm rs with
         | some info => (g.join info.localGrade, st.join info.localStrat)
-        | none      => (g, st)) (lg, ls)
+        | none      => (g, st)) (g0, st0)
 
     -- Compute per-claim ledger for every exported pure claim and exported Eff function in declaration order
     let mut modClaims : List ClaimCheckResult := []
@@ -1770,7 +1772,7 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
       | some info =>
           if info.isClaim then
             let fnObls := oblResults.filter (fun o => o.fnName == fnName)
-            let reached := reachSyms lookupEdges graphFuel modName fnName
+            let (reached, exhausted) := reachSyms lookupEdges graphFuel modName fnName
             let recordedDeps := reached.filterMap fun (dm, ds) =>
               match lookupSymLocal symLocals dm ds with
               | some dInfo =>
@@ -1784,8 +1786,10 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
               fnName  := ds
               stratum := dStrat
             }
-            let claimGrade := sortedDeps.foldl (fun g (_, (dg, _)) => g.join dg) info.localGrade
-            let claimStratum := info.localStrat.join
+            let baseGrade := if exhausted then info.localGrade.join .tested else info.localGrade
+            let baseStrat := if exhausted then info.localStrat.join .testing else info.localStrat
+            let claimGrade := sortedDeps.foldl (fun g (_, (dg, _)) => g.join dg) baseGrade
+            let claimStratum := baseStrat.join
               (Residual.checklistStratum (fun e => e.2.2) sortedDeps)
             let provedCount := (fnObls.filter (fun o => o.verdict == .proved)).length
             let testedCount := (fnObls.filter (fun o => o.verdict == .tested)).length
