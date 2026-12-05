@@ -27,6 +27,7 @@ inductive RawType where
   | strLit     (val : String)
   | ref        (name : String)
   | inferShape (shapeName : String)
+  | data       (inner : RawType)
   | record     (fields : List (String × RawType))
   | union      (members : List RawType)
   | refined    (base : RawType) (ensPred? : Option String) (reqPred? : Option String)
@@ -60,11 +61,20 @@ inductive RawExpr where
   | unwrap   (brandName : String) (arg : RawExpr) (span : Span)
   deriving Repr
 
-inductive RawStmt where
-  | constDecl (name : String) (ty? : Option RawType) (init : RawExpr) (span : Span)
-  | ifStmt    (cond : RawExpr) (thn els : List RawStmt) (span : Span)
-  | ret       (expr : RawExpr) (span : Span)
-  deriving Repr
+mutual
+  structure RawSwitchCase where
+    labels : List String -- empty list = `default:` clause; non-empty = one or more stacked `case "lit":` labels
+    stmts  : List RawStmt
+    span   : Span
+    deriving Repr
+
+  inductive RawStmt where
+    | constDecl  (name : String) (ty? : Option RawType) (init : RawExpr) (span : Span)
+    | ifStmt     (cond : RawExpr) (thn els : List RawStmt) (span : Span)
+    | switchStmt (scrut : RawExpr) (cases : List RawSwitchCase) (span : Span)
+    | ret        (expr : RawExpr) (span : Span)
+    deriving Repr
+end
 
 structure RawParam where
   name   : String

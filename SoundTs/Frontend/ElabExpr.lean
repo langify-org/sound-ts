@@ -889,6 +889,202 @@ mutual
   termination_by (sizeOf args, 0)
 end
 
+private structure SwitchItem (topCases : List RawSwitchCase) where
+  label  : String
+  body   : List RawStmt
+  span   : Span
+  hBound : sizeOf body < sizeOf topCases
+
+private structure SwitchDefault (topCases : List RawSwitchCase) where
+  body   : List RawStmt
+  span   : Span
+  hBound : sizeOf body < sizeOf topCases
+
+private inductive SwitchDomain where
+  | union   (disc : String) (tags : List String)
+  | strEnum (lits : List String)
+  | str
+
+private inductive SwitchScrutPlan (pol : BoundaryPolicy) (m : Mod)
+    (Γ impTys : List (RTy tsPrimSig)) where
+  | direct (dom : SwitchDomain)
+  | bound  (dom : SwitchDomain) (τ : RefDataTy pol) (rt : RefTerm pol m Γ impTys τ)
+
+private def expandSwitchCasesAux {topCases : List RawSwitchCase} (fp : String) :
+    (cases : List RawSwitchCase) → sizeOf cases ≤ sizeOf topCases →
+    ElabM (List (SwitchItem topCases) × Option (SwitchDefault topCases))
+  | [], _ => pure ([], none)
+  | c :: rest, hLe => do
+      have hBody : sizeOf c.stmts < sizeOf topCases := by
+        have : sizeOf c.stmts < sizeOf (c :: rest) := by
+          cases c; simp; omega
+        omega
+      have hRest : sizeOf rest ≤ sizeOf topCases := by
+        have : sizeOf rest < sizeOf (c :: rest) := by simp; omega
+        omega
+      let (restItems, restDef?) ← expandSwitchCasesAux fp rest hRest
+      if c.labels.isEmpty then
+        if restDef?.isSome then
+          elabFail fp "E_SWITCH_SYNTAX" "Duplicate 'default:' clause in 'switch' statement." c.span
+        else
+          pure (restItems, some ⟨c.stmts, c.span, hBody⟩)
+      else
+        let curItems := c.labels.map fun lbl => ⟨lbl, c.stmts, c.span, hBody⟩
+        pure (curItems ++ restItems, restDef?)
+
+private def validateSwitchItems {topCases : List RawSwitchCase} (fp : String) (dom : SwitchDomain)
+    (items : List (SwitchItem topCases)) (default? : Option (SwitchDefault topCases))
+    (switchSp : Span) : ElabM Unit := do
+  let mut seen : List String := []
+  for item in items do
+    match dom with
+    | .union disc tags =>
+        if !tags.contains item.label then
+          elabFail fp "E_UNKNOWN_VARIANT"
+            s!"Unknown variant tag '{item.label}' for union discriminant '{disc}'." item.span
+    | .strEnum lits =>
+        if !lits.contains item.label then
+          elabFail fp "E_UNKNOWN_ENUM_LIT"
+            s!"Unknown string literal '{item.label}' for enum type '{(BaseTy.strEnum lits).pretty}'." item.span
+    | .str => pure ()
+    if seen.contains item.label then
+      elabFail fp "E_DUPLICATE_CASE"
+        s!"Duplicate 'case \"{item.label}\":' label in 'switch' statement." item.span
+    seen := item.label :: seen
+  match dom with
+  | .union disc tags =>
+      let missing := tags.filter fun t => !seen.contains t
+      match default? with
+      | none =>
+          if !missing.isEmpty then
+            let quoted := missing.map fun s => "\"" ++ s ++ "\""
+            elabFail fp "E_NON_EXHAUSTIVE_SWITCH"
+              s!"Non-exhaustive 'switch' on discriminant '{disc}'; missing variant(s): {String.intercalate ", " quoted}." switchSp
+      | some d =>
+          if missing.isEmpty then
+            elabFail fp "E_UNREACHABLE_DEFAULT"
+              s!"Unreachable 'default:' clause: all variants of discriminant '{disc}' are already covered." d.span
+  | .strEnum lits =>
+      let missing := lits.filter fun l => !seen.contains l
+      match default? with
+      | none =>
+          if !missing.isEmpty then
+            let quoted := missing.map fun s => "\"" ++ s ++ "\""
+            elabFail fp "E_NON_EXHAUSTIVE_SWITCH"
+              s!"Non-exhaustive 'switch' on string-literal enum; missing case(s): {String.intercalate ", " quoted}." switchSp
+      | some d =>
+          if missing.isEmpty then
+            elabFail fp "E_UNREACHABLE_DEFAULT"
+              "Unreachable 'default:' clause: all enum literals are already covered." d.span
+  | .str =>
+      if default?.isNone then
+        elabFail fp "E_NON_EXHAUSTIVE_SWITCH"
+          "Switch over 'string' requires a 'default:' clause." switchSp
+
+private def classifySwitchScrut {brands : List BrandMeta}
+    {impTys Γ_mod extra : List (RTy tsPrimSig)}
+    (env : ElabEnv brands)
+    (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+      (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx (projectPol brands) (extra ++ Γ_mod))
+    (scrut : RawExpr) :
+    ElabM (SwitchScrutPlan (projectPol brands) env.modName (extra ++ Γ_mod) impTys) := do
+  let directHit? : Option (ElabM (SwitchScrutPlan (projectPol brands) env.modName (extra ++ Γ_mod) impTys)) :=
+    match scrut with
+    | .prop (.var vName _) field _ =>
+        match ctx.lookup vName with
+        | some ⟨.narrowedSingle disc curTag _ _ _, _⟩ =>
+            if field == disc then some (pure (.direct (.union disc [curTag])))
+            else none
+        | some ⟨.narrowedSub disc (vs := remVs) _ _ _, _⟩ =>
+            if field == disc then some (pure (.direct (.union disc (remVs.map (·.1)))))
+            else none
+        | some ⟨.val ⟨⟨false, origBase⟩, _⟩, _⟩ =>
+            match unwrapBaseUnion brands origBase with
+            | some (disc, vs) =>
+                if field == disc then some (pure (.direct (.union disc (vs.map (·.1)))))
+                else none
+            | none => none
+        | _ => none
+    | .var vName spVar =>
+        match ctx.lookup vName with
+        | some ⟨.narrowedStrLit curLit _ _, _⟩ =>
+            some (pure (.direct (.strEnum [curLit])))
+        | some ⟨.narrowedStrEnum remLits _ _, _⟩ =>
+            some (pure (.direct (.strEnum remLits)))
+        | some ⟨.val ⟨⟨false, _⟩, ⟨origRef, _⟩⟩, mem⟩ =>
+            match unwrapTransparent (brands := brands) (m := env.modName) origRef (.var mem) with
+            | ⟨.strEnum lits, _, _⟩ => some (pure (.direct (.strEnum lits)))
+            | ⟨.str, _, _⟩          => some (pure (.direct .str))
+            | ⟨other, _, _⟩ =>
+                some (elabFail env.fp "E_SWITCH_SCRUTINEE"
+                  s!"Unsupported 'switch' scrutinee type '{other.pretty}'; expected a discriminated union tag, string-literal enum, or string." spVar)
+        | some ⟨.val ⟨⟨true, b⟩, _⟩, _⟩ =>
+            some (elabFail env.fp "E_SWITCH_SCRUTINEE"
+              s!"Cannot 'switch' on optional type '{b.pretty} | undefined' before narrowing." spVar)
+        | _ => none
+    | _ => none
+  if let some res := directHit? then
+    res
+  else
+    let ⟨τ, rt⟩ ← synthExpr env octx pf ctx scrut
+    match τ, rt with
+    | ⟨⟨true, b⟩, _⟩, _ =>
+        elabFail env.fp "E_SWITCH_SCRUTINEE"
+          s!"Cannot 'switch' on optional type '{b.pretty} | undefined' before narrowing." (rawSpan scrut)
+    | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, _⟩ =>
+        match unwrapTransparent (brands := brands) (m := env.modName) rb t with
+        | ⟨.strEnum lits, _, _⟩ => pure (.bound (.strEnum lits) τ rt)
+        | ⟨.str, _, _⟩          => pure (.bound .str τ rt)
+        | ⟨other, _, _⟩ =>
+            elabFail env.fp "E_SWITCH_SCRUTINEE"
+              s!"Unsupported 'switch' scrutinee type '{other.pretty}'; expected a discriminated union tag, string-literal enum, or string." (rawSpan scrut)
+
+private def elabSwitchItems {brands : List BrandMeta}
+    {impTys Γ_mod : List (RTy tsPrimSig)}
+    {topCases : List RawSwitchCase}
+    (env : ElabEnv brands)
+    (octx : OblCtx (projectPol brands) env.modName impTys Γ_mod)
+    (ret : RefDataTy (projectPol brands))
+    (scrutExpr : RawExpr)
+    (elabBody : ∀ {extra'},
+      PathFrame tsPrimSig (projectPol brands) env.modName
+        (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+      Ctx (projectPol brands) (extra' ++ Γ_mod) →
+      (body : List RawStmt) → sizeOf body < sizeOf topCases → Span →
+      ElabM (RefTerm (projectPol brands) env.modName (extra' ++ Γ_mod) impTys ret))
+    (default? : Option (SwitchDefault topCases))
+    {extra : List (RTy tsPrimSig)}
+    (pf : PathFrame tsPrimSig (projectPol brands) env.modName
+      (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
+    (ctx : Ctx (projectPol brands) (extra ++ Γ_mod)) :
+    (items : List (SwitchItem topCases)) →
+    ElabM (RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys ret)
+  | [] =>
+      match default? with
+      | some d => elabBody pf ctx d.body d.hBound d.span
+      | none =>
+          elabFail env.fp "E_NON_EXHAUSTIVE_SWITCH"
+            "Non-exhaustive 'switch' statement." (rawSpan scrutExpr)
+  | [item] =>
+      match default? with
+      | none =>
+          elabBody pf ctx item.body item.hBound item.span
+      | some d =>
+          let cond : RawExpr := .bin "===" scrutExpr (.strLit item.label item.span) item.span
+          elabSingleNarrowBranch env octx pf ctx cond
+            (checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) cond)
+            (fun pf' ctx' => elabBody pf' ctx' item.body item.hBound item.span)
+            (fun pf' ctx' => elabBody pf' ctx' d.body d.hBound d.span)
+  | item :: next :: rest =>
+      let cond : RawExpr := .bin "===" scrutExpr (.strLit item.label item.span) item.span
+      elabSingleNarrowBranch env octx pf ctx cond
+        (checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) cond)
+        (fun pf' ctx' => elabBody pf' ctx' item.body item.hBound item.span)
+        (fun pf' ctx' =>
+          elabSwitchItems env octx ret scrutExpr elabBody default? pf' ctx' (next :: rest))
+
 def checkStmts {brands : List BrandMeta}
     {impTys Γ_mod extra : List (RTy tsPrimSig)}
     (env : ElabEnv brands)
@@ -941,6 +1137,36 @@ def checkStmts {brands : List BrandMeta}
               (checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) cond)
               (fun pf' ctx' => checkStmts env octx pf' ctx' ret thn sp)
               (fun pf' ctx' => checkStmts env octx pf' ctx' ret elsStmts sp)
+  | .switchStmt scrut cases sp :: rest => do
+      if !rest.isEmpty then
+        elabFail env.fp "E_TRAILING_STMT"
+          "Statements after a 'switch' statement are not supported; return from every branch." sp
+      else if cases.isEmpty then
+        elabFail env.fp "E_SWITCH_EMPTY" "Empty 'switch' statement is not allowed." sp
+      else
+        let (items, default?) ← expandSwitchCasesAux (topCases := cases) env.fp cases (Nat.le_refl _)
+        let plan ← classifySwitchScrut env octx pf ctx scrut
+        let elabBody : ∀ {extra'},
+            PathFrame tsPrimSig (projectPol brands) env.modName
+              (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
+            Ctx (projectPol brands) (extra' ++ Γ_mod) →
+            (body : List RawStmt) → sizeOf body < sizeOf cases → Span →
+            ElabM (RefTerm (projectPol brands) env.modName (extra' ++ Γ_mod) impTys ret) :=
+          fun pf' ctx' body hLt sp' =>
+            have : sizeOf body < 1 + (1 + sizeOf scrut + sizeOf cases + sizeOf sp) + sizeOf rest := by omega
+            checkStmts env octx pf' ctx' ret body sp'
+        match plan with
+        | .direct dom =>
+            validateSwitchItems env.fp dom items default? sp
+            elabSwitchItems env octx ret scrut elabBody default? pf ctx items
+        | .bound dom τ rhsRt =>
+            validateSwitchItems env.fp dom items default? sp
+            let rhsC := octx.lc.closeSmart extra rhsRt.term
+            let pfNext := pf.append (.bindLet rhsC .nil)
+            let ctxNext : Ctx (projectPol brands) ((τ.erased.toRTy :: extra) ++ Γ_mod) :=
+              .cons "<switch-scrut>" (.val τ) ctx
+            let bodyRt ← elabSwitchItems env octx ret (.var "<switch-scrut>" sp) elabBody default? pfNext ctxNext items
+            pure ⟨termLetIn rhsRt.term bodyRt.term, rhsRt.obls ++ bodyRt.obls⟩
 termination_by sizeOf stmts
 
 end SoundTs

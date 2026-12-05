@@ -9,6 +9,8 @@
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
 // - `Refined<T, _Ens, _Req?>`: 0-byte erasable type mark unifying value/record/Opaque refinements
 //   (Σ-types) and function post/pre-conditions (Π-types, including `boundary` functions).
+// - `Data<T>`: 0-byte recursive DeepReadonly type helper preserving `Brand`/`Opaque`/`Secret`
+//   phantom markers and functions while deep-marking every plain record/union/array `readonly`.
 // - `boundary(argShapes, fn)`: validates + deep-clones + deep-freezes all incoming arguments
 //   (throwing `TypeError` on contract violation) and deep-clones + deep-freezes the return value.
 
@@ -100,6 +102,20 @@ export type Refined<
   _Ens extends PostPred<T>,
   _Req extends PrePred<T> = PrePred<T>,
 > = T;
+
+export type Data<T> =
+  T extends
+    | { readonly [BRAND_TAG]: unknown }
+    | { readonly [OPAQUE_BRAND]: unknown }
+    | { readonly [SECRET_BRAND]: unknown }
+    ? T
+    : T extends (...args: any[]) => any
+      ? T
+      : T extends readonly (infer E)[]
+        ? readonly Data<E>[]
+        : T extends object
+          ? { readonly [K in keyof T]: Data<T[K]> }
+          : T;
 
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 

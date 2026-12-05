@@ -1,4 +1,4 @@
-import { Opaque, Shape, type Infer, type InferShape, type Refined } from "sound-ts";
+import { Opaque, Shape, type Data, type Infer, type InferShape, type Refined } from "sound-ts";
 
 export const CurrencyShape = Shape.enum(["USD", "EUR", "JPY"]);
 export type Currency = InferShape<typeof CurrencyShape>;
@@ -14,9 +14,10 @@ export const Money = Opaque(
 const isMoney = (m: Infer<typeof Money>): boolean => Money.unwrap(m).cents >= 0n;
 export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
 
-export type MoneyResult =
-  | { readonly kind: "ok"; readonly value: Money }
-  | { readonly kind: "err"; readonly reason: string };
+export type MoneyResult = Data<
+  | { kind: "ok"; value: Money }
+  | { kind: "err"; reason: string }
+>;
 
 export function mkMoney(cents: NonNeg, currency: Currency): Money {
   return Money.wrap({ cents, currency });

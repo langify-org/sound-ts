@@ -1471,4 +1471,786 @@ export function f(r: Res): string {
       "E_UNKNOWN_FIELD",
     );
   });
+
+  it("9. Data<T> zero-byte DeepReadonly sugar: records, nested records, unions, Refined, Brand/Opaque/Secret, and strict import/mutability guards", () => {
+    const valid = checkSources({
+      "data_ok.sound.ts": `
+import { Brand, Opaque, Secret, Shape, type Data, type Infer, type Refined } from "sound-ts";
+
+export const Tag = Brand("Tag", Shape.str);
+export type Tag = Infer<typeof Tag>;
+
+export const Box = Opaque("Box", Shape.record({ cents: Shape.big }));
+export type Box = Infer<typeof Box>;
+
+export const Key = Secret("Key", Shape.str);
+export type Key = Infer<typeof Key>;
+
+// Plain & nested records inside Data<...> (mixing plain & explicit readonly fields)
+export type NestedRec = Data<{
+  id: string;
+  readonly tag: Tag;
+  meta: {
+    count: bigint;
+    box: Box;
+    key: Key;
+  };
+}>;
+
+// Discriminated union wrapped as a whole in Data<...>
+export type WholeUnion = Data<
+  | { kind: "a"; x: bigint }
+  | { kind: "b"; y: string }
+>;
+
+// Discriminated union with per-member Data<...>
+export type PerMemberUnion =
+  | Data<{ kind: "a"; x: bigint }>
+  | Data<{ kind: "b"; y: string }>;
+
+// Variant aliases defined with Data<...>
+export type OkVariant = Data<{ kind: "ok"; value: bigint }>;
+export type ErrVariant = Data<{ kind: "err"; msg: string }>;
+export type AliasedUnion = OkVariant | ErrVariant;
+
+// Optional Data<...>
+export type MaybeRec = Data<{ n: bigint } | undefined>;
+export type MaybeRec2 = Data<{ n: bigint }> | undefined;
+
+// Refined + Data<...> in both orders
+export const isRange = (r: Data<{ min: bigint; max: bigint }>): boolean => r.min <= r.max;
+export type Range1 = Refined<Data<{ min: bigint; max: bigint }>, typeof isRange>;
+export type Range2 = Data<Refined<{ min: bigint; max: bigint }, typeof isRange>>;
+
+export function mkNested(id: string, count: bigint, key: Key): NestedRec {
+  return {
+    id,
+    tag: Tag.wrap(id),
+    meta: { count, box: Box.wrap({ cents: count }), key },
+  };
+}
+
+const rangeSpanEns = (r: Range1, res: bigint): boolean => res >= 0n && res === r.max - r.min;
+export const rangeSpan: Refined<(r: Range1) => bigint, typeof rangeSpanEns> = (r) => r.max - r.min;
+
+export function useRange2(r: Range2): bigint {
+  return rangeSpan(r);
+}
+
+export function readWhole(u: WholeUnion): bigint {
+  return u.kind === "a" ? u.x : 0n;
+}
+
+export function readPerMember(u: PerMemberUnion): bigint {
+  return u.kind === "a" ? u.x : 0n;
+}
+
+export function readAliased(u: AliasedUnion): bigint {
+  return u.kind === "ok" ? u.value : 0n;
+}
+
+export function readMaybe(a: MaybeRec, b: MaybeRec2): bigint {
+  const x: bigint = a === undefined ? 0n : a.n;
+  const y: bigint = b === undefined ? 0n : b.n;
+  return x + y;
+}
+`,
+    });
+
+    assert.equal(valid.ok, true, JSON.stringify(valid));
+    assert.deepEqual(valid.refuted, []);
+    assert.deepEqual(valid.abstractFailures, []);
+    const mod = valid.modules.find((m) => m.modName === "data_ok")!;
+    assert.equal(mod.grade, "PROVED");
+    assert.equal(mod.stratum, "[P]");
+    assert.equal(mod.obligations.length, 1);
+    assert.equal(mod.obligations[0]?.verdict, "PROVED");
+
+    // Reject Data<...> when "Data" was NOT imported from "sound-ts"
+    assertRejectedCode(
+      {
+        "no_import_rec.sound.ts": `
+export type R = Data<{ a: string }>;
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    assertRejectedCode(
+      {
+        "no_import_union.sound.ts": `
+export type U = Data<{ kind: "a"; x: bigint } | { kind: "b"; y: string }>;
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    assertRejectedCode(
+      {
+        "no_import_member.sound.ts": `
+export type U = Data<{ kind: "a"; x: bigint }> | Data<{ kind: "b"; y: string }>;
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    assertRejectedCode(
+      {
+        "no_import_variant.sound.ts": `
+export type V = Data<{ kind: "ok"; x: bigint }>;
+export type U = V | { readonly kind: "err" };
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    assertRejectedCode(
+      {
+        "no_import_undef.sound.ts": `
+export type M = string | Data<undefined>;
+`,
+      },
+      "E_UNKNOWN_TYPE",
+    );
+
+    // Reject value-importing Data from "sound-ts"
+    assertRejectedCode(
+      {
+        "val_import.sound.ts": `
+import { Data } from "sound-ts";
+export type R = Data<{ a: string }>;
+`,
+      },
+      "E_UNKNOWN_RUNTIME_IMPORT",
+    );
+
+    // Reject using Data as a runtime value
+    assertRejectedCode(
+      {
+        "val_use.sound.ts": `
+import type { Data } from "sound-ts";
+export function bad(): string {
+  return Data;
+}
+`,
+      },
+      "E_UNKNOWN_VAR",
+    );
+
+    // Mutable fields OUTSIDE Data<...> MUST STILL be rejected!
+    assertRejectedCode(
+      {
+        "mutable_outside.sound.ts": `
+import type { Data } from "sound-ts";
+export type Ok = Data<{ a: string }>;
+export type Bad = { a: string };
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    assertRejectedCode(
+      {
+        "mutable_nested_outside.sound.ts": `
+export type Bad = { readonly a: { b: string } };
+`,
+      },
+      "E_SYNTAX",
+    );
+
+    // Optional properties inside Data<...> are still forbidden
+    assertRejectedCode(
+      {
+        "opt_prop.sound.ts": `
+import type { Data } from "sound-ts";
+export type Bad = Data<{ a?: string }>;
+`,
+      },
+      "E_SYNTAX",
+    );
+  });
+
+  it("10. Exhaustive switch statements: unions, strEnum (with stacked cases & nested switch), plain string with default, block-scoped cases, PROVED [P] via Discharge & Arith, and all negative rejections", () => {
+    const valid = checkSources({
+      "switch_ok.sound.ts": `
+import { Brand, Shape, type Data, type Infer, type InferShape, type Refined } from "sound-ts";
+
+export const StateShape = Shape.enum(["draft", "paid", "shipped", "cancelled"]);
+export type State = InferShape<typeof StateShape>;
+
+export const BrandedState = Brand("BrandedState", StateShape);
+export type BrandedState = Infer<typeof BrandedState>;
+
+export const BrandedStr = Brand("BrandedStr", Shape.str);
+export type BrandedStr = Infer<typeof BrandedStr>;
+
+export type Result = Data<
+  | { kind: "ok"; value: bigint }
+  | { kind: "err"; msg: string }
+>;
+
+export type Tri = Data<
+  | { kind: "a"; n: bigint }
+  | { kind: "b"; s: string }
+  | { kind: "c"; flag: boolean }
+>;
+
+export const BrandedResult = Brand(
+  "BrandedResult",
+  Shape.union("kind", { ok: Shape.record({ value: Shape.big }), err: Shape.record({ msg: Shape.str }) }),
+);
+export type BrandedResult = Infer<typeof BrandedResult>;
+
+export type OrderRec = Data<{ id: string; state: State }>;
+
+// 1. Finite-domain strEnum switch with stacked labels -> PROVED [P] via Verify.Discharge
+const isTerminalEns = (s: State, res: boolean): boolean =>
+  res === (s === "shipped" || s === "cancelled");
+
+export const isTerminal: Refined<(s: State) => boolean, typeof isTerminalEns> = (s) => {
+  switch (s) {
+    case "draft":
+    case "paid":
+      return false;
+    case "shipped":
+    case "cancelled":
+      return true;
+  }
+};
+
+// 2. Discriminated union switch with block-scoped const & linear arithmetic -> PROVED [P] via Verify.Arith
+const addOneOrZeroEns = (r: Result, res: bigint): boolean =>
+  r.kind === "ok" ? res === r.value + 1n : res === 0n;
+
+export const addOneOrZero: Refined<(r: Result) => bigint, typeof addOneOrZeroEns> = (r) => {
+  switch (r.kind) {
+    case "ok": {
+      const next = r.value + 1n;
+      return next;
+    }
+    case "err": {
+      const next = 0n;
+      return next;
+    }
+  }
+};
+
+// 3. 3-variant union switch with default: narrowing to remaining single variant AND subset union
+export type BC = Data<
+  | { kind: "b"; s: string }
+  | { kind: "c"; flag: boolean }
+>;
+
+export function readBC(x: BC): boolean {
+  switch (x.kind) {
+    case "b":
+      return x.s !== "";
+    case "c":
+      return x.flag;
+  }
+}
+
+export function readTriWithDefault(t: Tri): boolean {
+  switch (t.kind) {
+    case "a":
+      return t.n > 0n;
+    case "b":
+      return t.s !== "";
+    default:
+      return t.flag;
+  }
+}
+
+export function readTriSubsetDefault(t: Tri): boolean {
+  switch (t.kind) {
+    case "a":
+      return t.n > 0n;
+    default:
+      return readBC(t);
+  }
+}
+
+export function switchAlreadyNarrowed(r: Result): bigint {
+  if (r.kind === "err") {
+    return 0n;
+  }
+  switch (r.kind) {
+    case "ok":
+      return r.value;
+  }
+}
+
+// 4. Transparent Brand over union & strEnum
+export function readBrandedResult(r: BrandedResult): bigint {
+  switch (r.kind) {
+    case "ok":
+      return r.value;
+    case "err":
+      return -1n;
+  }
+}
+
+export function readBrandedState(s: BrandedState): string {
+  switch (s) {
+    case "draft":
+      return "D";
+    case "paid":
+      return "P";
+    default:
+      return "DONE";
+  }
+}
+
+// 5. Non-var strEnum expression (order.state) evaluated once
+export function labelOrder(o: OrderRec): string {
+  switch (o.state) {
+    case "draft":
+      return "DRAFT:" + o.id;
+    case "paid":
+      return "PAID:" + o.id;
+    case "shipped":
+    case "cancelled":
+      return "CLOSED:" + o.id;
+  }
+}
+
+// 6. Plain string switch with stacked labels & required default: -> PROVED [P] via Verify.Arith
+const classifyRoleEns = (role: string, level: bigint): boolean =>
+  role === "admin" || role === "owner"
+    ? level === 2n
+    : role === "member"
+      ? level === 1n
+      : level === 0n;
+
+export const classifyRole: Refined<(role: string) => bigint, typeof classifyRoleEns> = (role) => {
+  switch (role) {
+    case "admin":
+    case "owner":
+      return 2n;
+    case "member":
+      return 1n;
+    default: {
+      const fallback = 0n;
+      return fallback;
+    }
+  }
+};
+
+// 7. Transparent Brand over plain string with default:
+export function classifyBrandedStr(s: BrandedStr): bigint {
+  switch (s) {
+    case "yes":
+      return 1n;
+    default:
+      return 0n;
+  }
+}
+`,
+    });
+
+    assert.equal(valid.ok, true, JSON.stringify(valid));
+    assert.deepEqual(valid.refuted, []);
+    assert.deepEqual(valid.abstractFailures, []);
+    const mod = valid.modules.find((m) => m.modName === "switch_ok")!;
+    assert.equal(mod.grade, "PROVED");
+    assert.equal(mod.stratum, "[P]");
+    assert.equal(mod.obligations.length, 3, JSON.stringify(mod.obligations));
+    for (const obl of mod.obligations) {
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
+    }
+
+    // Negative 1: E_NON_EXHAUSTIVE_SWITCH (union, enum, and plain string without default)
+    assertRejectedCode(
+      {
+        "non_exh_union.sound.ts": `
+import type { Data } from "sound-ts";
+export type R = Data<{ kind: "ok"; v: bigint } | { kind: "err"; msg: string }>;
+export function f(r: R): bigint {
+  switch (r.kind) {
+    case "ok":
+      return r.v;
+  }
+}
+`,
+      },
+      "E_NON_EXHAUSTIVE_SWITCH",
+    );
+
+    assertRejectedCode(
+      {
+        "non_exh_enum.sound.ts": `
+export type S = "a" | "b" | "c";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+    case "b":
+      return 2n;
+  }
+}
+`,
+      },
+      "E_NON_EXHAUSTIVE_SWITCH",
+    );
+
+    assertRejectedCode(
+      {
+        "non_exh_str.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+  }
+}
+`,
+      },
+      "E_NON_EXHAUSTIVE_SWITCH",
+    );
+
+    // Negative 2: E_DUPLICATE_CASE (union, enum, plain string)
+    assertRejectedCode(
+      {
+        "dup_union.sound.ts": `
+import type { Data } from "sound-ts";
+export type R = Data<{ kind: "ok"; v: bigint } | { kind: "err"; msg: string }>;
+export function f(r: R): bigint {
+  switch (r.kind) {
+    case "ok":
+      return r.v;
+    case "ok":
+      return 1n;
+    case "err":
+      return 0n;
+  }
+}
+`,
+      },
+      "E_DUPLICATE_CASE",
+    );
+
+    assertRejectedCode(
+      {
+        "dup_enum.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+    case "a":
+      return 1n;
+    case "b":
+      return 2n;
+  }
+}
+`,
+      },
+      "E_DUPLICATE_CASE",
+    );
+
+    assertRejectedCode(
+      {
+        "dup_str.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    case "x":
+      return 1n;
+    case "x":
+      return 2n;
+    default:
+      return 0n;
+  }
+}
+`,
+      },
+      "E_DUPLICATE_CASE",
+    );
+
+    // Negative 3: E_UNKNOWN_VARIANT & E_UNKNOWN_ENUM_LIT
+    assertRejectedCode(
+      {
+        "unk_var.sound.ts": `
+import type { Data } from "sound-ts";
+export type R = Data<{ kind: "ok"; v: bigint } | { kind: "err"; msg: string }>;
+export function f(r: R): bigint {
+  switch (r.kind) {
+    case "ok":
+      return r.v;
+    case "bogus":
+      return 1n;
+    case "err":
+      return 0n;
+  }
+}
+`,
+      },
+      "E_UNKNOWN_VARIANT",
+    );
+
+    assertRejectedCode(
+      {
+        "unk_enum.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+    case "z":
+      return 2n;
+    case "b":
+      return 3n;
+  }
+}
+`,
+      },
+      "E_UNKNOWN_ENUM_LIT",
+    );
+
+    // Negative 4: E_UNREACHABLE_DEFAULT
+    assertRejectedCode(
+      {
+        "unreach_def.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+    case "b":
+      return 2n;
+    default:
+      return 3n;
+  }
+}
+`,
+      },
+      "E_UNREACHABLE_DEFAULT",
+    );
+
+    // Negative 5: E_SWITCH_CASE_LIT
+    assertRejectedCode(
+      {
+        "bad_lit.sound.ts": `
+export function f(s: string, k: string): bigint {
+  switch (s) {
+    case k:
+      return 1n;
+    default:
+      return 0n;
+  }
+}
+`,
+      },
+      "E_SWITCH_CASE_LIT",
+    );
+
+    // Negative 6: E_TRAILING_STMT
+    assertRejectedCode(
+      {
+        "trailing.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+    case "b":
+      return 2n;
+  }
+  return 0n;
+}
+`,
+      },
+      "E_TRAILING_STMT",
+    );
+
+    // Negative 7: E_SWITCH_EMPTY, E_SWITCH_BREAK, E_SWITCH_FALLTHROUGH, E_MISSING_RETURN, E_SWITCH_SYNTAX
+    assertRejectedCode(
+      {
+        "empty_sw.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {}
+}
+`,
+      },
+      "E_SWITCH_EMPTY",
+    );
+
+    assertRejectedCode(
+      {
+        "break_sw.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+      break;
+    default:
+      return 0n;
+  }
+}
+`,
+      },
+      "E_SWITCH_BREAK",
+    );
+
+    assertRejectedCode(
+      {
+        "trailing_empty_case.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    case "a":
+      return 1n;
+    case "b":
+  }
+}
+`,
+      },
+      "E_SWITCH_FALLTHROUGH",
+    );
+
+    assertRejectedCode(
+      {
+        "empty_block_case.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a": {}
+    case "b":
+      return 2n;
+  }
+}
+`,
+      },
+      "E_SWITCH_FALLTHROUGH",
+    );
+
+    assertRejectedCode(
+      {
+        "case_into_default.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    case "a":
+    default:
+      return 0n;
+  }
+}
+`,
+      },
+      "E_SWITCH_FALLTHROUGH",
+    );
+
+    // Companion refinement ordering enforced even when wrap happens inside switch!
+    assertRejectedCode(
+      {
+        "companion_in_switch.sound.ts": `
+import { Brand, Shape, type Infer, type Refined } from "sound-ts";
+export const Pos = Brand("Pos", Shape.big);
+export function mk(s: "a" | "b"): Infer<typeof Pos> {
+  switch (s) {
+    case "a":
+      return Pos.wrap(1n);
+    case "b":
+      return Pos.wrap(2n);
+  }
+}
+const isPos = (n: Infer<typeof Pos>): boolean => n > 0n;
+export type Pos = Refined<Infer<typeof Pos>, typeof isPos>;
+`,
+      },
+      "E_COMPANION_ORDER",
+    );
+
+    assertRejectedCode(
+      {
+        "fallthrough_nonempty.sound.ts": `
+export type S = "a" | "b";
+export function f(s: S): bigint {
+  switch (s) {
+    case "a":
+      const x = 1n;
+    case "b":
+      return 2n;
+  }
+}
+`,
+      },
+      "E_MISSING_RETURN",
+    );
+
+    assertRejectedCode(
+      {
+        "default_not_last.sound.ts": `
+export function f(s: string): bigint {
+  switch (s) {
+    default:
+      return 0n;
+    case "a":
+      return 1n;
+  }
+}
+`,
+      },
+      "E_SWITCH_SYNTAX",
+    );
+
+    // Negative 8: E_SWITCH_SCRUTINEE (bigint, boolean, Opaque, Secret, optional)
+    assertRejectedCode(
+      {
+        "bad_scrut_big.sound.ts": `
+export function f(n: bigint): string {
+  switch (n) {
+    default:
+      return "x";
+  }
+}
+`,
+      },
+      "E_SWITCH_SCRUTINEE",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_scrut_opt.sound.ts": `
+export function f(s: string | undefined): string {
+  switch (s) {
+    default:
+      return "x";
+  }
+}
+`,
+      },
+      "E_SWITCH_SCRUTINEE",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_scrut_opaque.sound.ts": `
+import { Opaque, Shape, type Infer } from "sound-ts";
+export const Tok = Opaque("Tok", Shape.str);
+export type Tok = Infer<typeof Tok>;
+export function f(t: Tok): string {
+  switch (t) {
+    default:
+      return "x";
+  }
+}
+`,
+      },
+      "E_SWITCH_SCRUTINEE",
+    );
+
+    assertRejectedCode(
+      {
+        "bad_scrut_secret.sound.ts": `
+import { Secret, Shape, type Infer } from "sound-ts";
+export const Key = Secret("Key", Shape.str);
+export type Key = Infer<typeof Key>;
+export function f(k: Key): string {
+  switch (k) {
+    default:
+      return "x";
+  }
+}
+`,
+      },
+      "E_SWITCH_SCRUTINEE",
+    );
+  });
 });

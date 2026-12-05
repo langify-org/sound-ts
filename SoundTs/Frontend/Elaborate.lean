@@ -41,12 +41,13 @@ private structure Pass1Mod where
   exportedVarEnv  : List (String × List (String × RefVariantFieldTy pass1Pol))
   exportedShapes  : List (String × ShapeInfo pass1Pol)
   exportedTags    : List (String × TagInfo)
+  hasDataImport   : Bool := false
 
 private def soundTsRuntimeImports : List String :=
   ["Brand", "Opaque", "Secret", "Shape", "boundary"]
 
 private def soundTsTypeImports : List String :=
-  ["Infer", "InferShape", "UnionFromVariants", "BrandValue", "OpaqueValue", "SecretValue", "Refined"]
+  ["Infer", "InferShape", "UnionFromVariants", "BrandValue", "OpaqueValue", "SecretValue", "Refined", "Data"]
 
 private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     ElabM (Pass1Mod × List BrandMeta × List Tag) := do
@@ -60,6 +61,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
   let mut seenTop : List String := []
   let mut pendingCompanions : List String := []
   let mut depNames : List Mod := []
+  let mut hasDataImport : Bool := false
   for imp in f.imports do
     if imp.isNamespace then
       elabFail f.filePath "E_NAMESPACE_IMPORT" "Namespace imports (`import * as ...`) are not allowed." imp.span
@@ -80,6 +82,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           if seenTop.contains n.localName then
             elabFail f.filePath "E_SHADOWING" s!"Duplicate import binding '{n.localName}'." imp.span
           seenTop := n.localName :: seenTop
+          if n.imported == "Data" then
+            hasDataImport := true
     | "sound-file" =>
         if !imp.typeOnly && !depNames.contains imp.resolvedMod then
           depNames := depNames ++ [imp.resolvedMod]
@@ -138,6 +142,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           | .ref r => r == name && pendingCompanions.contains name
           | _ => false
         if isCompanion then
+          if rawTypeUsesData rawTy then
+            checkDataImport f.filePath hasDataImport sp
           pendingCompanions := pendingCompanions.filter (· != name)
           if exported && (lookupAssoc exportedTypes name).isNone then
             if let some ty := lookupAssoc typeEnv name then
@@ -148,10 +154,12 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
           seenTop := name :: seenTop
           let tctx : TypeResCtx pass1Pol := {
             typeEnv := typeEnv, varEnv := varEnv, shapeScope := shapeScope,
-            pass1ShapeNames := allShapeNames
+            pass1ShapeNames := allShapeNames, hasDataImport := hasDataImport
           }
-          match rawTy with
+          match unwrapRawData rawTy with
           | .record fs =>
+              if rawTypeUsesData rawTy then
+                checkDataImport f.filePath hasDataImport sp
               if hasStrLitField fs then
                 if hasDuplicateNames (fs.map (·.1)) then
                   elabFail f.filePath "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
@@ -159,7 +167,7 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
                 varEnv := (name, vfs) :: varEnv
                 if exported then exportedVarEnv := (name, vfs) :: exportedVarEnv
               else
-                let resolved ← resolveRawType f.filePath tctx sp (.record fs)
+                let resolved ← resolveRawType f.filePath tctx sp rawTy
                 typeEnv := (name, resolved) :: typeEnv
                 if exported then exportedTypes := (name, resolved) :: exportedTypes
           | _ =>
@@ -222,7 +230,8 @@ private def pass1File (prevMods : List Pass1Mod) (f : RawFile) :
     file := f, depNames := depNames, typeEnv := typeEnv, varEnv := varEnv,
     shapeScope := shapeScope, tagScope := tagScope,
     exportedTypes := exportedTypes, exportedVarEnv := exportedVarEnv,
-    exportedShapes := exportedShapes, exportedTags := exportedTags
+    exportedShapes := exportedShapes, exportedTags := exportedTags,
+    hasDataImport := hasDataImport
   }, p1Brands, p1SecretTags)
 
 /-! ## 2. Pass 2: Contract Resolution, Companion Ordering & `ModContractInfo.SoundFor` -/
@@ -372,14 +381,22 @@ mutual
 end
 
 mutual
-  private def stmtsWrapsBrand (bName : String) : List RawStmt → Bool
+  private def stmtsWrapsBrand (bName : String) : (ss : List RawStmt) → Bool
     | [] => false
     | s :: rest => stmtWrapsBrand bName s || stmtsWrapsBrand bName rest
+  termination_by ss => sizeOf ss
 
-  private def stmtWrapsBrand (bName : String) : RawStmt → Bool
-    | .constDecl _ _ init _ => exprWrapsBrand bName init
-    | .ifStmt c t e _       => exprWrapsBrand bName c || stmtsWrapsBrand bName t || stmtsWrapsBrand bName e
-    | .ret e _              => exprWrapsBrand bName e
+  private def switchCasesWrapsBrand (bName : String) : (cs : List RawSwitchCase) → Bool
+    | [] => false
+    | ⟨_, stmts, _⟩ :: rest => stmtsWrapsBrand bName stmts || switchCasesWrapsBrand bName rest
+  termination_by cs => sizeOf cs
+
+  private def stmtWrapsBrand (bName : String) : (s : RawStmt) → Bool
+    | .constDecl _ _ init _  => exprWrapsBrand bName init
+    | .ifStmt c t e _        => exprWrapsBrand bName c || stmtsWrapsBrand bName t || stmtsWrapsBrand bName e
+    | .switchStmt scrut cs _ => exprWrapsBrand bName scrut || switchCasesWrapsBrand bName cs
+    | .ret e _               => exprWrapsBrand bName e
+  termination_by s => sizeOf s
 end
 
 mutual
@@ -535,8 +552,10 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               else tailRes.exportedRefTypes
             pure { tailRes with exportedRefTypes := expTypes }
           else
-            match rawTy with
+            match unwrapRawData rawTy with
             | .record fs =>
+                if rawTypeUsesData rawTy then
+                  checkDataImport env.fp env.hasDataImport sp
                 if hasStrLitField fs then
                   if hasDuplicateNames (fs.map (·.1)) then
                     elabFail env.fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
@@ -548,7 +567,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                     else tailRes.exportedRefVars
                   pure { tailRes with exportedRefVars := expVars }
                 else
-                  let resolved ← resolveRawType env.fp env.typeResCtx sp (.record fs)
+                  let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
                   let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
                   let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands rest
                   let expTypes :=
@@ -1042,6 +1061,7 @@ private def elabModule {brands : List BrandMeta}
     pass1TypeNames  := pass1TypeNames
     pass1ShapeNames := pass1ShapeNames
     tagScope        := pm.tagScope
+    hasDataImport   := pm.hasDataImport
   }
   let depCtx := buildDepCtx depInfos
   let valueImps : List (Mod × String × String × Span) :=

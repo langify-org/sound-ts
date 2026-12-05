@@ -6,6 +6,7 @@ import {
   Secret,
   Shape,
   boundary,
+  type Data,
   type Infer,
   type InferShape,
   type Refined,
@@ -542,5 +543,99 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     const getterArr = ["USD"];
     Object.defineProperty(getterArr, 1, { get: () => "EUR", enumerable: true });
     assert.throws(() => rawEnum(getterArr), TypeError);
+  });
+
+  it("provides 0-byte recursive Data<T> deep-freezing records/unions while preserving Brand/Opaque/Secret phantom types", () => {
+    // 1. Nested records deep-marked readonly
+    type NestedRec = Data<{ a: string; nested: { n: bigint; flag: boolean } }>;
+    const rec: NestedRec = { a: "hello", nested: { n: 42n, flag: true } };
+    assert.equal(rec.a, "hello");
+    assert.equal(rec.nested.n, 42n);
+    // @ts-expect-error Data<T> marks top-level properties readonly
+    rec.a = "mutated";
+    // @ts-expect-error Data<T> recursively marks nested record properties readonly
+    rec.nested.n = 99n;
+
+    // 2. Discriminated unions distribute cleanly and mark all variant fields readonly
+    type Result = Data<{ kind: "ok"; val: bigint } | { kind: "err"; msg: string }>;
+    const okRes: Result = { kind: "ok", val: 7n };
+    const errRes: Result = { kind: "err", msg: "fail" };
+    if (okRes.kind === "ok") {
+      assert.equal(okRes.val, 7n);
+      // @ts-expect-error Data<T> distributes over unions and marks variant fields readonly
+      okRes.val = 8n;
+    }
+    if (errRes.kind === "err") {
+      assert.equal(errRes.msg, "fail");
+      // @ts-expect-error Data<T> marks err variant fields readonly
+      errRes.msg = "changed";
+    }
+
+    // 3. Brand, Opaque, Secret preserved intact both top-level and inside Data<...> records/unions
+    const admin = AdminUser.wrap({ role: "admin", name: "alice" });
+    const uid = UserId.wrap("u-1");
+    const money = Money.wrap({ cents: 500n });
+    const key = ApiKey.conceal("sk-test-999");
+
+    const dAdmin: Data<AdminUser> = admin;
+    const dUid: Data<UserId> = uid;
+    const dMoney: Data<Money> = money;
+    const dKey: Data<ApiKey> = key;
+    assert.equal(dAdmin.name, "alice");
+    assert.equal(UserId.unwrap(dUid), "u-1");
+    assert.equal(Money.unwrap(dMoney).cents, 500n);
+    assert.equal(ApiKey.reveal(dKey), "sk-test-999");
+
+    // @ts-expect-error Data<AdminUser> preserves BrandNominalMarker (raw record rejected)
+    const _forgedAdmin: Data<AdminUser> = { role: "admin", name: "alice" };
+    // @ts-expect-error Data<UserId> preserves Opaque symbol phantom (not assignable to string)
+    const _leakedUid: string = dUid;
+    // @ts-expect-error Data<Money> preserves Opaque phantom (cannot read .cents without .unwrap)
+    const _leakedMoney = dMoney.cents;
+    // @ts-expect-error Data<ApiKey> preserves Secret phantom (not assignable to string)
+    const _leakedKey: string = dKey;
+    void _forgedAdmin;
+    void _leakedUid;
+    void _leakedMoney;
+    void _leakedKey;
+
+    type Envelope = Data<{
+      admin: AdminUser;
+      user: UserId;
+      money: Money;
+      key: ApiKey;
+      tags: string[];
+      fn: (x: bigint) => bigint;
+    }>;
+    const env: Envelope = {
+      admin,
+      user: uid,
+      money,
+      key,
+      tags: ["a", "b"],
+      fn: (x) => x + 1n,
+    };
+    assert.equal(env.admin.role, "admin");
+    assert.equal(UserId.unwrap(env.user), "u-1");
+    assert.equal(Money.unwrap(env.money).cents, 500n);
+    assert.equal(ApiKey.reveal(env.key), "sk-test-999");
+    assert.equal(env.fn(41n), 42n);
+
+    // @ts-expect-error Envelope fields are readonly
+    env.admin = admin;
+    // @ts-expect-error Envelope array field becomes readonly
+    env.tags.push("c");
+    // @ts-expect-error Envelope.user preserves Opaque phantom (cannot assign to string)
+    const _envUidLeak: string = env.user;
+    // @ts-expect-error Envelope.key preserves Secret phantom (cannot assign to string)
+    const _envKeyLeak: string = env.key;
+    // @ts-expect-error Envelope.money preserves Opaque phantom (cannot read .cents directly)
+    const _envMoneyLeak = env.money.cents;
+    // @ts-expect-error Envelope.admin preserves Brand nominal marker (raw object rejected)
+    const _badEnv: Envelope = { ...env, admin: { role: "admin", name: "forged" } };
+    void _envUidLeak;
+    void _envKeyLeak;
+    void _envMoneyLeak;
+    void _badEnv;
   });
 });

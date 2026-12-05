@@ -1,4 +1,4 @@
-import { Shape, boundary, type InferShape, type Refined } from "sound-ts";
+import { Shape, boundary, type Data, type InferShape, type Refined } from "sound-ts";
 import { PaymentApiKey, approvePayment, type ApprovedPayment } from "./auth.sound.ts";
 import {
   CurrencyShape,
@@ -28,17 +28,18 @@ export const CheckoutInputShape = Shape.record({
 });
 export type CheckoutInput = InferShape<typeof CheckoutInputShape>;
 
-export type CheckoutOutput =
+export type CheckoutOutput = Data<
   | {
-      readonly kind: "paid";
-      readonly state: OrderState;
-      readonly receipt: ApprovedPayment;
-      readonly remainingCents: NonNeg;
-      readonly remainingLabel: string;
-      readonly readyToShip: boolean;
-      readonly key: PaymentApiKey;
+      kind: "paid";
+      state: OrderState;
+      receipt: ApprovedPayment;
+      remainingCents: NonNeg;
+      remainingLabel: string;
+      readyToShip: boolean;
+      key: PaymentApiKey;
     }
-  | { readonly kind: "failed"; readonly state: OrderState; readonly reason: string };
+  | { kind: "failed"; state: OrderState; reason: string }
+>;
 
 export const OrderSnapshotShape = Shape.record({
   orderId: Shape.str,
@@ -48,9 +49,10 @@ export const OrderSnapshotShape = Shape.record({
 });
 export type OrderSnapshot = InferShape<typeof OrderSnapshotShape>;
 
-export type AdvanceOutput =
-  | { readonly kind: "updated"; readonly order: OrderSnapshot; readonly readyToShip: boolean }
-  | { readonly kind: "rejected"; readonly from: OrderState };
+export type AdvanceOutput = Data<
+  | { kind: "updated"; order: OrderSnapshot; readyToShip: boolean }
+  | { kind: "rejected"; from: OrderState }
+>;
 
 const runCheckoutEns = (input: CheckoutInput, res: CheckoutOutput): boolean =>
   res.kind === "failed" ||
@@ -91,19 +93,21 @@ export const advanceOrder: Refined<
   typeof advanceOrderEns
 > = boundary([OrderSnapshotShape, OrderEventShape], (order, event): AdvanceOutput => {
   const tr = transition(order.state, event);
-  if (tr.kind === "ok") {
-    return {
-      kind: "updated",
-      order: {
-        orderId: order.orderId,
-        state: tr.next,
-        paidCents: order.paidCents,
-        currency: order.currency,
-      },
-      readyToShip: canShip(tr.next),
-    };
+  switch (tr.kind) {
+    case "ok":
+      return {
+        kind: "updated",
+        order: {
+          orderId: order.orderId,
+          state: tr.next,
+          paidCents: order.paidCents,
+          currency: order.currency,
+        },
+        readyToShip: canShip(tr.next),
+      };
+    case "err":
+      return { kind: "rejected", from: tr.from };
   }
-  return { kind: "rejected", from: tr.from };
 });
 
 export const summarizeAudit = boundary(

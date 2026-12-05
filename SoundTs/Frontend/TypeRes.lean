@@ -127,6 +127,7 @@ structure TypeResCtx (pol : BoundaryPolicy) where
   predRes?        : Option (PredResolver pol) := none
   pass1Names      : List String := []
   pass1ShapeNames : List String := []
+  hasDataImport   : Bool := false
 
 structure ElabEnv (brands : List BrandMeta) where
   fp              : String
@@ -139,6 +140,7 @@ structure ElabEnv (brands : List BrandMeta) where
   pass1TypeNames  : List String
   pass1ShapeNames : List String
   tagScope        : List (String × TagInfo)
+  hasDataImport   : Bool := false
 
 def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
   (lookupAssoc env.tagScope name).isSome || (lookupAssoc env.shapeScope name).isSome
@@ -156,12 +158,41 @@ def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     predRes?        := some env.predResolver
     pass1Names      := env.pass1TypeNames
     pass1ShapeNames := env.pass1ShapeNames
+    hasDataImport   := env.hasDataImport
   }
 
 /-! ## 3. Unified Parameterized Type & Shape Resolution (`RefDataTy` / `Shape.refined`) -/
 
+def unwrapRawData : RawType → RawType
+  | .data inner => unwrapRawData inner
+  | t           => t
+
+mutual
+  def rawTypeUsesData : RawType → Bool
+    | .data _        => true
+    | .record fs     => rawFieldsUseData fs
+    | .union ms      => rawListUsesData ms
+    | .refined b _ _ => rawTypeUsesData b
+    | .fnType ps ret => rawFieldsUseData ps || rawTypeUsesData ret
+    | _              => false
+
+  private def rawFieldsUseData : List (String × RawType) → Bool
+    | []           => false
+    | (_, t) :: tl => rawTypeUsesData t || rawFieldsUseData tl
+
+  private def rawListUsesData : List RawType → Bool
+    | []      => false
+    | t :: tl => rawTypeUsesData t || rawListUsesData tl
+end
+
+def checkDataImport (fp : String) (hasDataImport : Bool) (sp : Span) : ElabM Unit :=
+  if !hasDataImport then
+    elabFail fp "E_UNKNOWN_TYPE"
+      "Type helper 'Data<T>' requires 'import type { Data } from \"sound-ts\"'." sp
+  else pure ()
+
 def hasStrLitField (fs : List (String × RawType)) : Bool :=
-  fs.any fun (_, t) => match t with | .strLit _ => true | _ => false
+  fs.any fun (_, t) => match unwrapRawData t with | .strLit _ => true | _ => false
 
 def listToRefFields {pol : BoundaryPolicy} :
     List (String × RefDataTy pol) → Σ fs : List (String × Bool × BaseTy), RefFields pol fs
@@ -231,16 +262,19 @@ private def buildDiscUnion {pol : BoundaryPolicy} (fp : String) (sp : Span)
       elabFail fp "E_AMBIGUOUS_DISCRIMINANT"
         s!"Discriminated union has ambiguous discriminant fields: [{String.intercalate ", " commonDiscKeys}]." sp
 
-private def isUndefRaw : RawType → Bool
+private def isUndefRaw (t : RawType) : Bool :=
+  match unwrapRawData t with
   | .prim "undefined" => true
   | _                 => false
 
-private def isRawStrLit : RawType → Bool
+private def isRawStrLit (t : RawType) : Bool :=
+  match unwrapRawData t with
   | .strLit _ => true
   | _         => false
 
 private def isRawStrEnumMember {pol : BoundaryPolicy}
-    (tctx : TypeResCtx pol) : RawType → Bool
+    (tctx : TypeResCtx pol) (t : RawType) : Bool :=
+  match unwrapRawData t with
   | .strLit _ => true
   | .ref name =>
       match lookupAssoc tctx.typeEnv name with
@@ -254,8 +288,11 @@ private def isRawStrEnumMember {pol : BoundaryPolicy}
 
 private def collectStrEnumLits {pol : BoundaryPolicy} (fp : String)
     (tctx : TypeResCtx pol) (sp : Span) :
-    List RawType → ElabM (List String)
+    (ms : List RawType) → ElabM (List String)
   | [] => pure []
+  | .data inner :: rest => do
+      checkDataImport fp tctx.hasDataImport sp
+      collectStrEnumLits fp tctx sp (inner :: rest)
   | m :: rest => do
       let headLits ← match m with
         | .strLit s => pure [s]
@@ -292,6 +329,7 @@ private def collectStrEnumLits {pol : BoundaryPolicy} (fp : String)
               "Cannot mix string literals with non-string-literal types in a union." sp
       let tailLits ← collectStrEnumLits fp tctx sp rest
       pure (headLits ++ tailLits)
+termination_by ms => sizeOf ms
 
 private def buildStrEnumUnion {pol : BoundaryPolicy} (fp : String)
     (tctx : TypeResCtx pol) (sp : Span) (members : List RawType) : ElabM BaseTy := do
@@ -345,6 +383,9 @@ mutual
             else
               elabFail fp "E_UNKNOWN_SHAPE"
                 s!"Unknown Shape '{shapeName}' in InferShape<typeof {shapeName}>." sp
+    | .data inner => do
+        checkDataImport fp tctx.hasDataImport sp
+        resolveRawType fp tctx sp inner
     | .record fs => do
         if hasDuplicateNames (fs.map (·.1)) then
           elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
@@ -378,9 +419,13 @@ mutual
           elabFail fp "E_UNSUPPORTED_UNION" "Union type requires at least 2 members." sp
         else
           let undefs := members.filter isUndefRaw
-          let nonUndefs := members.filter (fun m => !isUndefRaw m)
-          have hFilt : sizeOf nonUndefs ≤ sizeOf members := sizeOf_filter_le _ members
-          match undefs.length, nonUndefs, hFilt with
+          if undefs.any rawTypeUsesData && !tctx.hasDataImport then
+            elabFail fp "E_UNKNOWN_TYPE"
+              "Type helper 'Data<T>' requires 'import type { Data } from \"sound-ts\"'." sp
+          else
+            let nonUndefs := members.filter (fun m => !isUndefRaw m)
+            have hFilt : sizeOf nonUndefs ≤ sizeOf members := sizeOf_filter_le _ members
+            match undefs.length, nonUndefs, hFilt with
           | _, [], _ =>
               elabFail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
           | 0, _, _ => do
@@ -430,10 +475,13 @@ mutual
     | [] => pure []
     | (k, t) :: rest => do
         checkValidFieldName fp k sp
-        let vt ← match t with
-          | .strLit val => pure (.strLit val)
-          | other =>
-              pure (.data (← resolveRawType fp tctx sp other))
+        let vt ← match unwrapRawData t with
+          | .strLit val => do
+              if rawTypeUsesData t then
+                checkDataImport fp tctx.hasDataImport sp
+              pure (.strLit val)
+          | _ =>
+              pure (.data (← resolveRawType fp tctx sp t))
         let rs ← resolveRawVariantFields fp tctx sp rest
         pure ((k, vt) :: rs)
   termination_by fs => sizeOf fs
@@ -441,6 +489,9 @@ mutual
   def resolveRawUnionMembers {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
       List RawType → ElabM (List (List (String × RefVariantFieldTy pol)))
     | [] => pure []
+    | .data inner :: rest => do
+        checkDataImport fp tctx.hasDataImport sp
+        resolveRawUnionMembers fp tctx sp (inner :: rest)
     | m :: rest => do
         let mFs ← match m with
           | .record fs =>
@@ -649,10 +700,12 @@ def variantListPredMods {pol : BoundaryPolicy} :
 
 def unwrapRefinedBase : RawType → RawType
   | .refined b _ _ => unwrapRefinedBase b
+  | .data b        => unwrapRefinedBase b
   | t              => t
 
 def hasRefinedReq : RawType → Bool
   | .refined b _ req? => req?.isSome || hasRefinedReq b
+  | .data b           => hasRefinedReq b
   | _                 => false
 
 def checkBoundaryRefMatch {pol : BoundaryPolicy} (fp pName : String) (sp : Span)

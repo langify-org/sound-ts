@@ -141,7 +141,7 @@ export function hasUserId(maybeUser: UserId | undefined): boolean {
 }
 `,
   "api.sound.ts": `
-import { Shape, boundary, type Refined } from "sound-ts";
+import { Shape, boundary, type Data, type Refined } from "sound-ts";
 import {
   AdminUser,
   ApiKey,
@@ -240,18 +240,21 @@ export const hasApiKey = boundary(
   (maybeKey): boolean => maybeKey !== undefined,
 );
 
-export type ParseResult =
-  | { readonly kind: "ok"; readonly value: bigint }
-  | { readonly kind: "err"; readonly message: string };
+export type ParseResult = Data<
+  | { kind: "ok"; value: bigint }
+  | { kind: "err"; message: string }
+>;
 
-export type OrderState =
-  | { readonly kind: "draft" }
-  | { readonly kind: "paid" }
-  | { readonly kind: "shipped" };
+export type OrderState = Data<
+  | { kind: "draft" }
+  | { kind: "paid" }
+  | { kind: "shipped" }
+>;
 
-export type AuthCtx =
-  | { readonly kind: "authed"; readonly key: ApiKey }
-  | { readonly kind: "anon" };
+export type AuthCtx = Data<
+  | { kind: "authed"; key: ApiKey }
+  | { kind: "anon" }
+>;
 
 export const parsePositive = boundary(
   [Shape.big],
@@ -343,6 +346,50 @@ export const boundedAdd: Refined<
   [Shape.refined(Shape.big, isNonNeg), Shape.refined(Shape.record({ min: Shape.big, max: Shape.big }), isRange)],
   (x, r): bigint => clampInRange(x + 1n, r),
 );
+
+export const switchUnion = boundary(
+  [Shape.union("kind", { ok: Shape.record({ value: Shape.big }), err: Shape.record({ message: Shape.str }) })],
+  (r: ParseResult): string => {
+    switch (r.kind) {
+      case "ok": {
+        const doubled = r.value + r.value;
+        return doubled > 0n ? "POS" : "NONPOS";
+      }
+      case "err":
+        return "ERR:" + r.message;
+    }
+  },
+);
+
+export const switchStackedEnum = boundary(
+  [Shape.enum(["draft", "paid", "shipped", "cancelled"])],
+  (s: OrderStateEnum): string => {
+    switch (s) {
+      case "draft":
+        return "OPEN";
+      case "paid":
+        return "READY";
+      case "shipped":
+      case "cancelled":
+        return "CLOSED";
+    }
+  },
+);
+
+export const switchStringDefault = boundary(
+  [Shape.str],
+  (role: string): bigint => {
+    switch (role) {
+      case "admin":
+      case "owner":
+        return 2n;
+      case "member":
+        return 1n;
+      default:
+        return 0n;
+    }
+  },
+);
 `,
 };
 
@@ -432,6 +479,17 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       { mod: "math", v8Mod: () => mathMod, fn: "clampInRange", args: [15n, { min: 0n, max: 10n }] },
       { mod: "api", v8Mod: () => apiMod, fn: "boundedAdd", args: [4n, { min: 0n, max: 10n }] },
       { mod: "api", v8Mod: () => apiMod, fn: "boundedAdd", args: [20n, { min: 0n, max: 10n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchUnion", args: [{ kind: "ok", value: 5n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchUnion", args: [{ kind: "ok", value: 0n }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchUnion", args: [{ kind: "err", message: "oops" }] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStackedEnum", args: ["draft"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStackedEnum", args: ["paid"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStackedEnum", args: ["shipped"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStackedEnum", args: ["cancelled"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStringDefault", args: ["admin"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStringDefault", args: ["owner"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStringDefault", args: ["member"] },
+      { mod: "api", v8Mod: () => apiMod, fn: "switchStringDefault", args: ["guest"] },
     ];
 
     for (const c of cases) {

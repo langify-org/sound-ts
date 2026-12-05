@@ -233,7 +233,7 @@ private def expectOptTypeQueryIdent (fp : String) (n : TsCstNode) (ctx : String)
   else pure (some (← expectTypeQueryIdent fp n ctx))
 
 mutual
-  private def extractType (fp : String) (n : TsCstNode) : ExtractM RawType :=
+  private def extractType (fp : String) (n : TsCstNode) (allowMutable : Bool := false) : ExtractM RawType :=
     match n with
     | .leaf k sp raw none false =>
         match k, raw with
@@ -247,7 +247,7 @@ mutual
         | "ParenthesizedType", [l, inner, r] => do
             guardSyntax (isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r)
               fp "Malformed parenthesized type." sp
-            extractType fp inner
+            extractType fp inner allowMutable
         | "TypeReference", [ident] => do
             pure (.ref (← expectIdent fp ident "Type reference"))
         | "TypeReference", [fnIdent, lt, argsNode, gt] => do
@@ -263,6 +263,15 @@ mutual
               | .branch "SyntaxList" _ [tqNode] =>
                   pure (.inferShape (← expectTypeQueryIdent fp tqNode "InferShape<typeof ...>"))
               | _ => fail fp "E_SYNTAX" "InferShape<...> requires 'InferShape<typeof ShapeName>'." sp
+            else if isIdentRaw "Data" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Data"
+              match hTA : typeArgs with
+              | [innerNode] =>
+                  have : sizeOf innerNode < sizeOf argsNode := by
+                    have h1 : sizeOf innerNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  pure (.data (← extractType fp innerNode true))
+              | _ => fail fp "E_SYNTAX" "Data<...> requires exactly 1 type argument: 'Data<T>'." sp
             else if isIdentRaw "Refined" fnIdent then
               let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Refined"
               match hTA : typeArgs with
@@ -270,14 +279,14 @@ mutual
                   have : sizeOf baseNode < sizeOf argsNode := by
                     have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
                     omega
-                  let baseTy ← extractType fp baseNode
+                  let baseTy ← extractType fp baseNode allowMutable
                   let ensPred? ← expectOptTypeQueryIdent fp ensNode "Refined<T, typeof ens>"
                   pure (.refined baseTy ensPred? none)
               | [baseNode, ensNode, reqNode] =>
                   have : sizeOf baseNode < sizeOf argsNode := by
                     have h1 : sizeOf baseNode < sizeOf typeArgs := by rw [hTA]; simp; omega
                     omega
-                  let baseTy ← extractType fp baseNode
+                  let baseTy ← extractType fp baseNode allowMutable
                   let ensPred? ← expectOptTypeQueryIdent fp ensNode "Refined<T, typeof ens | undefined, typeof req>"
                   let reqPred ← expectTypeQueryIdent fp reqNode "Refined<T, typeof ens | undefined, typeof req>"
                   pure (.refined baseTy ensPred? (some reqPred))
@@ -286,7 +295,7 @@ mutual
                     "Refined<...> requires 2 or 3 arguments: 'Refined<T, typeof ens>' or 'Refined<T, typeof ens | undefined, typeof req>'." sp
             else
               fail fp "E_SYNTAX"
-                "Generic type references are only supported for 'Infer<typeof ...>', 'InferShape<typeof ...>', and 'Refined<T, typeof ens | undefined, typeof req?>'." sp
+                "Generic type references are only supported for 'Data<T>', 'Infer<typeof ...>', 'InferShape<typeof ...>', and 'Refined<T, typeof ens | undefined, typeof req?>'." sp
         | "FunctionType", [lp, paramsNode, rp, arrow, retNode] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
               isTok "EqualsGreaterThanToken" "=>" arrow)
@@ -294,8 +303,8 @@ mutual
             let ⟨pNodes, hp⟩ ← splitCommaList fp true paramsNode "FunctionType"
             have : sizeOf pNodes < sizeOf (TsCstNode.branch "FunctionType" sp [lp, paramsNode, rp, arrow, retNode]) := by
               simp; omega
-            let params ← extractFnTypeParams fp pNodes
-            let ret ← extractType fp retNode
+            let params ← extractFnTypeParams fp false pNodes
+            let ret ← extractType fp retNode false
             pure (.fnType params ret)
         | "LiteralType", [litNode] => do
             pure (.strLit (← expectStringLit fp litNode "Literal type"))
@@ -303,7 +312,7 @@ mutual
             guardSyntax (isTok "OpenBraceToken" "{" l && isTok "CloseBraceToken" "}" r)
               fp "Malformed record type literal." sp
             let ⟨members, _⟩ ← expectSyntaxList fp membersNode "TypeLiteral"
-            pure (.record (← extractTypeFields fp members))
+            pure (.record (← extractTypeFields fp allowMutable members))
         | "UnionType", [unionListNode] => do
             let ⟨ucs, _⟩ ← expectSyntaxList fp unionListNode "UnionType"
             let ⟨body, _⟩ : { b : List TsCstNode // sizeOf b ≤ sizeOf ucs } :=
@@ -311,13 +320,13 @@ mutual
               | bar :: rest => if isTok "BarToken" "|" bar then ⟨rest, by simp⟩ else ⟨bar :: rest, Nat.le_refl _⟩
               | [] => ⟨[], Nat.le_refl _⟩
             let ⟨members, _⟩ ← parseBarItems fp body
-            pure (.union (← extractTypeList fp members))
+            pure (.union (← extractTypeList fp allowMutable members))
         | _, _ => fail fp "E_SYNTAX" s!"Unsupported type syntax ({k})." sp
     | other =>
         fail fp "E_SYNTAX" s!"Unsupported type syntax ({other.kind})." other.span
   termination_by sizeOf n
 
-  private def extractFnTypeParams (fp : String) :
+  private def extractFnTypeParams (fp : String) (allowMutable : Bool) :
       (ns : List TsCstNode) → ExtractM (List (String × RawType))
     | [] => pure []
     | p :: rest => do
@@ -327,36 +336,46 @@ mutual
                 fp "Function type parameters must be required 'name: Type' pairs." psp
               let pName ← expectIdent fp identNode "Function type parameter"
               guardSyntax (pName != "this") fp "Function type 'this' parameters are not allowed." psp
-              pure (pName, ← extractType fp tyNode)
+              pure (pName, ← extractType fp tyNode allowMutable)
           | other =>
               fail fp "E_SYNTAX"
                 "Function type parameters must be required 'name: Type' pairs." other.span
-        pure (param :: (← extractFnTypeParams fp rest))
+        pure (param :: (← extractFnTypeParams fp allowMutable rest))
   termination_by ns => sizeOf ns
 
-  private def extractTypeList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawType)
+  private def extractTypeList (fp : String) (allowMutable : Bool) :
+      (ns : List TsCstNode) → ExtractM (List RawType)
     | [] => pure []
-    | t :: rest => do pure ((← extractType fp t) :: (← extractTypeList fp rest))
+    | t :: rest => do pure ((← extractType fp t allowMutable) :: (← extractTypeList fp allowMutable rest))
   termination_by ns => sizeOf ns
 
-  private def extractTypeFields (fp : String) :
+  private def extractTypeFields (fp : String) (allowMutable : Bool) :
       (ns : List TsCstNode) → ExtractM (List (String × RawType))
     | [] => pure []
     | m :: rest => do
         let field ← match m with
-          | .branch "PropertySignature" msp [mods, keyNode, col, tyNode] => do
-              guardSyntax (isReadonlyModList mods && isTok "ColonToken" ":" col)
-                fp "Record types only allow required 'readonly key: Type' property signatures." msp
-              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode)
+          | .branch "PropertySignature" msp [keyNode, col, tyNode] => do
+              guardSyntax (allowMutable && isTok "ColonToken" ":" col)
+                fp "Record types only allow required 'readonly key: Type' property signatures (or wrap with 'Data<...>')." msp
+              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode allowMutable)
+          | .branch "PropertySignature" msp [a, b, c, d] => do
+              if isTok "ColonToken" ":" b then
+                guardSyntax (allowMutable && (isTok "SemicolonToken" ";" d || isTok "CommaToken" "," d))
+                  fp "Record types only allow required 'readonly key: Type' property signatures (or wrap with 'Data<...>')." msp
+                pure (← expectPropKey fp a "Record type property", ← extractType fp c allowMutable)
+              else
+                guardSyntax (isReadonlyModList a && isTok "ColonToken" ":" c)
+                  fp "Record types only allow required 'readonly key: Type' property signatures." msp
+                pure (← expectPropKey fp b "Record type property", ← extractType fp d allowMutable)
           | .branch "PropertySignature" msp [mods, keyNode, col, tyNode, term] => do
               guardSyntax (isReadonlyModList mods && isTok "ColonToken" ":" col &&
                 (isTok "SemicolonToken" ";" term || isTok "CommaToken" "," term))
                 fp "Record types only allow required 'readonly key: Type' property signatures." msp
-              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode)
+              pure (← expectPropKey fp keyNode "Record type property", ← extractType fp tyNode allowMutable)
           | other =>
               fail fp "E_SYNTAX"
                 "Record types only allow required 'readonly key: Type' property signatures." other.span
-        pure (field :: (← extractTypeFields fp rest))
+        pure (field :: (← extractTypeFields fp allowMutable rest))
   termination_by ns => sizeOf ns
 end
 
@@ -588,6 +607,14 @@ end
 
 /-! ### 4. Statements, Blocks, Parameters & Arrow Functions -/
 
+private def expectSwitchCaseLit (fp : String) (n : TsCstNode) : ExtractM String :=
+  match (unwrapParens n).1 with
+  | .leaf "StringLiteral" _ _ (some cooked) false => pure cooked
+  | .leaf "NoSubstitutionTemplateLiteral" _ _ (some cooked) false => pure cooked
+  | other =>
+      fail fp "E_SWITCH_CASE_LIT"
+        s!"Switch 'case' label must be a string literal, got '{other.kind}'." other.span
+
 mutual
   private def extractBlock (fp : String) (n : TsCstNode) : ExtractM (List RawStmt) :=
     match n with
@@ -604,6 +631,89 @@ mutual
     | [] => pure []
     | st :: rest => do pure ((← extractStmt fp st) :: (← extractStmtList fp rest))
   termination_by ns => sizeOf ns
+
+  private def extractSwitchClauses (fp : String) (pending : List String) (pendingSp : TsSpan)
+      (seenDefault : Bool) : (clauses : List TsCstNode) → ExtractM (List RawSwitchCase)
+    | [] =>
+        if !pending.isEmpty then
+          fail fp "E_SWITCH_FALLTHROUGH"
+            "Trailing empty 'case' clause in 'switch' statement is not allowed." pendingSp
+        else
+          pure []
+    | clause :: rest => do
+        match hC : clause with
+        | .branch "CaseClause" csp [caseKw, exprNode, col, stmtsNode] => do
+            guardSyntax (isTok "CaseKeyword" "case" caseKw && isTok "ColonToken" ":" col)
+              fp "Malformed 'case' clause in 'switch' statement." csp
+            if seenDefault then
+              fail fp "E_SWITCH_SYNTAX"
+                "'default:' clause must be the last clause in a 'switch' statement." csp
+            let lit ← expectSwitchCaseLit fp exprNode
+            let ⟨rawStmts, hS⟩ ← expectSyntaxList fp stmtsNode "CaseClause"
+            match hRS : rawStmts with
+            | [] =>
+                let nextSp := if pending.isEmpty then csp else pendingSp
+                extractSwitchClauses fp (lit :: pending) nextSp false rest
+            | [.branch "Block" bsp bcs] =>
+                have : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf (clause :: rest) := by
+                  have h1 : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf rawStmts := by
+                    rw [hRS]; simp; omega
+                  have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
+                  have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
+                  omega
+                let body ← extractBlock fp (.branch "Block" bsp bcs)
+                if body.isEmpty then
+                  fail fp "E_SWITCH_FALLTHROUGH"
+                    "Empty block in 'switch' case clause is not allowed (fallthrough is forbidden)." bsp
+                let caseSp := if pending.isEmpty then csp else pendingSp
+                let tail ← extractSwitchClauses fp [] csp false rest
+                pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
+            | _ =>
+                have : sizeOf rawStmts < sizeOf (clause :: rest) := by
+                  have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
+                  simp; omega
+                let body ← extractStmtList fp rawStmts
+                let caseSp := if pending.isEmpty then csp else pendingSp
+                let tail ← extractSwitchClauses fp [] csp false rest
+                pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
+        | .branch "DefaultClause" dsp [defKw, col, stmtsNode] => do
+            guardSyntax (isTok "DefaultKeyword" "default" defKw && isTok "ColonToken" ":" col)
+              fp "Malformed 'default' clause in 'switch' statement." dsp
+            if seenDefault then
+              fail fp "E_SWITCH_SYNTAX"
+                "Duplicate 'default:' clause in 'switch' statement." dsp
+            if !pending.isEmpty then
+              fail fp "E_SWITCH_FALLTHROUGH"
+                "Switch 'case' clause cannot fall through into 'default:'." pendingSp
+            let ⟨rawStmts, hS⟩ ← expectSyntaxList fp stmtsNode "DefaultClause"
+            match hRS : rawStmts with
+            | [] =>
+                fail fp "E_SWITCH_FALLTHROUGH"
+                  "Empty 'default:' clause in 'switch' statement is not allowed." dsp
+            | [.branch "Block" bsp bcs] =>
+                have : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf (clause :: rest) := by
+                  have h1 : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf rawStmts := by
+                    rw [hRS]; simp; omega
+                  have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
+                  have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
+                  omega
+                let body ← extractBlock fp (.branch "Block" bsp bcs)
+                if body.isEmpty then
+                  fail fp "E_SWITCH_FALLTHROUGH"
+                    "Empty block in 'default:' clause is not allowed." bsp
+                let tail ← extractSwitchClauses fp [] dsp true rest
+                pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
+            | _ =>
+                have : sizeOf rawStmts < sizeOf (clause :: rest) := by
+                  have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
+                  simp; omega
+                let body ← extractStmtList fp rawStmts
+                let tail ← extractSwitchClauses fp [] dsp true rest
+                pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
+        | other =>
+            fail fp "E_SWITCH_SYNTAX"
+              s!"Expected 'case' or 'default' clause in 'switch' statement, got '{other.kind}'." other.span
+  termination_by clauses => sizeOf clauses
 
   private def extractStmt (fp : String) (st : TsCstNode) : ExtractM RawStmt :=
     match st with
@@ -643,6 +753,29 @@ mutual
               else if elsNode.kind == "IfStatement" then do pure [← extractStmt fp elsNode]
               else fail fp "E_SYNTAX" "'else' body must be a block or 'else if'." elsNode.span
             pure (.ifStmt cond thn els (toSpan sp))
+        | "SwitchStatement", [swKw, lp, scrutNode, rp, caseBlockNode] => do
+            guardSyntax (isTok "SwitchKeyword" "switch" swKw &&
+              isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
+              fp "Malformed 'switch' statement." sp
+            let scrut ← extractExpr fp scrutNode
+            match hCB : caseBlockNode with
+            | .branch "CaseBlock" _ [lb, clausesNode, rb] => do
+                guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
+                  fp "Malformed 'switch' case block." caseBlockNode.span
+                let ⟨clauseNodes, hClauses⟩ ← expectSyntaxList fp clausesNode "SwitchStatement"
+                if clauseNodes.isEmpty then
+                  fail fp "E_SWITCH_EMPTY" "Empty 'switch' statement is not allowed." sp
+                else
+                  have : sizeOf clauseNodes <
+                      sizeOf (TsCstNode.branch "SwitchStatement" sp [swKw, lp, scrutNode, rp, caseBlockNode]) := by
+                    have h1 : sizeOf clausesNode < sizeOf caseBlockNode := by rw [hCB]; simp; omega
+                    simp; omega
+                  let cases ← extractSwitchClauses fp [] sp false clauseNodes
+                  pure (.switchStmt scrut cases (toSpan sp))
+            | _ => fail fp "E_SYNTAX" "Malformed 'switch' case block." caseBlockNode.span
+        | "BreakStatement", _ =>
+            fail fp "E_SWITCH_BREAK"
+              "'break' statements are not supported in SoundTS; return directly from every 'switch' branch." sp
         | "ReturnStatement", _ =>
             match stripOptSemi cs with
             | [retKw, exprNode] => do

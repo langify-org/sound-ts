@@ -1,4 +1,4 @@
-import { Brand, Secret, Shape, type Infer, type Refined } from "sound-ts";
+import { Brand, Secret, Shape, type Data, type Infer, type Refined } from "sound-ts";
 import {
   CurrencyShape,
   addMoney,
@@ -21,14 +21,15 @@ export type ApprovedPayment = Refined<Infer<typeof ApprovedPayment>, typeof isAp
 export const PaymentApiKey = Secret("PaymentApiKey", Shape.str);
 export type PaymentApiKey = Infer<typeof PaymentApiKey>;
 
-export type PaymentDecision =
+export type PaymentDecision = Data<
   | {
-      readonly kind: "approved";
-      readonly receipt: ApprovedPayment;
-      readonly remaining: Money;
-      readonly key: PaymentApiKey;
+      kind: "approved";
+      receipt: ApprovedPayment;
+      remaining: Money;
+      key: PaymentApiKey;
     }
-  | { readonly kind: "rejected"; readonly reason: string };
+  | { kind: "rejected"; reason: string }
+>;
 
 const approvePaymentEns = (
   _orderId: string,

@@ -1049,7 +1049,7 @@ structure DiscNarrow (brands : List BrandMeta) (m : Mod) (Γ : List (RTy tsPrimS
   origRef  : RefBaseTy (projectPol brands) origBase
   split    : SplitRefVariantRes (projectPol brands) m Γ
 
-private def unwrapBaseUnion (brands : List BrandMeta) : BaseTy →
+def unwrapBaseUnion (brands : List BrandMeta) : BaseTy →
     Option (String × List (String × List (String × Bool × BaseTy)))
   | .union disc vs => some (disc, vs)
   | .brand tag inner =>
@@ -1167,7 +1167,7 @@ structure StrEnumNarrow (brands : List BrandMeta) (m : Mod) (Γ : List (RTy tsPr
   origRef  : RefBaseTy (projectPol brands) origBase
   split    : SplitStrEnumRes (projectPol brands) m Γ
 
-private def unwrapBaseStrEnum (brands : List BrandMeta) : BaseTy → Option (List String)
+def unwrapBaseStrEnum (brands : List BrandMeta) : BaseTy → Option (List String)
   | .strEnum lits => some lits
   | .brand tag inner =>
       if isTransparentBrand brands tag then unwrapBaseStrEnum brands inner else none
