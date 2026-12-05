@@ -32,6 +32,9 @@ inductive RawType where
   | union      (members : List RawType)
   | refined    (base : RawType) (ensPred? : Option String) (reqPred? : Option String)
   | fnType     (params : List (String × RawType)) (ret : RawType)
+  | eff        (capRow : RawType) (ret : RawType)
+  | capability (capName : RawType) (argTy : RawType) (resTy : RawType)
+  | resource   (resName : RawType) (argTy : RawType) (handleTy : RawType)
   deriving Repr
 
 inductive RawShape where
@@ -45,23 +48,33 @@ inductive RawShape where
   | refined (inner : RawShape) (predName : String)
   deriving Repr
 
-inductive RawExpr where
-  | strLit   (val : String) (span : Span)
-  | bigLit   (val : Int) (span : Span)
-  | boolLit  (val : Bool) (span : Span)
-  | undefLit (span : Span)
-  | var      (name : String) (span : Span)
-  | bin      (op : String) (lhs rhs : RawExpr) (span : Span)
-  | un       (op : String) (arg : RawExpr) (span : Span)
-  | obj      (fields : List (String × RawExpr)) (span : Span)
-  | prop     (target : RawExpr) (field : String) (span : Span)
-  | ite      (cond thn els : RawExpr) (span : Span)
-  | call     (fnName : String) (args : List RawExpr) (span : Span)
-  | wrap     (brandName : String) (arg : RawExpr) (span : Span)
-  | unwrap   (brandName : String) (arg : RawExpr) (span : Span)
-  deriving Repr
-
 mutual
+  inductive RawExpr where
+    | strLit       (val : String) (span : Span)
+    | bigLit       (val : Int) (span : Span)
+    | boolLit      (val : Bool) (span : Span)
+    | undefLit     (span : Span)
+    | var          (name : String) (span : Span)
+    | bin          (op : String) (lhs rhs : RawExpr) (span : Span)
+    | un           (op : String) (arg : RawExpr) (span : Span)
+    | obj          (fields : List (String × RawExpr)) (span : Span)
+    | prop         (target : RawExpr) (field : String) (span : Span)
+    | ite          (cond thn els : RawExpr) (span : Span)
+    | call         (fnName : String) (args : List RawExpr) (span : Span)
+    | methodCall   (objName : String) (methName : String) (args : List RawExpr) (span : Span)
+    | wrap         (brandName : String) (arg : RawExpr) (span : Span)
+    | unwrap       (brandName : String) (arg : RawExpr) (span : Span)
+    | effPure      (arg : RawExpr) (span : Span)
+    | effFail      (reason : RawExpr) (span : Span)
+    | effBind      (m : RawExpr) (paramName : String) (paramTy? : Option RawType)
+                   (body : List RawStmt) (span : Span)
+    | effPar       (e1 e2 : RawExpr) (span : Span)
+    | effBracket   (res : RawExpr) (arg : RawExpr) (handleName : String)
+                   (handleTy? : Option RawType) (body : List RawStmt) (span : Span)
+    | effDo        (stmts : List RawStmt) (span : Span)
+    | effForbidden (meth : String) (span : Span)
+    deriving Repr
+
   structure RawSwitchCase where
     labels : List String -- empty list = `default:` clause; non-empty = one or more stacked `case "lit":` labels
     stmts  : List RawStmt
@@ -70,9 +83,12 @@ mutual
 
   inductive RawStmt where
     | constDecl  (name : String) (ty? : Option RawType) (init : RawExpr) (span : Span)
+    | constYield (name : String) (ty? : Option RawType) (eff : RawExpr) (span : Span)
+    | yieldStmt  (eff : RawExpr) (span : Span)
     | ifStmt     (cond : RawExpr) (thn els : List RawStmt) (span : Span)
     | switchStmt (scrut : RawExpr) (cases : List RawSwitchCase) (span : Span)
     | ret        (expr : RawExpr) (span : Span)
+    | retYield   (eff : RawExpr) (span : Span)
     deriving Repr
 end
 

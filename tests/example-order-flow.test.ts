@@ -10,9 +10,9 @@ const EXAMPLE_DIR = path.resolve(TESTS_DIR, "../examples/order-flow");
 const DEMO_FILE = path.join(EXAMPLE_DIR, "demo.ts");
 
 describe("Example Mini-App: examples/order-flow", () => {
-  it("passes sound-ts check with 15/15 PROVED [P] across all 4 modules (FSM + linear arith + string eq + Secret/Opaque/Brand)", () => {
+  it("passes sound-ts check with 16/16 PROVED [P] across all 5 modules (FSM + linear arith + string eq + Secret/Opaque/Brand + Eff)", () => {
     const files = collectSoundFiles([EXAMPLE_DIR]);
-    assert.equal(files.length, 4);
+    assert.equal(files.length, 5);
 
     const res = runKernelCheck(snapshotProjectFromFiles(EXAMPLE_DIR, files));
     assert.equal(res.ok, true, JSON.stringify(res));
@@ -55,8 +55,31 @@ describe("Example Mini-App: examples/order-flow", () => {
     // Zero redundant refinement checks inside checkout (validated once at boundary via Shape.refined!)
     assert.ok(checkoutMod.obligations.every((o) => o.kind !== "refinement"));
 
+    const serviceMod = byName.get("service")!;
+    assert.equal(serviceMod.grade, "PROVED");
+    assert.equal(serviceMod.stratum, "[P]");
+    assert.equal(serviceMod.obligations.length, 1);
+    assert.deepEqual(serviceMod.secrets, ["PaymentApiKey"]);
+    assert.equal(serviceMod.wrapGates.length, 0);
+    assert.ok(serviceMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
+    assert.equal(serviceMod.effects.length, 1);
+    const proc = serviceMod.effects[0]!;
+    assert.equal(proc.fnName, "processOrder");
+    assert.equal(proc.stratum, "[P]");
+    assert.deepEqual(proc.allowedCaps, ["fraud", "stock", "gateway", "log"]);
+    assert.deepEqual(proc.allowedRes, ["db"]);
+    assert.deepEqual(proc.obsCaps, ["fraud", "stock", "log"]);
+    assert.deepEqual(proc.obsRes, ["db"]);
+    assert.deepEqual(proc.secretCaps, ["gateway"]);
+    assert.deepEqual(proc.secretRes, []);
+    assert.equal(proc.allPurePublic, true);
+    assert.match(
+      res.manifest,
+      /effect processOrder\(.*\): Eff<.*> \[PROVED \[P\]: caps=\[fraud, stock, gateway, log\], res=\[db\], bracket-balanced, secret-noninterfering\]/,
+    );
+
     const allObls = res.modules.flatMap((m) => m.obligations);
-    assert.equal(allObls.length, 15);
+    assert.equal(allObls.length, 16);
     assert.ok(allObls.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
   });
 
@@ -69,5 +92,8 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.match(run.stdout, /Happy checkout:/);
     assert.match(run.stdout, /Non-interfering audit summary: order=ord-1001 state=shipped currency=USD/);
     assert.match(run.stdout, /Boundary Shape\.refined \/ Shape\.enum TypeError checks & deep-freeze verified!/);
+    assert.match(run.stdout, /Effectful processOrder happy path:/);
+    assert.match(run.stdout, /Effectful bracket cleanup on failure:/);
+    assert.match(run.stdout, /Effectful Secret non-interference verified: observable trace events = 5/);
   });
 });

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { Eff } from "sound-ts";
 import { PaymentApiKey } from "./auth.sound.ts";
 import {
   advanceOrder,
   runCheckout,
   summarizeAudit,
+  type CheckoutInput,
   type OrderSnapshot,
 } from "./checkout.sound.ts";
+import { processOrder, type OrderCaps } from "./service.sound.ts";
 
 // 1. Secret concealment (only available in outer JS/TS, never inside *.sound.ts)
 const keyA = PaymentApiKey.conceal("sk_live_alpha_9999");
@@ -156,3 +159,110 @@ assert.throws(() => {
   (paid.receipt as { paidCents: bigint }).paidCents = 0n;
 }, TypeError);
 console.log("[5] Boundary Shape.refined / Shape.enum TypeError checks & deep-freeze verified!");
+
+// 8. Algebraic Effects (Step 2b): Cold Eff.do + Eff.par + Eff.bracket + Secret Non-Interference
+const makeOrderCaps = (opts: {
+  readonly gatewayMode: "charge" | "decline";
+  readonly releasedTxs: string[];
+  readonly logEvents: string[];
+}): OrderCaps => ({
+  fraud: Eff.capability("fraud", async (req) => ({
+    allowed: req.totalCents <= 10000n,
+    score: 12n,
+  })),
+  stock: Eff.capability("stock", async (_req) => ({
+    available: true,
+    warehouse: "us-east-1",
+  })),
+  db: Eff.resource(
+    "db",
+    async (orderId) => ({ txId: `tx-${orderId}` }),
+    async (tx) => {
+      opts.releasedTxs.push(tx.txId);
+    },
+  ),
+  gateway: Eff.capability("gateway", async (req) => {
+    // Only the outer JS gateway handler can reveal PaymentApiKey!
+    const rawKey = PaymentApiKey.reveal(req.apiKey);
+    assert.ok(rawKey.startsWith("sk_live_"));
+    if (opts.gatewayMode === "decline") {
+      return { kind: "declined", reason: "card-declined" } as const;
+    }
+    return { kind: "charged", chargeId: `ch-${req.orderId}` } as const;
+  }),
+  log: Eff.capability("log", (entry) => {
+    const line = `${entry.orderId}:${entry.status}:${entry.detail}`;
+    opts.logEvents.push(line);
+    return line;
+  }),
+});
+
+const effInputA: CheckoutInput = {
+  orderId: "ord-2001",
+  balanceCents: 5000n,
+  priceCents: 3200n,
+  shippingCents: 500n,
+  currency: "USD",
+  apiKey: keyA,
+};
+const effInputB: CheckoutInput = { ...effInputA, apiKey: keyB };
+
+// 8a. Happy path with concurrent Eff.par + Eff.bracket guaranteed DB release
+const releasedHappy: string[] = [];
+const logsHappy: string[] = [];
+const effHappy = await Eff.run(
+  processOrder(
+    effInputA,
+    makeOrderCaps({ gatewayMode: "charge", releasedTxs: releasedHappy, logEvents: logsHappy }),
+  ),
+);
+assert.equal(effHappy.kind, "ok");
+assert.equal(effHappy.value.kind, "completed");
+assert.equal(effHappy.value.chargeId, "ch-ord-2001");
+assert.equal(effHappy.value.remainingCents, 1300n);
+assert.equal(effHappy.value.warehouse, "us-east-1");
+assert.deepEqual(releasedHappy, ["tx-ord-2001"]);
+assert.deepEqual(logsHappy, ["ord-2001:completed:tx-ord-2001:ch-ord-2001"]);
+console.log("[6] Effectful processOrder happy path:", {
+  orderId: effHappy.value.orderId,
+  chargeId: effHappy.value.chargeId,
+  warehouse: effHappy.value.warehouse,
+  releasedTxs: releasedHappy,
+});
+
+// 8b. Gateway failure inside Eff.bracket: DB transaction STILL released!
+const releasedOnErr: string[] = [];
+const logsOnErr: string[] = [];
+const effDeclined = await Eff.run(
+  processOrder(
+    effInputA,
+    makeOrderCaps({ gatewayMode: "decline", releasedTxs: releasedOnErr, logEvents: logsOnErr }),
+  ),
+);
+assert.equal(effDeclined.kind, "err");
+assert.equal(effDeclined.reason, "gateway-declined:card-declined");
+assert.deepEqual(releasedOnErr, ["tx-ord-2001"]);
+assert.deepEqual(logsOnErr, ["ord-2001:declined:card-declined"]);
+console.log("[7] Effectful bracket cleanup on failure:", {
+  reason: effDeclined.reason,
+  releasedTxs: releasedOnErr,
+});
+
+// 8c. Secret non-interference ([P]) across observable traces (fraud/stock/db/log)
+const tracedA = await Eff.runTraced(
+  processOrder(
+    effInputA,
+    makeOrderCaps({ gatewayMode: "charge", releasedTxs: [], logEvents: [] }),
+  ),
+);
+const tracedB = await Eff.runTraced(
+  processOrder(
+    effInputB,
+    makeOrderCaps({ gatewayMode: "charge", releasedTxs: [], logEvents: [] }),
+  ),
+);
+const obsOnly = (trace: typeof tracedA.trace) =>
+  trace.filter((ev) => ev.kind !== "ext" || ev.name !== "gateway");
+assert.deepEqual(tracedA.outcome, tracedB.outcome);
+assert.deepEqual(obsOnly(tracedA.trace), obsOnly(tracedB.trace));
+console.log("[8] Effectful Secret non-interference verified: observable trace events =", obsOnly(tracedA.trace).length);

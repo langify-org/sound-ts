@@ -1,6 +1,7 @@
 import SoundTs.Model.Prim
 import SoundTs.Model.Types
 import SoundTs.Model.Contract
+import SoundTs.Model.Effect
 import SoundTs.Model.Project
 import SoundTs.Model.Cert
 import SoundTs.Verify.Discharge

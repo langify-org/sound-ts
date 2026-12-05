@@ -5,10 +5,15 @@ import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  collectSoundFiles,
   runKernelCheck,
+  runKernelEff,
   runKernelEval,
   snapshotProjectFromFiles,
+  snapshotSources,
+  type ScriptedEffHandler,
 } from "@sound-ts/cli";
+import { Eff } from "sound-ts";
 import type { TsProjectSnapshot } from "@sound-ts/cli/snapshot";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -635,5 +640,264 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
       assert.equal(leanHas.value, expected);
       assert.equal(hasUserId(arg), expected);
     }
+  });
+});
+
+describe("Effect Differential Oracle: Lean runScriptedValEff vs Node 26 V8 Eff.runTraced", () => {
+  const ORDER_FLOW_DIR = path.resolve(TESTS_DIR, "../examples/order-flow");
+  const orderFlowFiles = collectSoundFiles([ORDER_FLOW_DIR]);
+  const orderFlowProject = snapshotProjectFromFiles(ORDER_FLOW_DIR, orderFlowFiles);
+
+  it("matches Lean runKernelEff and Node 26 V8 Eff.runTraced bit-for-bit across all order-flow/service.sound.ts scenarios & Secret swap NI", async () => {
+    // Verify Node 26 stripTypeScriptTypes on service.sound.ts first
+    const serviceSrc = fs.readFileSync(path.join(ORDER_FLOW_DIR, "service.sound.ts"), "utf8");
+    const stripped = stripTypeScriptTypes(serviceSrc, { mode: "strip" });
+    assert.ok(stripped.length > 0);
+
+    const authFlowMod = (await import(pathToFileURL(path.join(ORDER_FLOW_DIR, "auth.sound.ts")).href)) as {
+      readonly PaymentApiKey: { readonly conceal: (s: string) => unknown };
+    };
+    const serviceFlowMod = (await import(pathToFileURL(path.join(ORDER_FLOW_DIR, "service.sound.ts")).href)) as {
+      readonly processOrder: (input: unknown, caps: unknown) => ReturnType<typeof Eff.pure>;
+    };
+
+    const keyA = authFlowMod.PaymentApiKey.conceal("sk_live_diff_alpha_111");
+    const keyB = authFlowMod.PaymentApiKey.conceal("sk_live_diff_beta_999");
+
+    const baseInput = {
+      orderId: "ord-diff-1",
+      balanceCents: 5000n,
+      priceCents: 3200n,
+      shippingCents: 500n,
+      currency: "USD",
+      apiKey: keyA,
+    };
+
+    interface Scenario {
+      readonly label: string;
+      readonly input: typeof baseInput;
+      readonly ext: Readonly<Record<string, ScriptedEffHandler>>;
+      readonly res: Readonly<Record<string, ScriptedEffHandler>>;
+      readonly expectOutcomeKind: "ok" | "err";
+      readonly expectReleaseCount: number;
+    }
+
+    const runV8FromHandlers = async (
+      input: typeof baseInput,
+      ext: Readonly<Record<string, ScriptedEffHandler>>,
+      res: Readonly<Record<string, ScriptedEffHandler>>,
+    ) => {
+      const dispatch = (h: ScriptedEffHandler): unknown => {
+        if ("cases" in h) {
+          throw new Error("unexpected cases in constant test handler");
+        }
+        if (h.kind === "err") throw new Error(h.reason);
+        return h.value;
+      };
+      const caps = {
+        fraud: Eff.capability("fraud", (_arg: unknown) => dispatch(ext["fraud"]!)),
+        stock: Eff.capability("stock", (_arg: unknown) => dispatch(ext["stock"]!)),
+        db: Eff.resource(
+          "db",
+          (_arg: unknown) => dispatch(res["db"]!),
+          (_h: unknown) => {},
+        ),
+        gateway: Eff.capability("gateway", (_arg: unknown) => dispatch(ext["gateway"]!)),
+        log: Eff.capability("log", (_arg: unknown) => dispatch(ext["log"]!)),
+      };
+      return Eff.runTraced(serviceFlowMod.processOrder(input, caps));
+    };
+
+    const scenarios: readonly Scenario[] = [
+      {
+        label: "happy path (par + bracket + gateway charged + log + release)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 7n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "eu-west-1" } },
+          gateway: { kind: "ok", value: { kind: "charged", chargeId: "ch-777" } },
+          log: { kind: "ok", value: "logged-ok" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "tx-777" } },
+        },
+        expectOutcomeKind: "ok",
+        expectReleaseCount: 1,
+      },
+      {
+        label: "fraud rejected (short-circuits before bracket)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: false, score: 99n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "eu-west-1" } },
+          gateway: { kind: "ok", value: { kind: "charged", chargeId: "unused" } },
+          log: { kind: "ok", value: "logged-fraud" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "unused" } },
+        },
+        expectOutcomeKind: "ok",
+        expectReleaseCount: 0,
+      },
+      {
+        label: "out of stock rejected (short-circuits before bracket)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 3n } },
+          stock: { kind: "ok", value: { available: false, warehouse: "none" } },
+          gateway: { kind: "ok", value: { kind: "charged", chargeId: "unused" } },
+          log: { kind: "ok", value: "logged-oos" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "unused" } },
+        },
+        expectOutcomeKind: "ok",
+        expectReleaseCount: 0,
+      },
+      {
+        label: "insufficient funds rejected in pure approvePayment",
+        input: { ...baseInput, balanceCents: 1000n },
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 1n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "us-west-2" } },
+          gateway: { kind: "ok", value: { kind: "charged", chargeId: "unused" } },
+          log: { kind: "ok", value: "logged-funds" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "unused" } },
+        },
+        expectOutcomeKind: "ok",
+        expectReleaseCount: 0,
+      },
+      {
+        label: "gateway declined inside bracket (Eff.fail + guaranteed DB release)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 5n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "us-east-1" } },
+          gateway: { kind: "ok", value: { kind: "declined", reason: "cvv-mismatch" } },
+          log: { kind: "ok", value: "logged-declined" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "tx-decl" } },
+        },
+        expectOutcomeKind: "err",
+        expectReleaseCount: 1,
+      },
+      {
+        label: "gateway transport error inside bracket (guaranteed DB release)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 5n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "us-east-1" } },
+          gateway: { kind: "err", reason: "gateway-timeout" },
+          log: { kind: "ok", value: "unused" },
+        },
+        res: {
+          db: { kind: "ok", value: { txId: "tx-timeout" } },
+        },
+        expectOutcomeKind: "err",
+        expectReleaseCount: 1,
+      },
+      {
+        label: "db acquire failure (NO acquire/release emitted)",
+        input: baseInput,
+        ext: {
+          fraud: { kind: "ok", value: { allowed: true, score: 5n } },
+          stock: { kind: "ok", value: { available: true, warehouse: "us-east-1" } },
+          gateway: { kind: "ok", value: { kind: "charged", chargeId: "unused" } },
+          log: { kind: "ok", value: "unused" },
+        },
+        res: {
+          db: { kind: "err", reason: "db-pool-exhausted" },
+        },
+        expectOutcomeKind: "err",
+        expectReleaseCount: 0,
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const lean = runKernelEff(
+        orderFlowProject,
+        "service",
+        "processOrder",
+        [sc.input],
+        sc.ext,
+        sc.res,
+      );
+      if (!lean.ok) {
+        assert.fail(`${sc.label}: ${JSON.stringify(lean)}`);
+      }
+      const v8 = await runV8FromHandlers(sc.input, sc.ext, sc.res);
+
+      assert.equal(lean.outcome.kind, sc.expectOutcomeKind, sc.label);
+      assert.deepEqual(v8.outcome, lean.outcome, `${sc.label}: outcome mismatch`);
+      assert.deepEqual(v8.trace, lean.trace, `${sc.label}: trace mismatch`);
+      const acqs = lean.trace.filter((e) => e.kind === "acquire").length;
+      const rels = lean.trace.filter((e) => e.kind === "release").length;
+      assert.equal(acqs, sc.expectReleaseCount, `${sc.label}: acquire count`);
+      assert.equal(rels, sc.expectReleaseCount, `${sc.label}: release count`);
+    }
+
+    // Secret Non-Interference Differential: swapping keyA <-> keyB produces 100% identical outcomes
+    // and 100% identical observable (fraud/stock/db/log) traces in BOTH Lean and V8!
+    const happyExt = scenarios[0]!.ext;
+    const happyRes = scenarios[0]!.res;
+    const inputB = { ...baseInput, apiKey: keyB };
+    const leanA = runKernelEff(orderFlowProject, "service", "processOrder", [baseInput], happyExt, happyRes);
+    const leanB = runKernelEff(orderFlowProject, "service", "processOrder", [inputB], happyExt, happyRes);
+    assert.equal(leanA.ok, true);
+    assert.equal(leanB.ok, true);
+    const v8A = await runV8FromHandlers(baseInput, happyExt, happyRes);
+    const v8B = await runV8FromHandlers(inputB, happyExt, happyRes);
+
+    const obs = <T extends { readonly kind: string; readonly name?: string }>(tr: readonly T[]) =>
+      tr.filter((e) => e.kind !== "ext" || e.name !== "gateway");
+
+    assert.deepEqual(leanA.outcome, leanB.outcome);
+    assert.deepEqual(v8A.outcome, v8B.outcome);
+    assert.deepEqual(v8A.outcome, leanA.outcome);
+    assert.deepEqual(obs(leanA.trace), obs(leanB.trace));
+    assert.deepEqual(obs(v8A.trace), obs(v8B.trace));
+    assert.deepEqual(obs(v8A.trace), obs(leanA.trace));
+  });
+
+  it("matches Lean runKernelEff and V8 Eff.runTraced on cold Eff.par(job, job) reuse with arg-dispatched cases", async () => {
+    const src = `
+import { Eff, type Capability } from "sound-ts";
+
+export const parTwice = (
+  tag: string,
+  ping: Capability<"ping", string, string>,
+): Eff<"ping", string> =>
+  Eff.do(function* () {
+    const job = Eff.do(function* () {
+      const r = yield* ping(tag);
+      return "[" + r + "]";
+    });
+    const res = yield* Eff.par(job, job);
+    return res.left + "+" + res.right;
+  });
+`;
+    const snap = snapshotSources({ "cold.sound.ts": src });
+    const lean = runKernelEff(
+      snap,
+      "cold",
+      "parTwice",
+      ["hi"],
+      {
+        ping: {
+          cases: [{ arg: "hi", response: { kind: "ok", value: "pong-hi" } }],
+          default: { kind: "err", reason: "unexpected" },
+        },
+      },
+      {},
+    );
+    assert.equal(lean.ok, true, JSON.stringify(lean));
+    assert.deepEqual(lean.outcome, { kind: "ok", value: "[pong-hi]+[pong-hi]" });
+    assert.deepEqual(lean.trace, [
+      { kind: "ext", name: "ping", arg: "hi", resp: "pong-hi" },
+      { kind: "ext", name: "ping", arg: "hi", resp: "pong-hi" },
+    ]);
   });
 });

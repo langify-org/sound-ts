@@ -153,10 +153,18 @@ private def parseBarItems (fp : String) :
       let ⟨ys, hy⟩ ← parseBarItems fp rest
       pure ⟨x :: ys, by simp; omega⟩
 
-private def stripOptSemi (cs : List TsCstNode) : List TsCstNode :=
-  match cs.reverse with
-  | tok :: revRest => if isTok "SemicolonToken" ";" tok then revRest.reverse else cs
+private def stripOptSemi : List TsCstNode → List TsCstNode
   | [] => []
+  | [tok] => if isTok "SemicolonToken" ";" tok then [] else [tok]
+  | x :: rest => x :: stripOptSemi rest
+
+private theorem sizeOf_stripOptSemi_le : ∀ (cs : List TsCstNode), sizeOf (stripOptSemi cs) ≤ sizeOf cs
+  | [] => Nat.le_refl _
+  | [tok] => by simp [stripOptSemi]; split <;> simp <;> omega
+  | x :: y :: rest => by
+      have ih := sizeOf_stripOptSemi_le (y :: rest)
+      simp only [stripOptSemi, List.cons.sizeOf_spec] at ih ⊢
+      omega
 
 private def splitExportMod (fp : String) (cs : List TsCstNode) : ExtractM (Bool × List TsCstNode) :=
   match cs with
@@ -241,6 +249,7 @@ mutual
         | "BigIntKeyword", "bigint"       => pure (.prim "bigint")
         | "BooleanKeyword", "boolean"     => pure (.prim "boolean")
         | "UndefinedKeyword", "undefined" => pure (.prim "undefined")
+        | "NeverKeyword", "never"         => pure (.prim "never")
         | _, _ => fail fp "E_SYNTAX" s!"Unsupported type syntax ({k})." sp
     | .branch k sp cs =>
         match k, cs with
@@ -293,9 +302,58 @@ mutual
               | _ =>
                   fail fp "E_SYNTAX"
                     "Refined<...> requires 2 or 3 arguments: 'Refined<T, typeof ens>' or 'Refined<T, typeof ens | undefined, typeof req>'." sp
+            else if isIdentRaw "Eff" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Eff"
+              match hTA : typeArgs with
+              | [capNode, retNode] =>
+                  have : sizeOf capNode < sizeOf argsNode := by
+                    have h1 : sizeOf capNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  have : sizeOf retNode < sizeOf argsNode := by
+                    have h1 : sizeOf retNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  pure (.eff (← extractType fp capNode false) (← extractType fp retNode false))
+              | _ =>
+                  fail fp "E_SYNTAX" "Eff<...> requires exactly 2 type arguments: 'Eff<CapRow, RetTy>'." sp
+            else if isIdentRaw "Capability" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Capability"
+              match hTA : typeArgs with
+              | [nameNode, argNode, resNode] =>
+                  have : sizeOf nameNode < sizeOf argsNode := by
+                    have h1 : sizeOf nameNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  have : sizeOf argNode < sizeOf argsNode := by
+                    have h1 : sizeOf argNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  have : sizeOf resNode < sizeOf argsNode := by
+                    have h1 : sizeOf resNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  pure (.capability (← extractType fp nameNode false)
+                    (← extractType fp argNode false) (← extractType fp resNode false))
+              | _ =>
+                  fail fp "E_SYNTAX"
+                    "Capability<...> requires exactly 3 type arguments: 'Capability<\"Name\", ArgTy, ResTy>'." sp
+            else if isIdentRaw "Resource" fnIdent then
+              let ⟨typeArgs, hArgs⟩ ← splitCommaList fp true argsNode "Resource"
+              match hTA : typeArgs with
+              | [nameNode, argNode, handleNode] =>
+                  have : sizeOf nameNode < sizeOf argsNode := by
+                    have h1 : sizeOf nameNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  have : sizeOf argNode < sizeOf argsNode := by
+                    have h1 : sizeOf argNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  have : sizeOf handleNode < sizeOf argsNode := by
+                    have h1 : sizeOf handleNode < sizeOf typeArgs := by rw [hTA]; simp; omega
+                    omega
+                  pure (.resource (← extractType fp nameNode false)
+                    (← extractType fp argNode false) (← extractType fp handleNode false))
+              | _ =>
+                  fail fp "E_SYNTAX"
+                    "Resource<...> requires exactly 3 type arguments: 'Resource<\"Name\", ArgTy, HandleTy>'." sp
             else
               fail fp "E_SYNTAX"
-                "Generic type references are only supported for 'Data<T>', 'Infer<typeof ...>', 'InferShape<typeof ...>', and 'Refined<T, typeof ens | undefined, typeof req?>'." sp
+                "Generic type references are only supported for 'Data<T>', 'Infer<typeof ...>', 'InferShape<typeof ...>', 'Refined<T, typeof ens | undefined, typeof req?>', 'Eff<Cap, A>', 'Capability<Cap, Arg, Res>', and 'Resource<Res, Arg, Handle>'." sp
         | "FunctionType", [lp, paramsNode, rp, arrow, retNode] => do
             guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
               isTok "EqualsGreaterThanToken" "=>" arrow)
@@ -504,6 +562,30 @@ private def binOpOfToken : TsCstNode → Option String
       | _, _ => none
   | _ => none
 
+private def expectSwitchCaseLit (fp : String) (n : TsCstNode) : ExtractM String :=
+  match (unwrapParens n).1 with
+  | .leaf "StringLiteral" _ _ (some cooked) false => pure cooked
+  | .leaf "NoSubstitutionTemplateLiteral" _ _ (some cooked) false => pure cooked
+  | other =>
+      fail fp "E_SWITCH_CASE_LIT"
+        s!"Switch 'case' label must be a string literal, got '{other.kind}'." other.span
+
+private def extractParam (fp : String) (requireType : Bool) (label : String) (p : TsCstNode) :
+    ExtractM (String × Option RawType) :=
+  let badParamMsg := s!"{label}: parameters must be plain required non-'this' identifiers (no '?', '...', defaults, or modifiers)."
+  match p with
+  | .branch "Parameter" sp [identNode] => do
+      let name ← expectIdent fp identNode s!"{label} parameter"
+      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
+      guardSyntax (!requireType) fp s!"{label}: parameter '{name}' requires an explicit type annotation." sp
+      pure (name, none)
+  | .branch "Parameter" sp [identNode, col, tyNode] => do
+      guardSyntax (isTok "ColonToken" ":" col) fp badParamMsg sp
+      let name ← expectIdent fp identNode s!"{label} parameter"
+      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
+      pure (name, some (← extractType fp tyNode))
+  | other => fail fp "E_SYNTAX" badParamMsg other.span
+
 mutual
   private def extractExpr (fp : String) (n : TsCstNode) : ExtractM RawExpr :=
     match n with
@@ -530,6 +612,9 @@ mutual
             guardSyntax (isTok "OpenParenToken" "(" l && isTok "CloseParenToken" ")" r)
               fp "Malformed parenthesized expression." sp
             extractExpr fp inner
+        | "YieldExpression", _ =>
+            fail fp "E_EFF_UNSUPPORTED_STMT"
+              "'yield' / 'yield*' is only allowed at statement level inside 'Eff.do(function* () { ... })' (as 'const x = yield* e;', 'yield* e;', or 'return yield* e;')." sp
         | "PrefixUnaryExpression", [opNode, operand] =>
             if isTok "ExclamationToken" "!" opNode then do
               pure (.un "!" (← extractExpr fp operand) (toSpan sp))
@@ -563,20 +648,96 @@ mutual
                 guardSyntax (isTok "DotToken" "." dot) fp "Optional chaining '?.' is not supported." sp
                 let bName ← expectIdent fp objNode "Method receiver"
                 let meth ← expectIdent fp methNode "Method name"
-                match hA : argsNodes with
-                | [argNode] =>
-                    have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
-                    have : sizeOf argNode < sizeOf argsNode := by omega
-                    if meth == "wrap" then pure (.wrap bName (← extractExpr fp argNode) (toSpan sp))
-                    else if meth == "unwrap" then pure (.unwrap bName (← extractExpr fp argNode) (toSpan sp))
-                    else fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
-                | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                if bName == "Eff" then
+                  match meth, hA : argsNodes with
+                  | "pure", [argNode] =>
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      pure (.effPure (← extractExpr fp argNode) (toSpan sp))
+                  | "fail", [argNode] =>
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      pure (.effFail (← extractExpr fp argNode) (toSpan sp))
+                  | "par", [e1Node, e2Node] =>
+                      have : sizeOf e1Node < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf e2Node < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf e1Node < sizeOf argsNode := by omega
+                      have : sizeOf e2Node < sizeOf argsNode := by omega
+                      pure (.effPar (← extractExpr fp e1Node) (← extractExpr fp e2Node) (toSpan sp))
+                  | "bind", [mNode, cbNode] =>
+                      have : sizeOf mNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf mNode < sizeOf argsNode := by omega
+                      have : sizeOf cbNode < sizeOf argsNode := by omega
+                      let mExpr ← extractExpr fp mNode
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let (arrowParams, _, body) ← extractArrow fp "Eff.bind" cbUnw
+                      match arrowParams with
+                      | [(pName, pTy?)] => pure (.effBind mExpr pName pTy? body (toSpan sp))
+                      | _ => fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.bind callback must take exactly 1 parameter." sp
+                  | "bracket", [resNode, argNode, cbNode] =>
+                      have : sizeOf resNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf cbNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf resNode < sizeOf argsNode := by omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      have : sizeOf cbNode < sizeOf argsNode := by omega
+                      let resExpr ← extractExpr fp resNode
+                      let argExpr ← extractExpr fp argNode
+                      let ⟨cbUnw, hCbU⟩ := unwrapParens cbNode
+                      have : sizeOf cbUnw < sizeOf argsNode := by omega
+                      let (arrowParams, _, body) ← extractArrow fp "Eff.bracket" cbUnw
+                      match arrowParams with
+                      | [(hName, hTy?)] => pure (.effBracket resExpr argExpr hName hTy? body (toSpan sp))
+                      | _ => fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.bracket callback must take exactly 1 handle parameter." sp
+                  | "do", [genNode] =>
+                      have : sizeOf genNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      let ⟨genUnw, hGenU⟩ := unwrapParens genNode
+                      match hG : genUnw with
+                      | .branch "FunctionExpression" fsp [fnKw, star, flp, fparams, frp, blockNode] =>
+                          if isTok "FunctionKeyword" "function" fnKw && isTok "AsteriskToken" "*" star &&
+                              isTok "OpenParenToken" "(" flp && isTok "CloseParenToken" ")" frp then
+                            let ⟨ps, _⟩ ← splitCommaList fp true fparams "Eff.do"
+                            if !ps.isEmpty then
+                              fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.do generator function must take 0 parameters: 'function* () { ... }'." fsp
+                            else
+                              have : sizeOf blockNode < sizeOf genUnw := by rw [hG]; simp; omega
+                              have : sizeOf blockNode < sizeOf argsNode := by omega
+                              pure (.effDo (← extractBlock fp true blockNode) (toSpan sp))
+                          else
+                            fail fp "E_EFF_UNSUPPORTED_STMT" "Eff.do(...) requires a 0-arg generator 'function* () { ... }'." fsp
+                      | other =>
+                          fail fp "E_EFF_UNSUPPORTED_STMT"
+                            s!"Eff.do(...) requires a 0-arg generator 'function* () \{ ... }', got '{other.kind}'." other.span
+                  | "run", _ | "runTraced", _ | "capability", _ | "resource", _ =>
+                      pure (.effForbidden meth (toSpan sp))
+                  | _, _ =>
+                      fail fp "E_EFF_UNSUPPORTED_STMT" s!"Unsupported or malformed 'Eff.{meth}(...)' call." sp
+                else if meth == "wrap" then
+                  match hA : argsNodes with
+                  | [argNode] =>
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      pure (.wrap bName (← extractExpr fp argNode) (toSpan sp))
+                  | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                else if meth == "unwrap" then
+                  match hA : argsNodes with
+                  | [argNode] =>
+                      have : sizeOf argNode < sizeOf argsNodes := by rw [hA]; simp; omega
+                      have : sizeOf argNode < sizeOf argsNode := by omega
+                      pure (.unwrap bName (← extractExpr fp argNode) (toSpan sp))
+                  | _ => fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                else if meth == "trySeal" || meth == "seal" then
+                  fail fp "E_SYNTAX" s!"Method call '{bName}.{meth}(...)' is not supported in v0.1." sp
+                else
+                  pure (.methodCall bName meth (← extractExprList fp argsNodes) (toSpan sp))
             | .leaf "Identifier" _ _ none false => do
                 let fnName ← expectIdent fp callee "Call target"
                 guardSyntax (fnName != "contract") fp
                   "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
                 pure (.call fnName (← extractExprList fp argsNodes) (toSpan sp))
-            | _ => fail fp "E_SYNTAX" "Only direct calls to named functions or Brand/Opaque .wrap/.unwrap are supported." sp
+            | _ => fail fp "E_SYNTAX" "Only direct calls to named functions, capabilities, or Brand/Opaque .wrap/.unwrap are supported." sp
         | "CallExpression", _ =>
             fail fp "E_SYNTAX" "Optional or generic calls are not supported in v0.1." sp
         | _, _ => fail fp "E_SYNTAX" s!"Unsupported expression ({k})." sp
@@ -603,36 +764,24 @@ mutual
                 "Object spreads, getters, methods, and computed keys are not supported." other.span
         pure (field :: (← extractObjFields fp rest))
   termination_by ns => sizeOf ns
-end
 
-/-! ### 4. Statements, Blocks, Parameters & Arrow Functions -/
-
-private def expectSwitchCaseLit (fp : String) (n : TsCstNode) : ExtractM String :=
-  match (unwrapParens n).1 with
-  | .leaf "StringLiteral" _ _ (some cooked) false => pure cooked
-  | .leaf "NoSubstitutionTemplateLiteral" _ _ (some cooked) false => pure cooked
-  | other =>
-      fail fp "E_SWITCH_CASE_LIT"
-        s!"Switch 'case' label must be a string literal, got '{other.kind}'." other.span
-
-mutual
-  private def extractBlock (fp : String) (n : TsCstNode) : ExtractM (List RawStmt) :=
+  private def extractBlock (fp : String) (inEffDo : Bool) (n : TsCstNode) : ExtractM (List RawStmt) :=
     match n with
     | .branch "Block" sp [lb, stmtsNode, rb] => do
         guardSyntax (isTok "OpenBraceToken" "{" lb && isTok "CloseBraceToken" "}" rb)
           fp "Malformed block statement." sp
         let ⟨stmts, _⟩ ← expectSyntaxList fp stmtsNode "Block"
-        extractStmtList fp stmts
+        extractStmtList fp inEffDo stmts
     | other =>
         fail fp "E_SYNTAX" ("Expected block '{ ... }', got '" ++ other.kind ++ "'.") other.span
   termination_by sizeOf n
 
-  private def extractStmtList (fp : String) : (ns : List TsCstNode) → ExtractM (List RawStmt)
+  private def extractStmtList (fp : String) (inEffDo : Bool) : (ns : List TsCstNode) → ExtractM (List RawStmt)
     | [] => pure []
-    | st :: rest => do pure ((← extractStmt fp st) :: (← extractStmtList fp rest))
+    | st :: rest => do pure ((← extractStmt fp inEffDo st) :: (← extractStmtList fp inEffDo rest))
   termination_by ns => sizeOf ns
 
-  private def extractSwitchClauses (fp : String) (pending : List String) (pendingSp : TsSpan)
+  private def extractSwitchClauses (fp : String) (inEffDo : Bool) (pending : List String) (pendingSp : TsSpan)
       (seenDefault : Bool) : (clauses : List TsCstNode) → ExtractM (List RawSwitchCase)
     | [] =>
         if !pending.isEmpty then
@@ -653,7 +802,7 @@ mutual
             match hRS : rawStmts with
             | [] =>
                 let nextSp := if pending.isEmpty then csp else pendingSp
-                extractSwitchClauses fp (lit :: pending) nextSp false rest
+                extractSwitchClauses fp inEffDo (lit :: pending) nextSp false rest
             | [.branch "Block" bsp bcs] =>
                 have : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf (clause :: rest) := by
                   have h1 : 1 + sizeOf "Block" + sizeOf bsp + sizeOf bcs < sizeOf rawStmts := by
@@ -661,20 +810,20 @@ mutual
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
                   omega
-                let body ← extractBlock fp (.branch "Block" bsp bcs)
+                let body ← extractBlock fp inEffDo (.branch "Block" bsp bcs)
                 if body.isEmpty then
                   fail fp "E_SWITCH_FALLTHROUGH"
                     "Empty block in 'switch' case clause is not allowed (fallthrough is forbidden)." bsp
                 let caseSp := if pending.isEmpty then csp else pendingSp
-                let tail ← extractSwitchClauses fp [] csp false rest
+                let tail ← extractSwitchClauses fp inEffDo [] csp false rest
                 pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
             | _ =>
                 have : sizeOf rawStmts < sizeOf (clause :: rest) := by
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   simp; omega
-                let body ← extractStmtList fp rawStmts
+                let body ← extractStmtList fp inEffDo rawStmts
                 let caseSp := if pending.isEmpty then csp else pendingSp
-                let tail ← extractSwitchClauses fp [] csp false rest
+                let tail ← extractSwitchClauses fp inEffDo [] csp false rest
                 pure ({ labels := (lit :: pending).reverse, stmts := body, span := toSpan caseSp } :: tail)
         | .branch "DefaultClause" dsp [defKw, col, stmtsNode] => do
             guardSyntax (isTok "DefaultKeyword" "default" defKw && isTok "ColonToken" ":" col)
@@ -697,60 +846,126 @@ mutual
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   have h3 : sizeOf clause < sizeOf (clause :: rest) := by simp; omega
                   omega
-                let body ← extractBlock fp (.branch "Block" bsp bcs)
+                let body ← extractBlock fp inEffDo (.branch "Block" bsp bcs)
                 if body.isEmpty then
                   fail fp "E_SWITCH_FALLTHROUGH"
                     "Empty block in 'default:' clause is not allowed." bsp
-                let tail ← extractSwitchClauses fp [] dsp true rest
+                let tail ← extractSwitchClauses fp inEffDo [] dsp true rest
                 pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
             | _ =>
                 have : sizeOf rawStmts < sizeOf (clause :: rest) := by
                   have h2 : sizeOf stmtsNode < sizeOf clause := by rw [hC]; simp; omega
                   simp; omega
-                let body ← extractStmtList fp rawStmts
-                let tail ← extractSwitchClauses fp [] dsp true rest
+                let body ← extractStmtList fp inEffDo rawStmts
+                let tail ← extractSwitchClauses fp inEffDo [] dsp true rest
                 pure ({ labels := [], stmts := body, span := toSpan dsp } :: tail)
         | other =>
             fail fp "E_SWITCH_SYNTAX"
               s!"Expected 'case' or 'default' clause in 'switch' statement, got '{other.kind}'." other.span
   termination_by clauses => sizeOf clauses
 
-  private def extractStmt (fp : String) (st : TsCstNode) : ExtractM RawStmt :=
+  private def extractStmt (fp : String) (inEffDo : Bool) (st : TsCstNode) : ExtractM RawStmt :=
     match st with
     | .branch k sp cs =>
         match k, cs with
-        | "VariableStatement", _ =>
-            match stripOptSemi cs with
+        | "VariableStatement", cs =>
+            have hStrip := sizeOf_stripOptSemi_le cs
+            match hCs : stripOptSemi cs with
             | [.branch "VariableDeclarationList" _
                 [kw, .branch "SyntaxList" _ [.branch "VariableDeclaration" _ dcs]]] => do
-                guardSyntax (isTok "ConstKeyword" "const" kw)
-                  fp "Only single unmodified 'const' bindings are supported." sp
-                match dcs with
-                | [nameNode, eq, initNode] => do
-                    guardSyntax (isTok "EqualsToken" "=" eq)
-                      fp "'const' requires a plain identifier and initializer." sp
-                    pure (.constDecl (← expectIdent fp nameNode "const declaration") none
-                      (← extractExpr fp initNode) (toSpan sp))
-                | [nameNode, col, tyNode, eq, initNode] => do
-                    guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
-                      fp "'const' requires a plain identifier and initializer." sp
-                    pure (.constDecl (← expectIdent fp nameNode "const declaration")
-                      (some (← extractType fp tyNode)) (← extractExpr fp initNode) (toSpan sp))
-                | _ => fail fp "E_SYNTAX" "'const' requires a plain identifier and initializer." sp
-            | _ => fail fp "E_SYNTAX" "Only single unmodified 'const' bindings are supported." sp
+                if !isTok "ConstKeyword" "const" kw then
+                  if inEffDo then
+                    fail fp "E_EFF_UNSUPPORTED_STMT"
+                      "Only 'const' bindings are allowed inside 'Eff.do' ('let'/'var' are forbidden)." sp
+                  else
+                    fail fp "E_SYNTAX" "Only single unmodified 'const' bindings are supported." sp
+                else
+                  let extractInit (nameNode : TsCstNode) (ty? : Option RawType) (initNode : TsCstNode)
+                      (hLt : sizeOf initNode < 1 + sizeOf "VariableStatement" + sizeOf sp + sizeOf cs) : ExtractM RawStmt := do
+                    let name ← expectIdent fp nameNode "const declaration"
+                    let ⟨initUnw, hU⟩ := unwrapParens initNode
+                    match hY : initUnw with
+                    | .branch "YieldExpression" ysp [yKw, star, effNode] =>
+                        if inEffDo && isTok "YieldKeyword" "yield" yKw && isTok "AsteriskToken" "*" star then
+                          have : sizeOf effNode < 1 + sizeOf "VariableStatement" + sizeOf sp + sizeOf cs := by
+                            have h1 : sizeOf effNode < sizeOf initUnw := by rw [hY]; simp; omega
+                            omega
+                          pure (.constYield name ty? (← extractExpr fp effNode) (toSpan sp))
+                        else
+                          fail fp "E_EFF_UNSUPPORTED_STMT"
+                            "Only 'yield* effExpr' is allowed inside 'Eff.do' (bare 'yield' is forbidden)." ysp
+                    | .branch "YieldExpression" ysp _ =>
+                        fail fp "E_EFF_UNSUPPORTED_STMT"
+                          "Only 'yield* effExpr' is allowed inside 'Eff.do' (bare 'yield' is forbidden)." ysp
+                    | _ =>
+                        pure (.constDecl name ty? (← extractExpr fp initNode) (toSpan sp))
+                  match hD : dcs with
+                  | [nameNode, eq, initNode] => do
+                      guardSyntax (isTok "EqualsToken" "=" eq)
+                        fp "'const' requires a plain identifier and initializer." sp
+                      have hLt : sizeOf initNode < 1 + sizeOf "VariableStatement" + sizeOf sp + sizeOf cs := by
+                        have h1 : sizeOf initNode < sizeOf dcs := by rw [hD]; simp; omega
+                        have h2 : sizeOf dcs < sizeOf (stripOptSemi cs) := by rw [hCs]; simp; omega
+                        omega
+                      extractInit nameNode none initNode hLt
+                  | [nameNode, col, tyNode, eq, initNode] => do
+                      guardSyntax (isTok "ColonToken" ":" col && isTok "EqualsToken" "=" eq)
+                        fp "'const' requires a plain identifier and initializer." sp
+                      have hLt : sizeOf initNode < 1 + sizeOf "VariableStatement" + sizeOf sp + sizeOf cs := by
+                        have h1 : sizeOf initNode < sizeOf dcs := by rw [hD]; simp; omega
+                        have h2 : sizeOf dcs < sizeOf (stripOptSemi cs) := by rw [hCs]; simp; omega
+                        omega
+                      extractInit nameNode (some (← extractType fp tyNode)) initNode hLt
+                  | _ => fail fp "E_SYNTAX" "'const' requires a plain identifier and initializer." sp
+            | _ =>
+                if inEffDo then
+                  fail fp "E_EFF_UNSUPPORTED_STMT"
+                    "Only single unmodified 'const' bindings are allowed inside 'Eff.do'." sp
+                else
+                  fail fp "E_SYNTAX" "Only single unmodified 'const' bindings are supported." sp
+        | "ExpressionStatement", cs =>
+            have hStrip := sizeOf_stripOptSemi_le cs
+            match hCs : stripOptSemi cs with
+            | [exprNode] => do
+                let ⟨exprUnw, hU⟩ := unwrapParens exprNode
+                match hY : exprUnw with
+                | .branch "YieldExpression" ysp [yKw, star, effNode] =>
+                    if inEffDo && isTok "YieldKeyword" "yield" yKw && isTok "AsteriskToken" "*" star then
+                      have : sizeOf effNode < 1 + sizeOf "ExpressionStatement" + sizeOf sp + sizeOf cs := by
+                        have h1 : sizeOf effNode < sizeOf exprUnw := by rw [hY]; simp; omega
+                        have h2 : sizeOf exprNode < sizeOf (stripOptSemi cs) := by rw [hCs]; simp; omega
+                        omega
+                      pure (.yieldStmt (← extractExpr fp effNode) (toSpan sp))
+                    else
+                      fail fp "E_EFF_UNSUPPORTED_STMT"
+                        "Only 'yield* effExpr;' is allowed as an expression statement inside 'Eff.do'." ysp
+                | .branch "YieldExpression" ysp _ =>
+                    fail fp "E_EFF_UNSUPPORTED_STMT"
+                      "Bare 'yield' without '*' is forbidden inside 'Eff.do'; use 'yield* effExpr'." ysp
+                | _ =>
+                    if inEffDo then
+                      fail fp "E_EFF_UNSUPPORTED_STMT"
+                        "Only 'yield* effExpr;' expression statements are allowed inside 'Eff.do'." sp
+                    else
+                      fail fp "E_SYNTAX" "Unsupported statement (ExpressionStatement)." sp
+            | _ =>
+                if inEffDo then
+                  fail fp "E_EFF_UNSUPPORTED_STMT" "Unsupported statement inside 'Eff.do'." sp
+                else
+                  fail fp "E_SYNTAX" "Unsupported statement (ExpressionStatement)." sp
         | "IfStatement", [ifKw, lp, condNode, rp, thnNode] => do
             guardSyntax (isTok "IfKeyword" "if" ifKw && isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp)
               fp "Malformed 'if' statement." sp
-            pure (.ifStmt (← extractExpr fp condNode) (← extractBlock fp thnNode) [] (toSpan sp))
+            pure (.ifStmt (← extractExpr fp condNode) (← extractBlock fp inEffDo thnNode) [] (toSpan sp))
         | "IfStatement", [ifKw, lp, condNode, rp, thnNode, elseKw, elsNode] => do
             guardSyntax (isTok "IfKeyword" "if" ifKw && isTok "OpenParenToken" "(" lp &&
               isTok "CloseParenToken" ")" rp && isTok "ElseKeyword" "else" elseKw)
               fp "Malformed 'if/else' statement." sp
             let cond ← extractExpr fp condNode
-            let thn ← extractBlock fp thnNode
+            let thn ← extractBlock fp inEffDo thnNode
             let els ←
-              if elsNode.kind == "Block" then extractBlock fp elsNode
-              else if elsNode.kind == "IfStatement" then do pure [← extractStmt fp elsNode]
+              if elsNode.kind == "Block" then extractBlock fp inEffDo elsNode
+              else if elsNode.kind == "IfStatement" then do pure [← extractStmt fp inEffDo elsNode]
               else fail fp "E_SYNTAX" "'else' body must be a block or 'else if'." elsNode.span
             pure (.ifStmt cond thn els (toSpan sp))
         | "SwitchStatement", [swKw, lp, scrutNode, rp, caseBlockNode] => do
@@ -770,69 +985,93 @@ mutual
                       sizeOf (TsCstNode.branch "SwitchStatement" sp [swKw, lp, scrutNode, rp, caseBlockNode]) := by
                     have h1 : sizeOf clausesNode < sizeOf caseBlockNode := by rw [hCB]; simp; omega
                     simp; omega
-                  let cases ← extractSwitchClauses fp [] sp false clauseNodes
+                  let cases ← extractSwitchClauses fp inEffDo [] sp false clauseNodes
                   pure (.switchStmt scrut cases (toSpan sp))
             | _ => fail fp "E_SYNTAX" "Malformed 'switch' case block." caseBlockNode.span
         | "BreakStatement", _ =>
             fail fp "E_SWITCH_BREAK"
               "'break' statements are not supported in SoundTS; return directly from every 'switch' branch." sp
-        | "ReturnStatement", _ =>
-            match stripOptSemi cs with
+        | "ReturnStatement", cs =>
+            have hStrip := sizeOf_stripOptSemi_le cs
+            match hCs : stripOptSemi cs with
             | [retKw, exprNode] => do
                 guardSyntax (isTok "ReturnKeyword" "return" retKw) fp "Malformed return statement." sp
-                pure (.ret (← extractExpr fp exprNode) (toSpan sp))
+                let ⟨exprUnw, hU⟩ := unwrapParens exprNode
+                match hY : exprUnw with
+                | .branch "YieldExpression" ysp [yKw, star, effNode] =>
+                    if inEffDo && isTok "YieldKeyword" "yield" yKw && isTok "AsteriskToken" "*" star then
+                      have : sizeOf effNode < 1 + sizeOf "ReturnStatement" + sizeOf sp + sizeOf cs := by
+                        have h1 : sizeOf effNode < sizeOf exprUnw := by rw [hY]; simp; omega
+                        have h2 : sizeOf exprNode < sizeOf (stripOptSemi cs) := by rw [hCs]; simp; omega
+                        omega
+                      pure (.retYield (← extractExpr fp effNode) (toSpan sp))
+                    else
+                      fail fp "E_EFF_UNSUPPORTED_STMT"
+                        "Only 'return yield* effExpr;' is allowed inside 'Eff.do' (bare 'yield' is forbidden)." ysp
+                | .branch "YieldExpression" ysp _ =>
+                    fail fp "E_EFF_UNSUPPORTED_STMT"
+                      "Bare 'yield' without '*' is forbidden inside 'Eff.do'; use 'return yield* effExpr;'." ysp
+                | _ =>
+                    have : sizeOf exprNode < 1 + sizeOf "ReturnStatement" + sizeOf sp + sizeOf cs := by
+                      have h2 : sizeOf exprNode < sizeOf (stripOptSemi cs) := by rw [hCs]; simp; omega
+                      omega
+                    pure (.ret (← extractExpr fp exprNode) (toSpan sp))
             | [retKw] => do
                 guardSyntax (isTok "ReturnKeyword" "return" retKw) fp "Malformed return statement." sp
                 fail fp "E_SYNTAX" "Bare 'return;' is not allowed; return a value." sp
             | _ => fail fp "E_SYNTAX" "Malformed return statement." sp
-        | _, _ => fail fp "E_SYNTAX" s!"Unsupported statement ({k})." sp
+        | "ForStatement", _ | "ForInStatement", _ | "ForOfStatement", _
+        | "WhileStatement", _ | "DoStatement", _
+        | "TryStatement", _ | "ThrowStatement", _ =>
+            if inEffDo then
+              fail fp "E_EFF_UNSUPPORTED_STMT" s!"Statement '{k}' is forbidden inside 'Eff.do'." sp
+            else
+              fail fp "E_SYNTAX" s!"Unsupported statement ({k})." sp
+        | _, _ =>
+            if inEffDo then
+              fail fp "E_EFF_UNSUPPORTED_STMT" s!"Unsupported statement ({k}) inside 'Eff.do'." sp
+            else
+              fail fp "E_SYNTAX" s!"Unsupported statement ({k})." sp
     | other =>
-        fail fp "E_SYNTAX" s!"Unsupported statement ({other.kind})." other.span
+        if inEffDo then
+          fail fp "E_EFF_UNSUPPORTED_STMT" s!"Unsupported statement ({other.kind}) inside 'Eff.do'." other.span
+        else
+          fail fp "E_SYNTAX" s!"Unsupported statement ({other.kind})." other.span
   termination_by sizeOf st
+
+  private def extractArrow (fp label : String) (n : TsCstNode) :
+      ExtractM (List (String × Option RawType) × Option RawType × List RawStmt) :=
+    match n with
+    | .branch "ArrowFunction" sp [paramsNode, arrow, bodyNode] => do
+        guardSyntax (isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
+        let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+        let ps ← pNodes.mapM (extractParam fp false label)
+        let body ← if bodyNode.kind == "Block" then extractBlock fp false bodyNode
+          else do pure [.ret (← extractExpr fp bodyNode) (toSpan bodyNode.span)]
+        pure (ps, none, body)
+    | .branch "ArrowFunction" sp [lp, paramsNode, rp, arrow, bodyNode] => do
+        guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
+          isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
+        let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+        let ps ← pNodes.mapM (extractParam fp false label)
+        let body ← if bodyNode.kind == "Block" then extractBlock fp false bodyNode
+          else do pure [.ret (← extractExpr fp bodyNode) (toSpan bodyNode.span)]
+        pure (ps, none, body)
+    | .branch "ArrowFunction" sp [lp, paramsNode, rp, col, retTyNode, arrow, bodyNode] => do
+        guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
+          isTok "ColonToken" ":" col && isTok "EqualsGreaterThanToken" "=>" arrow)
+          fp s!"{label}: malformed arrow function." sp
+        let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
+        let ps ← pNodes.mapM (extractParam fp false label)
+        let rTy ← extractType fp retTyNode
+        let body ← if bodyNode.kind == "Block" then extractBlock fp false bodyNode
+          else do pure [.ret (← extractExpr fp bodyNode) (toSpan bodyNode.span)]
+        pure (ps, some rTy, body)
+    | other =>
+        fail fp "E_SYNTAX"
+          s!"{label}: expected non-async, non-generic arrow function, got '{other.kind}'." other.span
+  termination_by sizeOf n
 end
-
-private def extractConciseBody (fp : String) (body : TsCstNode) : ExtractM (List RawStmt) :=
-  if body.kind == "Block" then extractBlock fp body
-  else do pure [.ret (← extractExpr fp body) (toSpan body.span)]
-
-private def extractParam (fp : String) (requireType : Bool) (label : String) (p : TsCstNode) :
-    ExtractM (String × Option RawType) :=
-  let badParamMsg := s!"{label}: parameters must be plain required non-'this' identifiers (no '?', '...', defaults, or modifiers)."
-  match p with
-  | .branch "Parameter" sp [identNode] => do
-      let name ← expectIdent fp identNode s!"{label} parameter"
-      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
-      guardSyntax (!requireType) fp s!"{label}: parameter '{name}' requires an explicit type annotation." sp
-      pure (name, none)
-  | .branch "Parameter" sp [identNode, col, tyNode] => do
-      guardSyntax (isTok "ColonToken" ":" col) fp badParamMsg sp
-      let name ← expectIdent fp identNode s!"{label} parameter"
-      guardSyntax (name != "this") fp s!"{label}: TypeScript 'this' parameters are not allowed." sp
-      pure (name, some (← extractType fp tyNode))
-  | other => fail fp "E_SYNTAX" badParamMsg other.span
-
-private def extractArrow (fp label : String) (n : TsCstNode) :
-    ExtractM (List (String × Option RawType) × Option RawType × List RawStmt) :=
-  match n with
-  | .branch "ArrowFunction" sp [paramsNode, arrow, bodyNode] => do
-      guardSyntax (isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
-      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
-      pure (← pNodes.mapM (extractParam fp false label), none, ← extractConciseBody fp bodyNode)
-  | .branch "ArrowFunction" sp [lp, paramsNode, rp, arrow, bodyNode] => do
-      guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
-        isTok "EqualsGreaterThanToken" "=>" arrow) fp s!"{label}: malformed arrow function." sp
-      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
-      pure (← pNodes.mapM (extractParam fp false label), none, ← extractConciseBody fp bodyNode)
-  | .branch "ArrowFunction" sp [lp, paramsNode, rp, col, retTyNode, arrow, bodyNode] => do
-      guardSyntax (isTok "OpenParenToken" "(" lp && isTok "CloseParenToken" ")" rp &&
-        isTok "ColonToken" ":" col && isTok "EqualsGreaterThanToken" "=>" arrow)
-        fp s!"{label}: malformed arrow function." sp
-      let ⟨pNodes, _⟩ ← splitCommaList fp true paramsNode label
-      pure (← pNodes.mapM (extractParam fp false label), some (← extractType fp retTyNode),
-        ← extractConciseBody fp bodyNode)
-  | other =>
-      fail fp "E_SYNTAX"
-        s!"{label}: expected non-async, non-generic arrow function, got '{other.kind}'." other.span
 
 /-! ### 5. Top-Level Imports & Declarations -/
 
@@ -1035,7 +1274,16 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
       else if isIdentRaw "Sealed" callee then
         fail fp "E_SYNTAX" "Legacy 'Sealed(...)' is not supported; use 'Brand(tag, shape)' or 'Opaque(tag, shape)'." sp
       else
-        fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
+        match (unwrapParens callee).1 with
+        | .branch "PropertyAccessExpression" _ [objNode, dot, methNode] =>
+            if isIdentRaw "Eff" objNode && isTok "DotToken" "." dot then
+              let meth ← expectIdent fp methNode "Eff method"
+              fail fp "E_EFF_UNSUPPORTED_STMT"
+                s!"'Eff.{meth}(...)' is forbidden as an untyped top-level builder inside '*.sound.ts'." sp
+            else
+              fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
+        | _ =>
+            fail fp "E_SYNTAX" s!"Top-level const '{name}' requires an explicit type annotation." sp
   | _ =>
       if isReservedBuilderCall initNode then
         fail fp "E_SYNTAX" "Malformed Brand/Opaque/Secret/boundary declaration (generics and '?.' are forbidden)." sp
@@ -1113,7 +1361,7 @@ private def extractTopStmt (fp : String) (st : TsCstNode) :
           let params := (← pNodes.mapM (extractParam fp true "Function")).map fun (n, ty?) =>
             { name := n, ty? := ty?, shape? := none : RawParam }
           pure ([], [.fnDecl exported false name params (← extractType fp retTyNode)
-            (← extractBlock fp bodyNode) (toSpan sp) none none])
+            (← extractBlock fp false bodyNode) (toSpan sp) none none])
       | _ =>
           fail fp "E_SYNTAX"
             "Function declarations must be named, non-async, non-generic, non-generator, with explicit return type and block body." sp

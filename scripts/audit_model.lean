@@ -4,10 +4,11 @@ import Lean
   scripts/audit_model.lean
   =========================
   Machine-checked `.olean` layer-isolation, axiom, and computability audit run by `pnpm run test:formal`:
-  1. Verifies all 8 strict one-way architectural layer rule groups (15 module closures) over transitive
+  1. Verifies all 8 strict one-way architectural layer rule groups (16 module closures) over transitive
      `.olean` closures loaded with `trustLevel := 0`:
      - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `SoundTs.Model` only)
-     - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract`
+     - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract` or `SoundTs.Model.Effect`
+     - Rule 1c: `SoundTs.Model.Effect` isolated (`Init` + `Residual` + `SoundTs.Model`, below `Project`/`Cert`)
      - Rule 2a/2b/2c: `SoundTs.Verify.Discharge`, `SoundTs.Verify.Witness`, & `SoundTs.Verify.Arith` isolated
        (`Init` + `Residual` + `SoundTs.Model` + `SoundTs.Verify` only)
      - Rule 3: `SoundTs.Ts.Cst` SoundTS-agnostic
@@ -124,7 +125,22 @@ private def auditedModelDecls : List Name := [
   `SoundTs.verifiedProject_transitive_contracts_gradedCert,
   `SoundTs.verifiedProject_graded_no_launder,
   `SoundTs.verifiedProject_graded_no_launder_external,
-  `SoundTs.verifiedProject_combine_platform_and_testing_no_launder
+  `SoundTs.verifiedProject_combine_platform_and_testing_no_launder,
+  `SoundTs.encodeDataVal,
+  `SoundTs.decodeDataVal,
+  `SoundTs.decodeDataVal_encodeDataVal,
+  `SoundTs.lowerSemData_liftSemData,
+  `SoundTs.liftSemData_lowerSemData,
+  `SoundTs.EffFnDecl.evalEff,
+  `SoundTs.EffFnDecl.runScripted,
+  `SoundTs.effFn_usesOnly,
+  `SoundTs.effFn_exec_sound,
+  `SoundTs.effFn_runScripted_exec,
+  `SoundTs.VerifiedProject.evalDepEnvEff_valCapPreserves,
+  `SoundTs.VerifiedProject.evalDepEnvEff_secretRel,
+  `SoundTs.VerifiedProject.effFn_usesOnly,
+  `SoundTs.VerifiedProject.effFn_exec_sound,
+  `SoundTs.effFn_secret_noninterference
 ]
 
 private def auditedDischargeDecls : List Name := [
@@ -197,10 +213,15 @@ def main : IO Unit := do
   let modelEnv ← checkRule "Rule 1a (Model isolation)" `SoundTs.Model.Cert fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model"
 
-  -- Rule 1b: SoundTs.Model.Types — intensional/extensional orthogonality (MUST NOT import Contract)
-  let _ ← checkRule "Rule 1b (Types/Contract orthogonality)" `SoundTs.Model.Types fun s =>
+  -- Rule 1b: SoundTs.Model.Types — intensional/extensional/effect orthogonality (MUST NOT import Contract or Effect)
+  let _ ← checkRule "Rule 1b (Types/Contract/Effect orthogonality)" `SoundTs.Model.Types fun s =>
     (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
-    !inPrefix s "SoundTs.Model.Contract"
+    !inPrefix s "SoundTs.Model.Contract" && !inPrefix s "SoundTs.Model.Effect"
+
+  -- Rule 1c: SoundTs.Model.Effect — pure algebraic-effect core (Init + Residual + Model, below Project/Cert)
+  let _ ← checkRule "Rule 1c (Model.Effect isolation)" `SoundTs.Model.Effect fun s =>
+    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
+    !inPrefix s "SoundTs.Model.Project" && !inPrefix s "SoundTs.Model.Cert"
 
   -- Rule 2a, 2b & 2c: SoundTs.Verify.{Discharge,Witness,Arith} — trusted Layer 2 verifiers
   let dischargeEnv ← checkRule "Rule 2a (Verify.Discharge isolation)" `SoundTs.Verify.Discharge fun s =>
@@ -270,6 +291,15 @@ def main : IO Unit := do
     (modelEnv,     `SoundTs.VerifiedProject.resolvePredEnv),
     (modelEnv,     `SoundTs.VerifiedProject.resolveCalleeDepEnv?),
     (modelEnv,     `SoundTs.VerifiedProject.callOblEval),
+    (modelEnv,     `SoundTs.encodeDataVal),
+    (modelEnv,     `SoundTs.decodeDataVal),
+    (modelEnv,     `SoundTs.liftSemData),
+    (modelEnv,     `SoundTs.lowerSemData),
+    (modelEnv,     `SoundTs.EffSlot.eval),
+    (modelEnv,     `SoundTs.EffFnDecl.evalEff),
+    (modelEnv,     `SoundTs.EffFnDecl.runScripted),
+    (modelEnv,     `SoundTs.VerifiedProject.evalEffMod),
+    (modelEnv,     `SoundTs.VerifiedProject.evalDepEnvEff),
     (dischargeEnv, `SoundTs.tsBaseEnum?),
     (dischargeEnv, `SoundTs.dischargeTool),
     (dischargeEnv, `SoundTs.dischargeEnsures),
@@ -303,4 +333,4 @@ def main : IO Unit := do
   let nArith     ← checkAxioms arithEnv     "SoundTs.Verify.Arith"     auditedArithDecls
   let nTotal := nModel + nDischarge + nWitness + nArith
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (15 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (16 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

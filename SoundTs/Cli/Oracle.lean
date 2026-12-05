@@ -50,39 +50,39 @@ private def decodeStrEnumVal : (ls : List String) → String →
       else do return .inr (← decodeStrEnumVal (x₂ :: rest) s)
 
 mutual
-  def decodeBaseVal : (b : BaseTy) → Json → Except String (SemTy (fun _ => Unit) b.toRTy)
+  def decodeJsonBaseVal : (b : BaseTy) → Json → Except String (SemTy (fun _ => Unit) b.toRTy)
     | .str,  j => j.getStr?
     | .big,  j => decodeBigIntJson j
     | .bool, j => j.getBool?
     | .strEnum ls, j => do
         let s ← j.getStr?
         decodeStrEnumVal ls s
-    | .brand _ c, j => decodeBaseVal c j
+    | .brand _ c, j => decodeJsonBaseVal c j
     | .record fs, j =>
         match j with
         | .obj kvs =>
             if kvs.toList.length != fs.length then
               .error s!"record key count mismatch: expected {fs.length}, got {kvs.toList.length}"
             else
-              decodeFieldsVal fs j
+              decodeJsonFieldsVal fs j
         | _ => .error "expected JSON object for record"
     | .union disc vs, j =>
         match j with
         | .obj kvs =>
             match j.getObjVal? disc with
-            | .ok (.str tag) => decodeVariantsVal disc tag kvs.toList.length vs j
+            | .ok (.str tag) => decodeJsonVariantsVal disc tag kvs.toList.length vs j
             | _ => .error s!"expected string discriminant '{disc}' in union JSON object"
         | _ => .error "expected JSON object for union"
 
-  def decodeFieldsVal : (fs : List (String × Bool × BaseTy)) → Json →
+  def decodeJsonFieldsVal : (fs : List (String × Bool × BaseTy)) → Json →
       Except String (SemTy (fun _ => Unit) (fieldsToRTy fs))
     | [], _ => .ok ()
     | (k, opt, b) :: rest, j => do
-        let v ← decodeOptBaseVal opt b (← j.getObjVal? k)
-        let r ← decodeFieldsVal rest j
+        let v ← decodeJsonOptBaseVal opt b (← j.getObjVal? k)
+        let r ← decodeJsonFieldsVal rest j
         return (v, r)
 
-  def decodeVariantsVal (disc tag : String) (keyCount : Nat) :
+  def decodeJsonVariantsVal (disc tag : String) (keyCount : Nat) :
       (vs : List (String × List (String × Bool × BaseTy))) → Json →
       Except String (SemTy (fun _ => Unit) (variantsToRTy vs))
     | [], _ => .error s!"unknown union variant '{tag}' for discriminant '{disc}'"
@@ -91,7 +91,7 @@ mutual
           if keyCount != fs.length + 1 then
             .error s!"union variant '{tag}' key count mismatch: expected {fs.length + 1}, got {keyCount}"
           else
-            decodeFieldsVal fs j
+            decodeJsonFieldsVal fs j
         else
           .error s!"unknown union variant '{tag}' for discriminant '{disc}'"
     | (t, fs) :: v :: rest, j =>
@@ -99,21 +99,21 @@ mutual
           if keyCount != fs.length + 1 then
             .error s!"union variant '{tag}' key count mismatch: expected {fs.length + 1}, got {keyCount}"
           else do
-            return .inl (← decodeFieldsVal fs j)
+            return .inl (← decodeJsonFieldsVal fs j)
         else do
-          return .inr (← decodeVariantsVal disc tag keyCount (v :: rest) j)
+          return .inr (← decodeJsonVariantsVal disc tag keyCount (v :: rest) j)
 
-  def decodeOptBaseVal : (opt : Bool) → (b : BaseTy) → Json →
+  def decodeJsonOptBaseVal : (opt : Bool) → (b : BaseTy) → Json →
       Except String (SemTy (fun _ => Unit) (optRTy opt b.toRTy))
-    | false, b, j => decodeBaseVal b j
+    | false, b, j => decodeJsonBaseVal b j
     | true,  b, j =>
         if isUndefJson j then .ok (.inr false)
-        else do return .inl (← decodeBaseVal b j)
+        else do return .inl (← decodeJsonBaseVal b j)
 end
 
-@[reducible] def decodeDataVal (d : DataTy) (j : Json) :
+@[reducible] def decodeJsonDataVal (d : DataTy) (j : Json) :
     Except String (SemTy (fun _ => Unit) d.toRTy) :=
-  decodeOptBaseVal d.opt d.base j
+  decodeJsonOptBaseVal d.opt d.base j
 
 private def encodeStrEnumVal : (ls : List String) →
     SemTy (fun _ => Unit) (strEnumToRTy ls) → String
@@ -123,38 +123,38 @@ private def encodeStrEnumVal : (ls : List String) →
   | _ :: x₂ :: rest, .inr r => encodeStrEnumVal (x₂ :: rest) r
 
 mutual
-  def encodeBaseVal : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → Json
+  def encodeJsonBaseVal : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → Json
     | .str,  s => Json.str s
     | .big,  n => mkBigIntJson n
     | .bool, b => Json.bool b
     | .strEnum ls, v => Json.str (encodeStrEnumVal ls v)
-    | .brand _ c, v => encodeBaseVal c v
-    | .record fs, v => Json.mkObj (encodeFieldsVal fs v)
-    | .union disc vs, v => Json.mkObj (encodeVariantsVal disc vs v)
+    | .brand _ c, v => encodeJsonBaseVal c v
+    | .record fs, v => Json.mkObj (encodeJsonFieldsVal fs v)
+    | .union disc vs, v => Json.mkObj (encodeJsonVariantsVal disc vs v)
 
-  def encodeFieldsVal : (fs : List (String × Bool × BaseTy)) →
+  def encodeJsonFieldsVal : (fs : List (String × Bool × BaseTy)) →
       SemTy (fun _ => Unit) (fieldsToRTy fs) → List (String × Json)
     | [], _ => []
     | (k, opt, b) :: rest, (v, r) =>
-        (k, encodeOptBaseVal opt b v) :: encodeFieldsVal rest r
+        (k, encodeJsonOptBaseVal opt b v) :: encodeJsonFieldsVal rest r
 
-  def encodeVariantsVal (disc : String) :
+  def encodeJsonVariantsVal (disc : String) :
       (vs : List (String × List (String × Bool × BaseTy))) →
       SemTy (fun _ => Unit) (variantsToRTy vs) → List (String × Json)
     | [], () => []
-    | [(t, fs)], v => (disc, Json.str t) :: encodeFieldsVal fs v
-    | (t, fs) :: _ :: _, .inl v => (disc, Json.str t) :: encodeFieldsVal fs v
-    | _ :: v :: rest, .inr r => encodeVariantsVal disc (v :: rest) r
+    | [(t, fs)], v => (disc, Json.str t) :: encodeJsonFieldsVal fs v
+    | (t, fs) :: _ :: _, .inl v => (disc, Json.str t) :: encodeJsonFieldsVal fs v
+    | _ :: v :: rest, .inr r => encodeJsonVariantsVal disc (v :: rest) r
 
-  def encodeOptBaseVal : (opt : Bool) → (b : BaseTy) →
+  def encodeJsonOptBaseVal : (opt : Bool) → (b : BaseTy) →
       SemTy (fun _ => Unit) (optRTy opt b.toRTy) → Json
-    | false, b, v => encodeBaseVal b v
-    | true,  b, .inl x => encodeBaseVal b x
+    | false, b, v => encodeJsonBaseVal b v
+    | true,  b, .inl x => encodeJsonBaseVal b x
     | true,  _, .inr _ => mkUndefJson
 end
 
-@[reducible] def encodeDataVal (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : Json :=
-  encodeOptBaseVal d.opt d.base v
+@[reducible] def encodeJsonDataVal (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : Json :=
+  encodeJsonOptBaseVal d.opt d.base v
 
 /-! ## 2. Term-Seam & Non-Interference Differential Oracle (`evalProjectExport`) -/
 
@@ -163,7 +163,7 @@ private def applySemFn (ret : DataTy) :
     List Json → Except String (SemTy (fun _ => Unit) ret.toRTy)
   | [], v, [] => .ok v
   | p :: ps, f, argJ :: rest => do
-      let a ← decodeDataVal p argJ
+      let a ← decodeJsonDataVal p argJ
       applySemFn ret ps (f a) rest
   | _, _, _ => .error "Argument count mismatch."
 
@@ -177,9 +177,141 @@ def evalProjectExport (p : VerifiedProject) (rootMod exportName : String) (args 
   match sig, expVal with
   | .fn f, fnVal =>
       let out ← applySemFn f.ret f.params fnVal args
-      .ok (encodeDataVal f.ret out)
+      .ok (encodeJsonDataVal f.ret out)
   | .val d, v =>
-      if args.isEmpty then .ok (encodeDataVal d v)
+      if args.isEmpty then .ok (encodeJsonDataVal d v)
       else .error s!"Export '{exportName}' is not a function."
+
+/-! ## 3. Algebraic Effect Differential Oracle (`runProjectEff`) -/
+
+private def decodeEffArgs :
+    (ps : List DataTy) → List Json →
+    Except String (SemEnv tsEffTypeEnv (ps.map DataTy.toRTy))
+  | [], [] => .ok ()
+  | p :: ps, argJ :: rest => do
+      let v ← decodeJsonDataVal p argJ
+      let tl ← decodeEffArgs ps rest
+      pure (liftSemData p v, tl)
+  | _, _ => .error "Effect function argument count mismatch."
+
+private def decodeScriptedResp (resTy : DataTy) (j : Json) :
+    Except String (Except TsVal TsVal) := do
+  let kind ← j.getObjVal? "kind" >>= Json.getStr?
+  match kind with
+  | "ok" =>
+      let valJ ← j.getObjVal? "value"
+      let v ← decodeJsonDataVal resTy valJ
+      pure (.ok (encodeDataVal (ρ := fun _ => Unit) resTy v))
+  | "err" =>
+      let reason ← j.getObjVal? "reason" >>= Json.getStr?
+      pure (.error (.str reason))
+  | other => .error s!"Unknown scripted response kind '{other}' (expected 'ok' or 'err')."
+
+private structure DecodedEffHandler where
+  cases    : List (TsVal × Except TsVal TsVal)
+  fallback : Except TsVal TsVal
+
+private def decodeSingleHandler (label : String) (argTy resTy : DataTy) (tableJ : Json) :
+    Except String DecodedEffHandler :=
+  match tableJ.getObjVal? label with
+  | .error _ =>
+      .ok { cases := [], fallback := .error (.str s!"No scripted handler provided for '{label}'.") }
+  | .ok hJ =>
+      match hJ.getObjVal? "cases" with
+      | .ok casesJ => do
+          let arr ← casesJ.getArr?
+          let cases ← arr.toList.mapM fun entryJ => do
+            let aJ ← entryJ.getObjVal? "arg"
+            let rJ ← entryJ.getObjVal? "response"
+            let a ← decodeJsonDataVal argTy aJ
+            let r ← decodeScriptedResp resTy rJ
+            pure (encodeDataVal (ρ := fun _ => Unit) argTy a, r)
+          let fb ← match hJ.getObjVal? "default" with
+            | .ok dJ => decodeScriptedResp resTy dJ
+            | .error _ => pure (.error (.str s!"No matching scripted case for '{label}'."))
+          pure { cases := cases, fallback := fb }
+      | .error _ => do
+          let fb ← decodeScriptedResp resTy hJ
+          pure { cases := [], fallback := fb }
+
+private def evalDecodedHandler (tbl : List (String × DecodedEffHandler))
+    (name : String) (arg : TsVal) : Except TsVal TsVal :=
+  match tbl.find? (fun p => p.1 == name) with
+  | none => .error (.str s!"Unknown capability/resource '{name}'.")
+  | some (_, h) =>
+      match h.cases.find? (fun p => p.1 == arg) with
+      | some (_, r) => r
+      | none        => h.fallback
+
+private def encodeTsValJson (d : DataTy) (v : TsVal) : Json :=
+  encodeJsonDataVal d (decodeDataVal (ρ := fun _ => Unit) d v)
+
+private def encodeEffOutcome (retTy : DataTy) : ValOutcome TsVal → Json
+  | .ok v =>
+      Json.mkObj [("kind", Json.str "ok"), ("value", encodeTsValJson retTy v)]
+  | .err (.str reason) =>
+      Json.mkObj [("kind", Json.str "err"), ("reason", Json.str reason)]
+  | .err _ =>
+      Json.mkObj [("kind", Json.str "err"), ("reason", Json.str "<non-string error>")]
+  | .cancelled =>
+      Json.mkObj [("kind", Json.str "err"), ("reason", Json.str "cancelled")]
+
+private def encodeEffEvent (capSpecs : List CapSpec) (resSpecs : List ResSpec) :
+    ValEvent String String TsVal → Json
+  | .ext name arg resp =>
+      let (argJ, respJ) := match capSpecs.find? (fun c => c.capName == name) with
+        | some c => (encodeTsValJson c.argTy arg, encodeTsValJson c.resTy resp)
+        | none   => (Json.null, Json.null)
+      Json.mkObj [
+        ("kind", Json.str "ext"),
+        ("name", Json.str name),
+        ("arg",  argJ),
+        ("resp", respJ)
+      ]
+  | .acquire res h =>
+      let hJ := match resSpecs.find? (fun r => r.resName == res) with
+        | some r => encodeTsValJson r.handleTy h
+        | none   => Json.null
+      Json.mkObj [
+        ("kind",     Json.str "acquire"),
+        ("resource", Json.str res),
+        ("handle",   hJ)
+      ]
+  | .release res h =>
+      let hJ := match resSpecs.find? (fun r => r.resName == res) with
+        | some r => encodeTsValJson r.handleTy h
+        | none   => Json.null
+      Json.mkObj [
+        ("kind",     Json.str "release"),
+        ("resource", Json.str res),
+        ("handle",   hJ)
+      ]
+
+def runProjectEff (p : VerifiedProject) (rootMod fnName : String)
+    (args : List Json) (extHandlers resHandlers : Json) :
+    Except String Json := do
+  let some i := (List.finRange p.numMods).find? (fun i => (p.dag.impl i).base.modName == rootMod)
+    | .error s!"Sound module '{rootMod}' not found."
+  let cm := p.dag.impl i
+  let some fn := cm.effFns.find? (fun f => f.fnName == fnName)
+    | .error s!"Effectful function '{fnName}' not found in module '{rootMod}'."
+  let argEnv ← decodeEffArgs fn.paramTys args
+  let extTbl ← fn.capSpecs.mapM fun c => do
+    let h ← decodeSingleHandler c.capName c.argTy c.resTy extHandlers
+    pure (c.capName, h)
+  let resTbl ← fn.resSpecs.mapM fun r => do
+    let h ← decodeSingleHandler r.resName r.argTy r.handleTy resHandlers
+    pure (r.resName, h)
+  let (outcome, trace) := fn.runScripted
+    (evalDecodedHandler extTbl)
+    (evalDecodedHandler resTbl)
+    (p.evalDepEnvEff i)
+    argEnv
+  let traceJ := Json.arr (trace.map (encodeEffEvent fn.capSpecs fn.resSpecs)).toArray
+  pure (Json.mkObj [
+    ("ok",      Json.bool true),
+    ("outcome", encodeEffOutcome fn.retTy outcome),
+    ("trace",   traceJ)
+  ])
 
 end SoundTs

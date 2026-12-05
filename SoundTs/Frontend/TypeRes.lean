@@ -1,4 +1,5 @@
 import SoundTs.Model.Contract
+import SoundTs.Model.Effect
 import SoundTs.Frontend.Ir
 
 /-!
@@ -30,10 +31,13 @@ def elabFail {α : Type} (fp code msg : String) (sp : Span := {}) : ElabM α :=
 def rawSpan : RawExpr → Span
   | .strLit _ sp | .bigLit _ sp | .boolLit _ sp | .undefLit sp | .var _ sp
   | .bin _ _ _ sp | .un _ _ sp | .obj _ sp | .prop _ _ sp | .ite _ _ _ sp
-  | .call _ _ sp | .wrap _ _ sp | .unwrap _ _ sp => sp
+  | .call _ _ sp | .methodCall _ _ _ sp | .wrap _ _ sp | .unwrap _ _ sp
+  | .effPure _ sp | .effFail _ sp | .effBind _ _ _ _ sp | .effPar _ _ sp
+  | .effBracket _ _ _ _ _ sp | .effDo _ sp | .effForbidden _ sp => sp
 
 def reservedIdents : List String :=
-  ["undefined", "this", "arguments", "eval", "Brand", "Opaque", "Secret", "Shape", "boundary"]
+  ["undefined", "this", "arguments", "eval", "Brand", "Opaque", "Secret", "Shape", "boundary",
+   "Eff", "Capability", "Resource"]
 
 def checkValidIdent (fp name : String) (sp : Span) : ElabM Unit :=
   if name.isEmpty || name.contains '<' || name.contains '>' || reservedIdents.contains name then
@@ -116,6 +120,64 @@ inductive ShapePredMode (pol : BoundaryPolicy) where
   | forbidRefined (reason : String)
   | attachRefined (pr : PredResolver pol)
 
+inductive ResolvedCapType (pol : BoundaryPolicy) where
+  | cap       (capName : String) (argRef : RefDataTy pol) (resRef : RefDataTy pol)
+  | res       (resName : String) (argRef : RefDataTy pol) (handleRef : RefDataTy pol)
+  | capRecord (fields : List (String × ResolvedCapType pol))
+
+mutual
+  def ResolvedCapType.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
+      ResolvedCapType pol → ResolvedCapType pol
+    | .cap n a r      => .cap n (a.pinSelf modIdx) (r.pinSelf modIdx)
+    | .res n a h      => .res n (a.pinSelf modIdx) (h.pinSelf modIdx)
+    | .capRecord fs   => .capRecord (pinCapFields modIdx fs)
+
+  private def pinCapFields {pol : BoundaryPolicy} (modIdx : Nat) :
+      List (String × ResolvedCapType pol) → List (String × ResolvedCapType pol)
+    | []           => []
+    | (k, c) :: tl => (k, c.pinSelf modIdx) :: pinCapFields modIdx tl
+end
+
+mutual
+  def ResolvedCapType.hasRefs {pol : BoundaryPolicy} : ResolvedCapType pol → Bool
+    | .cap _ a r    => a.hasRefs || r.hasRefs
+    | .res _ a h    => a.hasRefs || h.hasRefs
+    | .capRecord fs => capFieldsHasRefs fs
+
+  private def capFieldsHasRefs {pol : BoundaryPolicy} :
+      List (String × ResolvedCapType pol) → Bool
+    | []           => false
+    | (_, c) :: tl => c.hasRefs || capFieldsHasRefs tl
+end
+
+mutual
+  def ResolvedCapType.predMods {pol : BoundaryPolicy} : ResolvedCapType pol → List Mod
+    | .cap _ a r    => a.predMods ++ r.predMods
+    | .res _ a h    => a.predMods ++ h.predMods
+    | .capRecord fs => capFieldsPredMods fs
+
+  private def capFieldsPredMods {pol : BoundaryPolicy} :
+      List (String × ResolvedCapType pol) → List Mod
+    | []           => []
+    | (_, c) :: tl => c.predMods ++ capFieldsPredMods tl
+end
+
+mutual
+  def ResolvedCapType.collectSpecs {pol : BoundaryPolicy} :
+      ResolvedCapType pol → List CapSpec × List ResSpec
+    | .cap n a r    => ([⟨n, a.erased, r.erased⟩], [])
+    | .res n a h    => ([], [⟨n, a.erased, h.erased⟩])
+    | .capRecord fs => capFieldsCollectSpecs fs
+
+  private def capFieldsCollectSpecs {pol : BoundaryPolicy} :
+      List (String × ResolvedCapType pol) → List CapSpec × List ResSpec
+    | [] => ([], [])
+    | (_, c) :: tl =>
+        let (cs1, rs1) := c.collectSpecs
+        let (cs2, rs2) := capFieldsCollectSpecs tl
+        (cs1 ++ cs2, rs1 ++ rs2)
+end
+
 /-- Parameterized type resolution environment:
     - Pass 1 uses `pol := pass1Pol`, `predRes? := none`, `pass1Names := []` (erased resolution).
     - Pass 2 uses `pol := projectPol brands`, `predRes? := some ⟨predScope, invalidPredInfo⟩`,
@@ -124,10 +186,15 @@ structure TypeResCtx (pol : BoundaryPolicy) where
   typeEnv         : List (String × RefDataTy pol)
   varEnv          : List (String × List (String × RefVariantFieldTy pol))
   shapeScope      : List (String × ShapeInfo pol) := []
+  capTypeEnv      : List (String × ResolvedCapType pol) := []
   predRes?        : Option (PredResolver pol) := none
   pass1Names      : List String := []
   pass1ShapeNames : List String := []
   hasDataImport   : Bool := false
+  hasEffImport    : Bool := false
+  hasCapImport    : Bool := false
+  hasResImport    : Bool := false
+  inPredFn        : Bool := false
 
 structure ElabEnv (brands : List BrandMeta) where
   fp              : String
@@ -135,12 +202,18 @@ structure ElabEnv (brands : List BrandMeta) where
   refTypeEnv      : List (String × RefDataTy (projectPol brands))
   refVarEnv       : List (String × List (String × RefVariantFieldTy (projectPol brands)))
   shapeScope      : List (String × ShapeInfo (projectPol brands))
+  capTypeEnv      : List (String × ResolvedCapType (projectPol brands)) := []
   predScope       : List (String × PredScopeEntry (projectPol brands))
   invalidPredInfo : List (String × String)
   pass1TypeNames  : List String
   pass1ShapeNames : List String
   tagScope        : List (String × TagInfo)
+  effFnNames      : List String := []
   hasDataImport   : Bool := false
+  hasEffImport    : Bool := false
+  hasCapImport    : Bool := false
+  hasResImport    : Bool := false
+  inPredFn        : Bool := false
 
 def ElabEnv.isBoundDecl {brands : List BrandMeta} (env : ElabEnv brands) (name : String) : Bool :=
   (lookupAssoc env.tagScope name).isSome || (lookupAssoc env.shapeScope name).isSome
@@ -155,10 +228,15 @@ def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     typeEnv         := env.refTypeEnv
     varEnv          := env.refVarEnv
     shapeScope      := env.shapeScope
+    capTypeEnv      := env.capTypeEnv
     predRes?        := some env.predResolver
     pass1Names      := env.pass1TypeNames
     pass1ShapeNames := env.pass1ShapeNames
     hasDataImport   := env.hasDataImport
+    hasEffImport    := env.hasEffImport
+    hasCapImport    := env.hasCapImport
+    hasResImport    := env.hasResImport
+    inPredFn        := env.inPredFn
   }
 
 /-! ## 3. Unified Parameterized Type & Shape Resolution (`RefDataTy` / `Shape.refined`) -/
@@ -169,12 +247,15 @@ def unwrapRawData : RawType → RawType
 
 mutual
   def rawTypeUsesData : RawType → Bool
-    | .data _        => true
-    | .record fs     => rawFieldsUseData fs
-    | .union ms      => rawListUsesData ms
-    | .refined b _ _ => rawTypeUsesData b
-    | .fnType ps ret => rawFieldsUseData ps || rawTypeUsesData ret
-    | _              => false
+    | .data _             => true
+    | .record fs          => rawFieldsUseData fs
+    | .union ms           => rawListUsesData ms
+    | .refined b _ _      => rawTypeUsesData b
+    | .fnType ps ret      => rawFieldsUseData ps || rawTypeUsesData ret
+    | .eff c r            => rawTypeUsesData c || rawTypeUsesData r
+    | .capability n a r   => rawTypeUsesData n || rawTypeUsesData a || rawTypeUsesData r
+    | .resource n a h     => rawTypeUsesData n || rawTypeUsesData a || rawTypeUsesData h
+    | _                   => false
 
   private def rawFieldsUseData : List (String × RawType) → Bool
     | []           => false
@@ -184,6 +265,38 @@ mutual
     | []      => false
     | t :: tl => rawTypeUsesData t || rawListUsesData tl
 end
+
+mutual
+  def rawTypeMentionsEff (capTypeNames : List String) : RawType → Bool
+    | .eff _ _ | .capability _ _ _ | .resource _ _ _ => true
+    | .ref name        => capTypeNames.contains name
+    | .data inner      => rawTypeMentionsEff capTypeNames inner
+    | .record fs       => rawFieldsMentionEff capTypeNames fs
+    | .union ms        => rawListMentionEff capTypeNames ms
+    | .refined b _ _   => rawTypeMentionsEff capTypeNames b
+    | .fnType ps ret   => rawFieldsMentionEff capTypeNames ps || rawTypeMentionsEff capTypeNames ret
+    | _                => false
+
+  private def rawFieldsMentionEff (capTypeNames : List String) : List (String × RawType) → Bool
+    | []           => false
+    | (_, t) :: tl => rawTypeMentionsEff capTypeNames t || rawFieldsMentionEff capTypeNames tl
+
+  private def rawListMentionEff (capTypeNames : List String) : List RawType → Bool
+    | []      => false
+    | t :: tl => rawTypeMentionsEff capTypeNames t || rawListMentionEff capTypeNames tl
+end
+
+def isCapRawType (capTypeNames : List String) (t : RawType) : Bool :=
+  match unwrapRawData t with
+  | .capability _ _ _ | .resource _ _ _ => true
+  | .ref name => capTypeNames.contains name
+  | .record fs => !fs.isEmpty && fs.any (fun (_, ft) => rawTypeMentionsEff capTypeNames ft)
+  | _ => false
+
+def isEffReturnRawType (t : RawType) : Bool :=
+  match unwrapRawData t with
+  | .eff _ _ => true
+  | _ => false
 
 def checkDataImport (fp : String) (hasDataImport : Bool) (sp : Span) : ElabM Unit :=
   if !hasDataImport then
@@ -356,8 +469,28 @@ mutual
     | .prim "boolean"   => pure (RefDataTy.plain (.plain .bool))
     | .prim "undefined" =>
         elabFail fp "E_UNDEF_ALONE" "'undefined' is only allowed as 'T | undefined'." sp
+    | .prim "never" =>
+        elabFail fp "E_UNSUPPORTED_TYPE" "'never' is only allowed as the empty capability row in 'Eff<never, T>'." sp
     | .prim other =>
         elabFail fp "E_UNSUPPORTED_TYPE" s!"Unsupported primitive type '{other}' in v0.1." sp
+    | .eff _ _ =>
+        if !tctx.hasEffImport then
+          elabFail fp "E_UNKNOWN_TYPE" "'Eff<Cap, A>' requires importing 'Eff' from \"sound-ts\"." sp
+        else
+          elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
+            "'Eff<Cap, A>' cannot appear inside data types, records, pure functions, or refinement predicates." sp
+    | .capability _ _ _ =>
+        if !tctx.hasCapImport then
+          elabFail fp "E_UNKNOWN_TYPE" "'Capability<Cap, Arg, Res>' requires 'import type { Capability } from \"sound-ts\"'." sp
+        else
+          elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
+            "'Capability<...>' cannot appear inside data types, pure functions, or refinement predicates." sp
+    | .resource _ _ _ =>
+        if !tctx.hasResImport then
+          elabFail fp "E_UNKNOWN_TYPE" "'Resource<Res, Arg, Handle>' requires 'import type { Resource } from \"sound-ts\"'." sp
+        else
+          elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
+            "'Resource<...>' cannot appear inside data types, pure functions, or refinement predicates." sp
     | .strLit _ =>
         elabFail fp "E_STRLIT_OUTSIDE_UNION"
           "String literal types are only allowed as discriminant fields in discriminated union variants." sp
@@ -365,7 +498,10 @@ mutual
         match lookupAssoc tctx.typeEnv name with
         | some τ => pure τ
         | none   =>
-            if (lookupAssoc tctx.varEnv name).isSome then
+            if (lookupAssoc tctx.capTypeEnv name).isSome then
+              elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
+                s!"Capability/resource type '{name}' cannot appear inside data types, pure functions, or refinement predicates." sp
+            else if (lookupAssoc tctx.varEnv name).isSome then
               elabFail fp "E_STRLIT_OUTSIDE_UNION"
                 s!"Variant record alias '{name}' with string-literal field(s) can only be used inside a discriminated union." sp
             else if tctx.pass1Names.contains name then
@@ -393,6 +529,9 @@ mutual
         let ⟨rfs, rrfs⟩ := listToRefFields (sortFields resolved)
         pure ⟨.plain (.record rfs), ⟨.record rrfs [], []⟩⟩
     | .refined base ensPred? reqPred? => do
+        if rawTypeMentionsEff (tctx.capTypeEnv.map (·.1)) base then
+          elabFail fp "E_EFF_IN_PRED"
+            "Algebraic effects ('Eff' / 'Capability' / 'Resource') cannot be refined with 'Refined<...>'." sp
         if reqPred?.isSome then
           elabFail fp "E_CONTRACT_TYPE_MISMATCH"
             "Value refinement 'Refined<T, typeof pred>' takes only 2 arguments (precondition '_Req' is only valid on function types)." sp
@@ -752,5 +891,145 @@ def resolveRefParams {brands : List BrandMeta} (env : ElabEnv brands)
             pure lhsRef
         | _, _, _ => elabFail env.fp "E_SYNTAX" s!"Invalid parameter specification for '{p.name}'." sp
       pure ((p.name, τ) :: (← resolveRefParams env isBoundary sp rest))
+
+/-! ## 5. Algebraic Effect Type Resolvers (`CapRow`, `Capability`, `Resource`, `Eff`) -/
+
+private def checkEffImport (fp : String) (hasEffImport : Bool) (sp : Span) : ElabM Unit :=
+  if !hasEffImport then
+    elabFail fp "E_UNKNOWN_TYPE" "'Eff<Cap, A>' requires importing 'Eff' from \"sound-ts\"." sp
+  else pure ()
+
+private def checkCapImport (fp : String) (hasCapImport : Bool) (sp : Span) : ElabM Unit :=
+  if !hasCapImport then
+    elabFail fp "E_UNKNOWN_TYPE"
+      "'Capability<Cap, Arg, Res>' requires 'import type { Capability } from \"sound-ts\"'." sp
+  else pure ()
+
+private def checkResImport (fp : String) (hasResImport : Bool) (sp : Span) : ElabM Unit :=
+  if !hasResImport then
+    elabFail fp "E_UNKNOWN_TYPE"
+      "'Resource<Res, Arg, Handle>' requires 'import type { Resource } from \"sound-ts\"'." sp
+  else pure ()
+
+private def collectCapRowNames {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
+    (t : RawType) → ElabM (List String)
+  | .prim "never" => pure []
+  | .strLit s => do
+      if s.isEmpty then
+        elabFail fp "E_INVALID_CAP_NAME" "Capability/resource name must be a non-empty string literal." sp
+      else pure [s]
+  | .data inner => do
+      checkDataImport fp tctx.hasDataImport sp
+      collectCapRowNames fp tctx sp inner
+  | .ref name =>
+      match lookupAssoc tctx.typeEnv name with
+      | some ⟨⟨false, .strEnum ls⟩, _⟩ => pure ls
+      | _ => elabFail fp "E_UNKNOWN_TYPE" s!"Capability row must be string literals or 'never', got '{name}'." sp
+  | .union ms => collectCapRowList fp tctx sp ms
+  | _ => elabFail fp "E_UNSUPPORTED_TYPE" "Capability row in 'Eff<CapRow, Ret>' must be string literals (e.g. '\"log\" | \"db\"') or 'never'." sp
+termination_by t => sizeOf t
+where
+  collectCapRowList (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
+      (ms : List RawType) → ElabM (List String)
+    | [] => pure []
+    | m :: rest => do
+        let h ← collectCapRowNames fp tctx sp m
+        let tl ← collectCapRowList fp tctx sp rest
+        pure (h ++ tl)
+  termination_by ms => sizeOf ms
+
+private def dedupList (xs : List String) : List String :=
+  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
+
+def resolveCapRow {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span)
+    (rawRow : RawType) : ElabM (List String) := do
+  let names ← collectCapRowNames fp tctx sp rawRow
+  pure (dedupList names)
+
+def resolveEffReturn {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span)
+    (rawRet : RawType) : ElabM (Option (List String × RefDataTy pol)) :=
+  match unwrapRawData rawRet with
+  | .eff capRowRaw retRaw => do
+      if rawTypeUsesData rawRet then
+        checkDataImport fp tctx.hasDataImport sp
+      checkEffImport fp tctx.hasEffImport sp
+      let capNames ← resolveCapRow fp tctx sp capRowRaw
+      let retRef ← resolveRawType fp tctx sp retRaw
+      pure (some (capNames, retRef))
+  | _ => pure none
+
+mutual
+  def resolveCapType {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
+      (t : RawType) → ElabM (ResolvedCapType pol)
+    | .data inner => do
+        checkDataImport fp tctx.hasDataImport sp
+        resolveCapType fp tctx sp inner
+    | .capability nameRaw argRaw resRaw => do
+        checkCapImport fp tctx.hasCapImport sp
+        let capName ← match unwrapRawData nameRaw with
+          | .strLit s =>
+              if s.isEmpty then
+                elabFail fp "E_INVALID_CAP_NAME" "Capability name must be a non-empty string literal." sp
+              else pure s
+          | _ => elabFail fp "E_INVALID_CAP_NAME" "Capability first type argument must be a string literal name." sp
+        let argRef ← resolveRawType fp tctx sp argRaw
+        let resRef ← resolveRawType fp tctx sp resRaw
+        pure (.cap capName argRef resRef)
+    | .resource nameRaw argRaw handleRaw => do
+        checkResImport fp tctx.hasResImport sp
+        let resName ← match unwrapRawData nameRaw with
+          | .strLit s =>
+              if s.isEmpty then
+                elabFail fp "E_INVALID_CAP_NAME" "Resource name must be a non-empty string literal." sp
+              else pure s
+          | _ => elabFail fp "E_INVALID_CAP_NAME" "Resource first type argument must be a string literal name." sp
+        let argRef ← resolveRawType fp tctx sp argRaw
+        let handleRef ← resolveRawType fp tctx sp handleRaw
+        pure (.res resName argRef handleRef)
+    | .record fs => do
+        if fs.isEmpty then
+          elabFail fp "E_UNSUPPORTED_TYPE" "Capability record cannot be empty." sp
+        if hasDuplicateNames (fs.map (·.1)) then
+          elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in capability record." sp
+        let resolved ← resolveCapFields fp tctx sp fs
+        pure (.capRecord (sortFields resolved))
+    | .ref name =>
+        match lookupAssoc tctx.capTypeEnv name with
+        | some c => pure c
+        | none =>
+            elabFail fp "E_UNKNOWN_TYPE" s!"Unknown capability/resource type '{name}'." sp
+    | _ =>
+        elabFail fp "E_UNSUPPORTED_TYPE"
+          "Expected 'Capability<...>', 'Resource<...>', or a capability record type." sp
+  termination_by t => sizeOf t
+
+  private def resolveCapFields {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
+      (fs : List (String × RawType)) → ElabM (List (String × ResolvedCapType pol))
+    | [] => pure []
+    | (k, t) :: rest => do
+        checkValidFieldName fp k sp
+        let c ← resolveCapType fp tctx sp t
+        let rs ← resolveCapFields fp tctx sp rest
+        pure ((k, c) :: rs)
+  termination_by fs => sizeOf fs
+end
+
+def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands) (sp : Span) :
+    List RawParam →
+    ElabM (List (String × RefDataTy (projectPol brands)) ×
+           List (String × ResolvedCapType (projectPol brands)))
+  | [] => pure ([], [])
+  | p :: rest => do
+      let tctx := env.typeResCtx
+      let some rawTy := p.ty?
+        | elabFail env.fp "E_SYNTAX" s!"Parameter '{p.name}' requires an explicit type annotation." sp
+      let capNames := env.capTypeEnv.map (·.1)
+      let (restData, restCaps) ← resolveEffParams env sp rest
+      if isCapRawType capNames rawTy then
+        let capTy ← resolveCapType env.fp tctx sp rawTy
+        pure (restData, (p.name, capTy) :: restCaps)
+      else
+        let dataTy ← resolveRawType env.fp tctx sp rawTy
+        pure ((p.name, dataTy) :: restData, restCaps)
 
 end SoundTs

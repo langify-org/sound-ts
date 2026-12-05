@@ -35,6 +35,11 @@ private def getArrOpt (j : Json) (k : String) : List Json :=
   | .ok aj => (aj.getArr?).toOption.map Array.toList |>.getD []
   | .error _ => []
 
+private def getObjOpt (j : Json) (k : String) : Json :=
+  match j.getObjVal? k with
+  | .ok v => v
+  | .error _ => Json.mkObj []
+
 private def handleRequest (input : String) : Json :=
   match Json.parse input with
   | .error e =>
@@ -60,6 +65,11 @@ private def handleRequest (input : String) : Json :=
                   | "eval" =>
                       match evalProjectExport verified (getStrOpt j "rootMod") (getStrOpt j "exportName") (getArrOpt j "args") with
                       | .ok valJ => Json.mkObj [("ok", Json.bool true), ("value", valJ)]
+                      | .error e => Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]
+                  | "runEff" =>
+                      match runProjectEff verified (getStrOpt j "rootMod") (getStrOpt j "fnName")
+                              (getArrOpt j "args") (getObjOpt j "extHandlers") (getObjOpt j "resHandlers") with
+                      | .ok resJ => resJ
                       | .error e => Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]
                   | other =>
                       Json.mkObj [("ok", Json.bool false), ("error", Json.str s!"Unknown kind '{other}'")]

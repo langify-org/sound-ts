@@ -104,6 +104,20 @@ structure ContractManifestJson where
   ensExpr : String
   deriving Repr, ToJson
 
+structure EffFnManifestJson where
+  fnName        : String
+  params        : List (String × String)
+  retTy         : String
+  allowedCaps   : List String
+  allowedRes    : List String
+  obsCaps       : List String
+  obsRes        : List String
+  secretCaps    : List String
+  secretRes     : List String
+  allPurePublic : Bool
+  stratum       : String
+  deriving Repr, ToJson
+
 structure OblReportJson where
   kind           : String
   fnName         : String
@@ -158,6 +172,7 @@ structure ModuleManifestJson where
   grade       : String
   stratum     : String
   contracts   : List ContractManifestJson
+  effects     : List EffFnManifestJson
   obligations : List OblReportJson
   deriving Repr, ToJson
 
@@ -253,6 +268,16 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
     else ["  secrets (non-interfering): " ++ String.intercalate ", " mm.secrets]
   let expLines := mm.exports.map fun (n, ty) =>
     s!"  export {n}: {ty}"
+  let effLines := mm.effects.map fun e =>
+    let pStr := String.intercalate ", " (e.params.map fun (n, t) => s!"{n}: {t}")
+    let rowAll := e.allowedCaps ++ e.allowedRes
+    let rowStr :=
+      if rowAll.isEmpty then "never"
+      else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
+    let capsStr := "[" ++ String.intercalate ", " e.allowedCaps ++ "]"
+    let resStr := "[" ++ String.intercalate ", " e.allowedRes ++ "]"
+    let niTag := if e.allPurePublic then ", secret-noninterfering" else ""
+    s!"  effect {e.fnName}({pStr}): Eff<{rowStr}, {e.retTy}> [PROVED {e.stratum}: caps={capsStr}, res={resStr}, bracket-balanced{niTag}]"
   let contractLines := mm.contracts.map fun c =>
     s!"  contract {c.fnName}: requires({c.reqExpr}) ensures({c.ensExpr})"
   let oblLines :=
@@ -262,7 +287,7 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
     if mm.wrapGates.isEmpty then ["  wrap gates: []"]
     else ("  wrap gates:" :: mm.wrapGates.map renderWrapGateLine)
   String.intercalate "\n"
-    ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ contractLines ++ oblLines ++ gateLines)
+    ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ effLines ++ contractLines ++ oblLines ++ gateLines)
 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
@@ -280,7 +305,25 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
       mode     := b.mode.pretty
       carrier  := b.carrier.pretty
     }
-    let secretTags := dedupStrings (collectUnownedTags p cm.base.expTy)
+    let effSecretTags := cm.effFns.flatMap fun fn =>
+      (fn.paramTys.flatMap fun d => collectUnownedTags p d.toRTy) ++
+      collectUnownedTags p fn.retTy.toRTy ++
+      (fn.capSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.resTy.toRTy) ++
+      (fn.resSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.handleTy.toRTy)
+    let secretTags := dedupStrings (collectUnownedTags p cm.base.expTy ++ effSecretTags)
+    let effJsons : List EffFnManifestJson := cm.effFns.map fun fn => {
+      fnName        := fn.fnName
+      params        := (fn.paramNames.zip fn.paramTys).map fun (n, d) => (n, d.pretty)
+      retTy         := fn.retTy.pretty
+      allowedCaps   := fn.allowedCaps
+      allowedRes    := fn.allowedRes
+      obsCaps       := fn.allowedCaps.filter (fn.isObsCapBool p.isOwnedTag)
+      obsRes        := fn.allowedRes.filter (fn.isObsResBool p.isOwnedTag)
+      secretCaps    := fn.allowedCaps.filter (fun c => !fn.isObsCapBool p.isOwnedTag c)
+      secretRes     := fn.allowedRes.filter (fun r => !fn.isObsResBool p.isOwnedTag r)
+      allPurePublic := fn.allPurePublic p.isOwnedTag
+      stratum       := "[P]"
+    }
     let gates := (p.localWrapGates i).filterMap wrapGateToJson?
     let pbtRes := pbtResults.getD i.val
       { modIdx := i.val, grade := .proved, stratum := .platform, obligations := [] }
@@ -312,6 +355,7 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
       grade       := pbtRes.grade.pretty
       stratum     := stratumLabel pbtRes.stratum
       contracts   := contractJsons
+      effects     := effJsons
       obligations := oblJsons
     }
   let allRefuted : List OblReportJson :=

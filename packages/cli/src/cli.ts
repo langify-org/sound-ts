@@ -53,6 +53,20 @@ export interface ContractManifest {
   readonly ensExpr: string;
 }
 
+export interface EffFnManifest {
+  readonly fnName: string;
+  readonly params: readonly (readonly [string, string])[];
+  readonly retTy: string;
+  readonly allowedCaps: readonly string[];
+  readonly allowedRes: readonly string[];
+  readonly obsCaps: readonly string[];
+  readonly obsRes: readonly string[];
+  readonly secretCaps: readonly string[];
+  readonly secretRes: readonly string[];
+  readonly allPurePublic: boolean;
+  readonly stratum: TrustStratum;
+}
+
 export interface OblReport {
   readonly kind: "ensures" | "callRequires" | "refinement";
   readonly fnName: string;
@@ -77,6 +91,7 @@ export interface ModuleManifest {
   readonly grade: OblVerdict;
   readonly stratum: TrustStratum;
   readonly contracts: readonly ContractManifest[];
+  readonly effects: readonly EffFnManifest[];
   readonly obligations: readonly OblReport[];
 }
 
@@ -102,6 +117,32 @@ export type KernelCheckResult =
 
 export type KernelEvalResult =
   | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
+
+export type ScriptedEffResponse =
+  | { readonly kind: "ok"; readonly value: unknown }
+  | { readonly kind: "err"; readonly reason: string };
+
+export type ScriptedEffHandler =
+  | ScriptedEffResponse
+  | {
+      readonly cases: readonly { readonly arg: unknown; readonly response: ScriptedEffResponse }[];
+      readonly default?: ScriptedEffResponse;
+    };
+
+export type KernelEffTraceEvent =
+  | { readonly kind: "ext"; readonly name: string; readonly arg: unknown; readonly resp: unknown }
+  | { readonly kind: "acquire"; readonly resource: string; readonly handle: unknown }
+  | { readonly kind: "release"; readonly resource: string; readonly handle: unknown };
+
+export type KernelRunEffResult =
+  | {
+      readonly ok: true;
+      readonly outcome:
+        | { readonly kind: "ok"; readonly value: unknown }
+        | { readonly kind: "err"; readonly reason: string };
+      readonly trace: readonly KernelEffTraceEvent[];
+    }
   | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
 
 // Tagged JS <-> JSON value codec matching `SoundTs/Cli/Oracle.lean` (for differential testing).
@@ -177,6 +218,89 @@ export function runKernelEval(
     kernelBin,
   );
   return res.ok ? { ok: true, value: decodeKernelValue(res.value) } : res;
+}
+
+function encodeScriptedResp(r: ScriptedEffResponse): unknown {
+  return r.kind === "ok"
+    ? { kind: "ok", value: encodeJsValue(r.value) }
+    : { kind: "err", reason: r.reason };
+}
+
+function encodeScriptedHandlers(
+  handlers: Readonly<Record<string, ScriptedEffHandler>>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, h] of Object.entries(handlers)) {
+    if ("cases" in h) {
+      out[k] = {
+        cases: h.cases.map((c) => ({
+          arg: encodeJsValue(c.arg),
+          response: encodeScriptedResp(c.response),
+        })),
+        ...(h.default ? { default: encodeScriptedResp(h.default) } : {}),
+      };
+    } else {
+      out[k] = encodeScriptedResp(h);
+    }
+  }
+  return out;
+}
+
+function decodeEffTraceEvent(ev: KernelEffTraceEvent): KernelEffTraceEvent {
+  switch (ev.kind) {
+    case "ext":
+      return {
+        kind: "ext",
+        name: ev.name,
+        arg: decodeKernelValue(ev.arg),
+        resp: decodeKernelValue(ev.resp),
+      };
+    case "acquire":
+      return {
+        kind: "acquire",
+        resource: ev.resource,
+        handle: decodeKernelValue(ev.handle),
+      };
+    case "release":
+      return {
+        kind: "release",
+        resource: ev.resource,
+        handle: decodeKernelValue(ev.handle),
+      };
+  }
+}
+
+export function runKernelEff(
+  project: TsProjectSnapshot,
+  rootMod: string,
+  fnName: string,
+  jsArgs: readonly unknown[] = [],
+  extHandlers: Readonly<Record<string, ScriptedEffHandler>> = {},
+  resHandlers: Readonly<Record<string, ScriptedEffHandler>> = {},
+  kernelBin?: string,
+): KernelRunEffResult {
+  const res = invokeKernel<KernelRunEffResult>(
+    {
+      kind: "runEff",
+      project,
+      rootMod,
+      fnName,
+      args: jsArgs.map(encodeJsValue),
+      extHandlers: encodeScriptedHandlers(extHandlers),
+      resHandlers: encodeScriptedHandlers(resHandlers),
+    },
+    kernelBin,
+  );
+  if (!res.ok) return res;
+  const outcome =
+    res.outcome.kind === "ok"
+      ? ({ kind: "ok", value: decodeKernelValue(res.outcome.value) } as const)
+      : res.outcome;
+  return {
+    ok: true,
+    outcome,
+    trace: res.trace.map(decodeEffTraceEvent),
+  };
 }
 
 export function collectSoundFiles(targets: readonly string[]): string[] {

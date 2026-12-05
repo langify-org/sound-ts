@@ -630,4 +630,261 @@ theorem verifiedProject_combine_platform_and_testing_no_launder (p : VerifiedPro
     Stratum.platform.join .testing ≠ .platform :=
   ⟨(GradedCert.proven hPlatform).and c, Stratum.no_launder_testing_right .platform⟩
 
+/-! ## 7. Algebraic Effects Project-Level `[P]` Theorems (`evalDepEnvEff`, `effFn_secret_noninterference`) -/
+
+/-- Total computable evaluation of module `root` in `tsEffTypeEnv` via `evalDAG_of_dagSig`. -/
+def VerifiedProject.evalEffMod (p : VerifiedProject) (root : Fin p.numMods) :
+    SemTy tsEffTypeEnv (exportsToRTy (p.dag.impl root).surface.exports) :=
+  match h : evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root with
+  | some ⟨τ, val⟩ =>
+      have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
+        rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+          with ⟨_, hev⟩
+        exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
+      hEq ▸ val
+  | none =>
+      False.elim (by
+        rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+          with ⟨_, hev⟩
+        rw [hev] at h; cases h)
+
+theorem VerifiedProject.evalDAG_tsEff_eq (p : VerifiedProject) (root : Fin p.numMods) :
+    evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.evalEffMod root⟩ := by
+  dsimp only [VerifiedProject.evalEffMod]
+  split
+  · rename_i τ val h
+    have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
+      rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+        with ⟨_, hev⟩
+      exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
+    cases hEq
+    exact h
+  · rename_i h
+    rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+      with ⟨_, hev⟩
+    rw [hev] at h; cases h
+
+private theorem buildSemEnvEff_isSome_of_wellLinked (p : VerifiedProject) (i : Fin p.numMods) :
+    ∃ env : SemEnv tsEffTypeEnv (p.dag.impl i).impTys,
+      buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
+        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) =
+      some env := by
+  have hev := p.evalDAG_tsEff_eq i
+  rw [evalDAG_eq] at hev
+  have hMap : ((p.dag.mapImpl (·.base)).deps i).map
+      (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base))) =
+      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩) := by
+    apply List.map_congr_left
+    intro j _
+    exact p.evalDAG_tsEff_eq j
+  rw [hMap] at hev
+  cases hB : buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) with
+  | none =>
+      change Option.map _ (buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys _) = _ at hev
+      rw [hB] at hev; cases hev
+  | some env => exact ⟨env, rfl⟩
+
+/-- Total computable evaluation of module `i`'s linked dependency environment in `tsEffTypeEnv`. -/
+def VerifiedProject.evalDepEnvEff (p : VerifiedProject) (i : Fin p.numMods) :
+    SemEnv tsEffTypeEnv (p.dag.impl i).impTys :=
+  match h : buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) with
+  | some env => env
+  | none =>
+      False.elim (by
+        rcases buildSemEnvEff_isSome_of_wellLinked p i with ⟨_, hSome⟩
+        rw [hSome] at h; cases h)
+
+theorem VerifiedProject.buildSemEnvEff_eq_evalDepEnvEff (p : VerifiedProject) (i : Fin p.numMods) :
+    buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)))) =
+    some (p.evalDepEnvEff i) := by
+  have hMap : (p.dag.deps i).map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base))) =
+      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩) := by
+    apply List.map_congr_left
+    intro j _
+    exact p.evalDAG_tsEff_eq j
+  rw [hMap]
+  dsimp only [VerifiedProject.evalDepEnvEff]
+  split
+  · rename_i env h; exact h
+  · rename_i h
+    rcases buildSemEnvEff_isSome_of_wellLinked p i with ⟨_, hSome⟩
+    rw [hSome] at h; cases h
+
+private theorem buildSemEnvEff_rel_of_deps
+    (Rvar : ∀ x, tsEffTypeEnv x → tsEffTypeEnv x → Prop)
+    (Rbox : BoxRel (sig := tsPrimSig) tsEffTypeEnv tsEffTypeEnv)
+    (p : VerifiedProject)
+    (hDeps : ∀ j : Fin p.numMods,
+      Rel Rvar Rbox (exportsToRTy (p.dag.impl j).surface.exports)
+        (p.evalEffMod j) (p.evalEffMod j)) :
+    ∀ (impTys : List (RTy tsPrimSig)) (deps : List (Fin p.numMods))
+      (env : SemEnv tsEffTypeEnv impTys),
+      buildSemEnv (ρ := tsEffTypeEnv) impTys
+        (deps.map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)))) = some env →
+      RelEnv Rvar Rbox env env
+  | [], [], (), _ => trivial
+  | [], _ :: _, _, h => by cases h
+  | _ :: _, [], _, h => by cases h
+  | τ :: tys, j :: js, (v, restEnv), h => by
+      simp only [List.map_cons, p.evalDAG_tsEff_eq j, buildSemEnv] at h
+      split at h
+      · rename_i hEq
+        cases hRest : buildSemEnv (ρ := tsEffTypeEnv) tys
+            (js.map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)))) with
+        | none => simp [hRest] at h
+        | some rEnv =>
+            simp only [hRest, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+            rcases h with ⟨hv, hr⟩
+            subst hv; subst hr
+            cases hEq
+            exact ⟨hDeps j, buildSemEnvEff_rel_of_deps Rvar Rbox p hDeps tys js rEnv hRest⟩
+      · cases h
+
+private theorem evalEffMod_rel_of_respects
+    (Rvar : ∀ x, tsEffTypeEnv x → tsEffTypeEnv x → Prop)
+    (Rbox : BoxRel (sig := tsPrimSig) tsEffTypeEnv tsEffTypeEnv)
+    (p : VerifiedProject)
+    (hResp : ∀ k : Fin p.numMods, RespectsRel Rvar Rbox (p.dag.impl k).base.body)
+    (j : Fin p.numMods) :
+    Rel Rvar Rbox (exportsToRTy (p.dag.impl j).surface.exports)
+      (p.evalEffMod j) (p.evalEffMod j) := by
+  rcases evalDAG_rel (ρ₁ := tsEffTypeEnv) (ρ₂ := tsEffTypeEnv) Rvar Rbox
+      (p.dag.mapImpl (·.base)) (p.dag.mapImpl (·.base)) j
+      (fun _ _ => rfl)
+      (fun k _ => ModStepRel.of_respects ((p.dag.mapImpl (·.base)).impl k) (hResp k))
+      (exportsToRTy (p.dag.impl j).surface.exports) (p.hWellLinked j)
+    with ⟨v₁, v₂, hev₁, hev₂, hRel⟩
+  have h1 : v₁ = p.evalEffMod j :=
+    eq_of_heq (Sigma.mk.inj (Option.some.inj (hev₁.symm.trans (p.evalDAG_tsEff_eq j)))).2
+  have h2 : v₂ = p.evalEffMod j :=
+    eq_of_heq (Sigma.mk.inj (Option.some.inj (hev₂.symm.trans (p.evalDAG_tsEff_eq j)))).2
+  subst h1; subst h2
+  exact hRel
+
+/-- Every module's linked dependency environment `p.evalDepEnvEff i` preserves any capability
+    predicate `P` via `evalDAG_rel` + `respectsRel_id`. -/
+theorem VerifiedProject.evalDepEnvEff_valCapPreserves (p : VerifiedProject) (i : Fin p.numMods)
+    (P : TsEff → Prop) :
+    ValCapEnvPreserves (fun _ => Unit) P (p.evalDepEnvEff i) :=
+  buildSemEnvEff_rel_of_deps
+    (valEffVarRel (fun _ => Unit) (fun a b => a = b ∧ P a))
+    (fun _ _ inner => inner) p
+    (fun j => evalEffMod_rel_of_respects _ _ p (fun k => respectsRel_id _ (p.dag.impl k).base.body) j)
+    (p.dag.impl i).impTys (p.dag.deps i) (p.evalDepEnvEff i)
+    (p.buildSemEnvEff_eq_evalDepEnvEff i)
+
+/-- Every module's linked dependency environment `p.evalDepEnvEff i` is unconditionally
+    non-interfering with respect to `NegBoxRelSet p.isSecretTag` in `tsEffTypeEnv`. -/
+theorem VerifiedProject.evalDepEnvEff_secretRel (p : VerifiedProject) (i : Fin p.numMods)
+    (extObs resObs : String → Prop) :
+    RelEnv (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
+      (NegBoxRelSet p.isSecretTag) (p.evalDepEnvEff i) (p.evalDepEnvEff i) :=
+  buildSemEnvEff_rel_of_deps
+    (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
+    (NegBoxRelSet p.isSecretTag) p
+    (fun j => evalEffMod_rel_of_respects _ _ p
+      (fun k => respectsRel_neg_box_set _ p.isSecretTag
+        (fun tag hSec => projectPol_elim_unowned p.brands tag _ hSec)
+        (p.dag.impl k).base.body) j)
+    (p.dag.impl i).impTys (p.dag.deps i) (p.evalDepEnvEff i)
+    (p.buildSemEnvEff_eq_evalDepEnvEff i)
+
+/-- Observable capability predicate for `fn` in project `p`. -/
+@[reducible] def EffFnDecl.isObsCap (p : VerifiedProject)
+    {m : Mod} {impTys : List (RTy tsPrimSig)}
+    (fn : EffFnDecl p.pol m impTys) (name : String) : Prop :=
+  fn.isObsCapBool p.isOwnedTag name = true
+
+/-- Observable resource predicate for `fn` in project `p`. -/
+@[reducible] def EffFnDecl.isObsRes (p : VerifiedProject)
+    {m : Mod} {impTys : List (RTy tsPrimSig)}
+    (fn : EffFnDecl p.pol m impTys) (r : String) : Prop :=
+  fn.isObsResBool p.isOwnedTag r = true
+
+/-- Project-level static capability containment (`[P]`) for any `EffFnDecl` in module `i`. -/
+theorem VerifiedProject.effFn_usesOnly (p : VerifiedProject) (i : Fin p.numMods)
+    (fn : EffFnDecl p.pol (p.dag.impl i).surface.modName (p.dag.impl i).impTys)
+    (args : SemEnv tsEffTypeEnv (fn.paramTys.map DataTy.toRTy)) :
+    UsesOnly (· ∈ fn.allowedCaps) (· ∈ fn.allowedRes) (fn.evalEff (p.evalDepEnvEff i) args) :=
+  SoundTs.effFn_usesOnly fn (p.evalDepEnvEff i)
+    (p.evalDepEnvEff_valCapPreserves i _) args
+
+/-- Project-level all-in-one effect execution soundness (`[P]`): every `ValExec` execution is
+    balanced, prefix-safe, and contained within `(fn.allowedCaps, fn.allowedRes)`. -/
+theorem VerifiedProject.effFn_exec_sound (p : VerifiedProject) (i : Fin p.numMods)
+    (fn : EffFnDecl p.pol (p.dag.impl i).surface.modName (p.dag.impl i).impTys)
+    (args : SemEnv tsEffTypeEnv (fn.paramTys.map DataTy.toRTy))
+    {out : ValOutcome TsVal} {tr : List (ValEvent String String TsVal)}
+    (hExec : ValExec (fn.evalEff (p.evalDepEnvEff i) args) out tr) :
+    ValBalanced tr ∧ ValPrefixSafe tr ∧
+    (∀ name arg resp, ValEvent.ext name arg resp ∈ tr → name ∈ fn.allowedCaps) ∧
+    (∀ r h, ValEvent.acquire r h ∈ tr → r ∈ fn.allowedRes) ∧
+    (∀ r h, ValEvent.release r h ∈ tr → r ∈ fn.allowedRes) :=
+  SoundTs.effFn_exec_sound fn (p.evalDepEnvEff i)
+    (p.evalDepEnvEff_valCapPreserves i _) args hExec
+
+/-- **Project-Level Parametric `Secret` Non-Interference for Algebraic Effects (`[P]`)**:
+    for any `EffFnDecl` in module `i` whose `.pure` slots are secret-free (`allPurePublic`),
+    and ANY two input tuples `args₁, args₂` agreeing outside `p.isSecretTag`:
+    1. `fn.evalEff (p.evalDepEnvEff i) args₁` and `args₂` satisfy
+       `ValEffRel (fn.isObsCap p) (fn.isObsRes p) Eq`.
+    2. Under ANY secret-insensitive scripted handlers `extH`, `resH`, outcomes, filtered
+       observable traces (`projectObsTrace`), and secret-arg-erased full traces
+       (`eraseSecretTrace`) are 100% IDENTICAL! -/
+theorem effFn_secret_noninterference (p : VerifiedProject) (i : Fin p.numMods)
+    (fn : EffFnDecl p.pol (p.dag.impl i).surface.modName (p.dag.impl i).impTys)
+    (hPurePub : fn.allPurePublic p.isOwnedTag = true)
+    (args₁ args₂ : SemEnv tsEffTypeEnv (fn.paramTys.map DataTy.toRTy))
+    (hArgs : RelEnv (valEffVarRel (fun _ => Unit) (ValEffRel (fn.isObsCap p) (fn.isObsRes p) Eq))
+      (NegBoxRelSet p.isSecretTag) args₁ args₂) :
+    ValEffRel (fn.isObsCap p) (fn.isObsRes p) Eq
+      (fn.evalEff (p.evalDepEnvEff i) args₁)
+      (fn.evalEff (p.evalDepEnvEff i) args₂) ∧
+    (∀ (extH : String → TsVal → Except TsVal TsVal)
+       (resH : String → TsVal → Except TsVal TsVal),
+      (∀ name a₁ a₂, ¬ fn.isObsCap p name → extH name a₁ = extH name a₂) →
+      (∀ r a₁ a₂, ¬ fn.isObsRes p r → resH r a₁ = resH r a₂) →
+      let r₁ := fn.runScripted extH resH (p.evalDepEnvEff i) args₁
+      let r₂ := fn.runScripted extH resH (p.evalDepEnvEff i) args₂
+      r₁.1 = r₂.1 ∧
+      projectObsTrace (fn.isObsCap p) (fn.isObsRes p) r₁.2 =
+        projectObsTrace (fn.isObsCap p) (fn.isObsRes p) r₂.2 ∧
+      eraseSecretTrace (fn.isObsCap p) r₁.2 =
+        eraseSecretTrace (fn.isObsCap p) r₂.2) := by
+  have hPub : ∀ tag, p.isOwnedTag tag = true → ¬ p.isSecretTag tag := by
+    intro tag hOwn hSec
+    dsimp [VerifiedProject.isOwnedTag, VerifiedProject.isSecretTag] at hOwn hSec
+    rw [hSec] at hOwn; cases hOwn
+  have hSlotsRel :
+      RelEnv (valEffVarRel (fun _ => Unit) (ValEffRel (fn.isObsCap p) (fn.isObsRes p) Eq))
+        (NegBoxRelSet p.isSecretTag) (evalEffSlots fn.slots) (evalEffSlots fn.slots) := by
+    apply evalEffSlots_valEffRel p.isSecretTag p.isOwnedTag hPub (fn.isObsCap p) (fn.isObsRes p) fn.slots
+    · intro d hd
+      have hall := List.all_eq_true.mp hPurePub (.pure d) hd
+      exact hall
+    · intro s hs hBox hObs
+      dsimp [EffFnDecl.isObsCap, EffFnDecl.isObsCapBool] at hObs
+      have hLeft := (Bool.and_eq_true _ _).mp hObs
+      have hSlot := List.all_eq_true.mp hLeft.1 (.cap s) hs
+      simp [hBox] at hSlot
+    · intro s hs hBox hObs
+      dsimp [EffFnDecl.isObsRes, EffFnDecl.isObsResBool] at hObs
+      have hLeft := (Bool.and_eq_true _ _).mp hObs
+      have hSlot := List.all_eq_true.mp hLeft.1 (.res s) hs
+      simp [hBox] at hSlot
+  have hEnvRel :=
+    relEnv_append (relEnv_append hSlotsRel hArgs) (p.evalDepEnvEff_secretRel i _ _)
+  have hNoElim : ∀ tag, p.isSecretTag tag → p.pol.canElim tag (p.dag.impl i).surface.modName = false :=
+    fun tag hSec => projectPol_elim_unowned p.brands tag _ hSec
+  have hValRel := valEff_parametric_secret_noninterference (fun _ => Unit)
+    p.isSecretTag (fn.isObsCap p) (fn.isObsRes p) Eq hNoElim fn.body _ _ hEnvRel
+  refine ⟨hValRel, fun extH resH hExtSec hResSec => ?_⟩
+  exact valEff_parametric_secret_run_obs_eq (fun _ => Unit)
+    p.isSecretTag (fn.isObsCap p) (fn.isObsRes p) hNoElim extH resH hExtSec hResSec
+    fn.body _ _ hEnvRel
+
 end SoundTs

@@ -18,6 +18,11 @@ declare const BRAND_TAG: unique symbol;
 declare const OPAQUE_BRAND: unique symbol;
 declare const SECRET_BRAND: unique symbol;
 declare const SHAPE_TAG: unique symbol;
+declare const EFF_CAP: unique symbol;
+declare const EFF_VAL: unique symbol;
+declare const RES_NAME: unique symbol;
+declare const RES_ARG: unique symbol;
+declare const RES_HANDLE: unique symbol;
 
 // Nominal private marker prevents `{ ...brandedObj }` spread forgery in TypeScript.
 // `declare class` emits zero JS, satisfying `erasableSyntaxOnly`.
@@ -108,6 +113,8 @@ export type Data<T> =
     | { readonly [BRAND_TAG]: unknown }
     | { readonly [OPAQUE_BRAND]: unknown }
     | { readonly [SECRET_BRAND]: unknown }
+    | { readonly [EFF_CAP]: unknown }
+    | { readonly [RES_NAME]: unknown }
     ? T
     : T extends (...args: any[]) => any
       ? T
@@ -116,6 +123,37 @@ export type Data<T> =
         : T extends object
           ? { readonly [K in keyof T]: Data<T[K]> }
           : T;
+
+// --- Phantom Algebraic Effect Types (0 runtime bytes, erasableSyntaxOnly) ---
+
+export interface Eff<Cap extends string, A> {
+  readonly [EFF_CAP]: Cap;
+  readonly [EFF_VAL]: A;
+  [Symbol.iterator](): Generator<Eff<Cap, A>, A, any>;
+}
+
+export type EffYield<Y> = Y extends Eff<infer C, any> ? C : never;
+
+export type Capability<Cap extends string, Arg, Res> = (arg: Arg) => Eff<Cap, Res>;
+
+export interface Resource<ResName extends string, Arg, Handle> {
+  readonly [RES_NAME]: ResName;
+  readonly [RES_ARG]: Arg;
+  readonly [RES_HANDLE]: Handle;
+}
+
+export type EffRunResult<A> =
+  | { readonly kind: "ok"; readonly value: A }
+  | { readonly kind: "err"; readonly reason: string };
+
+export type EffTraceEvent =
+  | { readonly kind: "ext"; readonly name: string; readonly arg: unknown; readonly resp: unknown }
+  | { readonly kind: "acquire"; readonly resource: string; readonly handle: unknown }
+  | { readonly kind: "release"; readonly resource: string; readonly handle: unknown };
+
+export interface EffTraceOptions {
+  readonly mode?: "sequential" | "concurrent";
+}
 
 // --- Internal Immutable Descriptor Graphs (module-private) ---
 
@@ -517,3 +555,296 @@ export function boundary<const Shapes extends readonly Shape<any>[], R>(
     return cloneAndFreezeValue(result, new WeakSet()) as R;
   }) as (...args: { [K in keyof Shapes]: InferShape<Shapes[K]> }) => R;
 }
+
+// --- Cold Algebraic Effect Descriptor Vault & V8 Runners ---
+
+interface ResNode {
+  readonly name: string;
+  readonly acquire: (arg: unknown) => unknown | Promise<unknown>;
+  readonly release: (handle: unknown) => void | Promise<void>;
+}
+
+type EffNode =
+  | { readonly kind: "pure"; readonly value: unknown }
+  | { readonly kind: "fail"; readonly reason: string }
+  | {
+      readonly kind: "ext";
+      readonly name: string;
+      readonly arg: unknown;
+      readonly handler: (arg: unknown) => unknown | Promise<unknown>;
+    }
+  | { readonly kind: "bind"; readonly m: Eff<string, unknown>; readonly k: (v: unknown) => Eff<string, unknown> }
+  | { readonly kind: "par"; readonly left: Eff<string, unknown>; readonly right: Eff<string, unknown> }
+  | {
+      readonly kind: "bracket";
+      readonly res: ResNode;
+      readonly arg: unknown;
+      readonly use: (handle: unknown) => Eff<string, unknown>;
+    }
+  | { readonly kind: "gen"; readonly factory: () => Generator<Eff<string, unknown>, unknown, any> };
+
+const effVault = new WeakMap<object, EffNode>();
+const resVault = new WeakMap<object, ResNode>();
+
+function makeEff<Cap extends string, A>(node: EffNode): Eff<Cap, A> {
+  const eff = Object.freeze({
+    [Symbol.iterator]: function* (): Generator<Eff<Cap, A>, A, any> {
+      return (yield eff) as A;
+    },
+  }) as unknown as Eff<Cap, A>;
+  effVault.set(eff, node);
+  return eff;
+}
+
+function getEffNode(eff: unknown, context: string): EffNode {
+  if (typeof eff !== "object" || eff === null) {
+    throw new TypeError(`${context}: expected a SoundTS Eff descriptor.`);
+  }
+  const node = effVault.get(eff);
+  if (!node) throw new TypeError(`${context}: unrecognized Eff descriptor.`);
+  return node;
+}
+
+function getResNode(res: unknown, context: string): ResNode {
+  if (typeof res !== "object" || res === null) {
+    throw new TypeError(`${context}: expected a SoundTS Resource descriptor.`);
+  }
+  const node = resVault.get(res);
+  if (!node) throw new TypeError(`${context}: unrecognized Resource descriptor.`);
+  return node;
+}
+
+function errorReason(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function execEff(
+  eff: Eff<string, unknown>,
+  trace: EffTraceEvent[] | undefined,
+  mode: "sequential" | "concurrent",
+): Promise<EffRunResult<unknown>> {
+  let node: EffNode;
+  try {
+    node = getEffNode(eff, "Eff.run");
+  } catch (err) {
+    return { kind: "err", reason: errorReason(err) };
+  }
+
+  switch (node.kind) {
+    case "pure":
+      return { kind: "ok", value: node.value };
+    case "fail":
+      return { kind: "err", reason: node.reason };
+    case "ext": {
+      let resp: unknown;
+      try {
+        resp = await node.handler(node.arg);
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      if (trace) {
+        trace.push(Object.freeze({ kind: "ext", name: node.name, arg: node.arg, resp }));
+      }
+      return { kind: "ok", value: resp };
+    }
+    case "bind": {
+      const first = await execEff(node.m, trace, mode);
+      if (first.kind === "err") return first;
+      let nextEff: Eff<string, unknown>;
+      try {
+        nextEff = node.k(first.value);
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      return execEff(nextEff, trace, mode);
+    }
+    case "par": {
+      let r1: EffRunResult<unknown>;
+      let r2: EffRunResult<unknown>;
+      if (mode === "sequential") {
+        r1 = await execEff(node.left, trace, mode);
+        r2 = await execEff(node.right, trace, mode);
+      } else {
+        [r1, r2] = await Promise.all([
+          execEff(node.left, trace, mode),
+          execEff(node.right, trace, mode),
+        ]);
+      }
+      if (r1.kind === "ok" && r2.kind === "ok") {
+        return { kind: "ok", value: Object.freeze({ left: r1.value, right: r2.value }) };
+      }
+      return r1.kind === "err" ? r1 : r2;
+    }
+    case "bracket": {
+      let handle: unknown;
+      try {
+        handle = await node.res.acquire(node.arg);
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      if (trace) {
+        trace.push(Object.freeze({ kind: "acquire", resource: node.res.name, handle }));
+      }
+      try {
+        const innerEff = node.use(handle);
+        return await execEff(innerEff, trace, mode);
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      } finally {
+        await node.res.release(handle);
+        if (trace) {
+          trace.push(Object.freeze({ kind: "release", resource: node.res.name, handle }));
+        }
+      }
+    }
+    case "gen": {
+      let gen: Generator<Eff<string, unknown>, unknown, any>;
+      try {
+        gen = node.factory();
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      let step: IteratorResult<Eff<string, unknown>, unknown>;
+      try {
+        step = gen.next();
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      while (!step.done) {
+        const res = await execEff(step.value, trace, mode);
+        if (res.kind === "err") return res;
+        try {
+          step = gen.next(res.value);
+        } catch (err) {
+          return { kind: "err", reason: errorReason(err) };
+        }
+      }
+      return { kind: "ok", value: step.value };
+    }
+  }
+}
+
+export const Eff = Object.freeze({
+  pure<const A>(value: A): Eff<never, A> {
+    return makeEff<never, A>({ kind: "pure", value });
+  },
+
+  fail<A = never>(reason: string): Eff<never, A> {
+    if (typeof reason !== "string" || !reason.isWellFormed()) {
+      throw new TypeError("Eff.fail: reason must be a well-formed string.");
+    }
+    return makeEff<never, A>({ kind: "fail", reason });
+  },
+
+  bind<C1 extends string, A, C2 extends string, const B>(
+    m: Eff<C1, A>,
+    k: (a: A) => Eff<C2, B>,
+  ): Eff<C1 | C2, B> {
+    getEffNode(m, "Eff.bind");
+    if (typeof k !== "function") {
+      throw new TypeError("Eff.bind: continuation must be a function.");
+    }
+    return makeEff<C1 | C2, B>({
+      kind: "bind",
+      m: m as Eff<string, unknown>,
+      k: k as (v: unknown) => Eff<string, unknown>,
+    });
+  },
+
+  par<C1 extends string, A, C2 extends string, B>(
+    e1: Eff<C1, A>,
+    e2: Eff<C2, B>,
+  ): Eff<C1 | C2, { readonly left: A; readonly right: B }> {
+    getEffNode(e1, "Eff.par(left)");
+    getEffNode(e2, "Eff.par(right)");
+    return makeEff<C1 | C2, { readonly left: A; readonly right: B }>({
+      kind: "par",
+      left: e1 as Eff<string, unknown>,
+      right: e2 as Eff<string, unknown>,
+    });
+  },
+
+  bracket<R extends string, Arg, H, C extends string, const A>(
+    res: Resource<R, Arg, H>,
+    arg: Arg,
+    use: (handle: H) => Eff<C, A>,
+  ): Eff<R | C, A> {
+    const resNode = getResNode(res, "Eff.bracket");
+    if (typeof use !== "function") {
+      throw new TypeError("Eff.bracket: use callback must be a function.");
+    }
+    return makeEff<R | C, A>({
+      kind: "bracket",
+      res: resNode,
+      arg,
+      use: use as (h: unknown) => Eff<string, unknown>,
+    });
+  },
+
+  do<Y extends Eff<string, any>, const R>(
+    fn: () => Generator<Y, R, any>,
+  ): Eff<EffYield<Y>, R> {
+    if (typeof fn !== "function") {
+      throw new TypeError("Eff.do: argument must be a generator function.");
+    }
+    return makeEff<EffYield<Y>, R>({
+      kind: "gen",
+      factory: fn as () => Generator<Eff<string, unknown>, unknown, any>,
+    });
+  },
+
+  // Outer-TS capability & resource builders (forbidden inside *.sound.ts)
+  capability<const Cap extends string, Arg, Res>(
+    name: Cap,
+    handler: (arg: Arg) => Res | Promise<Res>,
+  ): Capability<Cap, Arg, Res> {
+    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+      throw new TypeError("Eff.capability: name must be a non-empty well-formed string.");
+    }
+    if (typeof handler !== "function") {
+      throw new TypeError(`Eff.capability(${name}): handler must be a function.`);
+    }
+    return (arg: Arg): Eff<Cap, Res> =>
+      makeEff<Cap, Res>({
+        kind: "ext",
+        name,
+        arg,
+        handler: handler as (a: unknown) => unknown | Promise<unknown>,
+      });
+  },
+
+  resource<const R extends string, Arg, H>(
+    name: R,
+    acquire: (arg: Arg) => H | Promise<H>,
+    release: (handle: H) => void | Promise<void>,
+  ): Resource<R, Arg, H> {
+    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
+      throw new TypeError("Eff.resource: name must be a non-empty well-formed string.");
+    }
+    if (typeof acquire !== "function" || typeof release !== "function") {
+      throw new TypeError(`Eff.resource(${name}): acquire and release must be functions.`);
+    }
+    const handle = Object.freeze({}) as Resource<R, Arg, H>;
+    resVault.set(handle, {
+      name,
+      acquire: acquire as (a: unknown) => unknown | Promise<unknown>,
+      release: release as (h: unknown) => void | Promise<void>,
+    });
+    return handle;
+  },
+
+  // Outer-TS runners (forbidden inside *.sound.ts)
+  async run<Cap extends string, A>(eff: Eff<Cap, A>): Promise<EffRunResult<A>> {
+    return (await execEff(eff as Eff<string, unknown>, undefined, "concurrent")) as EffRunResult<A>;
+  },
+
+  async runTraced<Cap extends string, A>(
+    eff: Eff<Cap, A>,
+    options?: EffTraceOptions,
+  ): Promise<{ readonly outcome: EffRunResult<A>; readonly trace: readonly EffTraceEvent[] }> {
+    const trace: EffTraceEvent[] = [];
+    const mode = options?.mode ?? "sequential";
+    const outcome = (await execEff(eff as Eff<string, unknown>, trace, mode)) as EffRunResult<A>;
+    return Object.freeze({ outcome, trace: Object.freeze(trace) });
+  },
+});

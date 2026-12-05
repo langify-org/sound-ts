@@ -1,6 +1,7 @@
 import Residual.Bridge.ModularBoundary
 import SoundTs.Model.Types
 import SoundTs.Model.Contract
+import SoundTs.Model.Effect
 
 /-!
   SoundTs/Model/Project.lean
@@ -24,6 +25,7 @@ structure CheckedMod (pol : BoundaryPolicy) where
   body       : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)
   contracts  : ModContractInfo pol surface impTys := ModContractInfo.empty
   hContracts : contracts.SoundFor body := by exact ModContractInfo.empty_soundFor _
+  effFns     : List (EffFnDecl pol surface.modName impTys) := []
 
 @[reducible] def CheckedMod.base {pol : BoundaryPolicy} (cm : CheckedMod pol) :
     BoundaryMod tsPrimSig pol where
