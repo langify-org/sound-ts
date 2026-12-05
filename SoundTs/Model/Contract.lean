@@ -18,12 +18,11 @@ import SoundTs.Model.Types
     computable recursive validator `validAt` and orthogonal subtyping bridge to `Residual.RefTy`.
   - `ExportContract`: syntactic `req` / `ens` pair plus `paramRefs` / `retRef` refinement metadata,
     with semantic satisfaction `ExportContract.satisfiedAt`.
-  - `ModObl` & `LinkedModObl`: `ensures`-only postcondition obligations with refined parameters
-    `paramRefs` (1-to-1 with `ModContractInfo.SoundFor`).
+  - `ModObl`: `ensures`-only postcondition obligations with refined parameters `paramRefs`
+    (1-to-1 with `ModContractInfo.SoundPerExport`).
   - `CallObl`: unified call-site `callRequires` and refinement-introduction obligation covering
     both same-module (`calleeDepIdx? = none`) and cross-module (`calleeDepIdx? = some k`) sites.
-  - `ModContractInfo`: parallel per-module contract & `specDepNames` table, `SoundFor`, and
-    proof-carrying hooks (`ensuresOblFor`, `ensuresLinked`).
+  - `ModContractInfo`: parallel per-module contract & `specDepNames` table and `SoundPerExport`.
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -436,128 +435,6 @@ def RefParams.allValidAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver) :
   | [],      .nil,       ()      => true
   | _ :: _,  .cons h tl, (v, γ)  => h.validAt resolveEnv v && tl.allValidAt resolveEnv γ
 
-private theorem PredRef.allValidAt_nil {pol : BoundaryPolicy} {c : RTy tsPrimSig}
-    (resolveEnv : PredEnvResolver) (v : SemTy (fun _ => Unit) c) :
-    PredRef.allValidAt resolveEnv ([] : List (PredRef pol c)) v = true := rfl
-
-private theorem PredRef.allValidAt_append {pol : BoundaryPolicy} {c : RTy tsPrimSig}
-    (resolveEnv : PredEnvResolver) (xs ys : List (PredRef pol c)) (v : SemTy (fun _ => Unit) c) :
-    PredRef.allValidAt resolveEnv (xs ++ ys) v =
-      (PredRef.allValidAt resolveEnv xs v && PredRef.allValidAt resolveEnv ys v) := by
-  simp [PredRef.allValidAt, List.all_append]
-
-mutual
-  theorem RefBaseTy.plain_validAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver) :
-      ∀ (b : BaseTy) (v : SemTy (fun _ => Unit) b.toRTy),
-        (RefBaseTy.plain (pol := pol) b).validAt resolveEnv v = true
-    | .str, _        => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
-    | .big, _        => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
-    | .bool, _       => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
-    | .strEnum _, _  => by simp [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt]
-    | .list opt b, xs => by
-        simp only [RefBaseTy.plain, RefBaseTy.validAt, PredRef.allValidAt_nil, Bool.and_true]
-        dsimp [BaseTy.toRTy, SemTy] at xs
-        rw [List.all_eq_true]
-        intro x _
-        cases opt with
-        | false =>
-            simp [validOptWith, RefBaseTy.plain_validAt resolveEnv b x, PredRef.allValidAt]
-        | true =>
-            cases x with
-            | inl a => simp [validOptWith, RefBaseTy.plain_validAt resolveEnv b a, PredRef.allValidAt]
-            | inr _ => simp [validOptWith, PredRef.allValidAt]
-    | .record fs, v  => by
-        simp [RefBaseTy.plain, RefBaseTy.validAt, RefFields.plain_validAt resolveEnv fs v,
-          PredRef.allValidAt_nil]
-    | .union _ vs, v => by
-        simp [RefBaseTy.plain, RefBaseTy.validAt, RefVariants.plain_validAt resolveEnv vs v,
-          PredRef.allValidAt_nil]
-    | .brand _ c, v  => by
-        simp [RefBaseTy.plain, RefBaseTy.validAt, RefBaseTy.plain_validAt resolveEnv c v,
-          PredRef.allValidAt_nil]
-
-  theorem RefFields.plain_validAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver) :
-      ∀ (fs : List (String × Bool × BaseTy)) (v : SemTy (fun _ => Unit) (fieldsToRTy fs)),
-        RefFields.validAt resolveEnv (RefFields.plain (pol := pol) fs) v = true
-    | [], () => rfl
-    | (_, false, b) :: rest, (v, r) => by
-        simp [RefFields.plain, RefFields.validAt, validOptWith,
-          RefBaseTy.plain_validAt resolveEnv b v, PredRef.allValidAt,
-          RefFields.plain_validAt resolveEnv rest r]
-    | (_, true, b) :: rest, (.inl x, r) => by
-        simp [RefFields.plain, RefFields.validAt, validOptWith,
-          RefBaseTy.plain_validAt resolveEnv b x, PredRef.allValidAt,
-          RefFields.plain_validAt resolveEnv rest r]
-    | (_, true, _) :: rest, (.inr _, r) => by
-        simp [RefFields.plain, RefFields.validAt, validOptWith,
-          PredRef.allValidAt, RefFields.plain_validAt resolveEnv rest r]
-
-  theorem RefVariants.plain_validAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver) :
-      ∀ (vs : List (String × List (String × Bool × BaseTy)))
-        (v : SemTy (fun _ => Unit) (variantsToRTy vs)),
-        RefVariants.validAt resolveEnv (RefVariants.plain (pol := pol) vs) v = true
-    | [], () => rfl
-    | [(_, fs)], v => RefFields.plain_validAt resolveEnv fs v
-    | (_, fs) :: _ :: _, .inl v => RefFields.plain_validAt resolveEnv fs v
-    | _ :: v₂ :: rest, .inr r => RefVariants.plain_validAt resolveEnv (v₂ :: rest) r
-end
-
-theorem RefOf.plain_validAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
-    (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
-    (RefOf.plain (pol := pol) d).validAt resolveEnv v = true := by
-  cases d with
-  | mk opt b =>
-    cases opt with
-    | false =>
-        simp [RefOf.plain, RefOf.validAt, validOptWith, RefBaseTy.plain_validAt, PredRef.allValidAt]
-    | true =>
-        cases v with
-        | inl x =>
-            simp [RefOf.plain, RefOf.validAt, validOptWith, RefBaseTy.plain_validAt, PredRef.allValidAt]
-        | inr y =>
-            simp [RefOf.plain, RefOf.validAt, validOptWith, PredRef.allValidAt]
-
-theorem RefDataTy.plain_validAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
-    (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
-    (RefDataTy.plain (pol := pol) d).validAt resolveEnv v = true :=
-  RefOf.plain_validAt resolveEnv d v
-
-theorem RefParams.plain_allValidAt {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver) :
-    ∀ (ds : List DataTy) (γ : SemEnv (fun _ => Unit) (ds.map DataTy.toRTy)),
-      (RefParams.plain (pol := pol) ds).allValidAt resolveEnv γ = true
-  | [], () => rfl
-  | d :: ds, (v, γ) => by
-      simp [RefParams.plain, RefParams.allValidAt, RefOf.plain_validAt resolveEnv d v,
-        RefParams.plain_allValidAt resolveEnv ds γ]
-
-theorem RefBaseTy.validAt_addRef {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
-    {b : BaseTy} (rb : RefBaseTy pol b) (pr : PredRef pol b.toRTy)
-    (v : SemTy (fun _ => Unit) b.toRTy) :
-    (rb.addRef pr).validAt resolveEnv v = (rb.validAt resolveEnv v && pr.evalAt resolveEnv v) := by
-  cases rb <;> simp [RefBaseTy.addRef, RefBaseTy.validAt, PredRef.allValidAt, Bool.and_assoc]
-
-theorem RefOf.validAt_addRef {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
-    {d : DataTy} (r : RefOf pol d) (pr : PredRef pol d.toRTy)
-    (v : SemTy (fun _ => Unit) d.toRTy) :
-    (r.addRef pr).validAt resolveEnv v = (r.validAt resolveEnv v && pr.evalAt resolveEnv v) := by
-  cases d with
-  | mk opt b =>
-    cases opt with
-    | false =>
-        cases r with
-        | mk rb optRefs =>
-          simp only [RefOf.addRef, RefOf.validAt, validOptWith, RefBaseTy.validAt_addRef]
-          cases rb.validAt resolveEnv v <;> cases pr.evalAt resolveEnv v <;>
-            cases PredRef.allValidAt resolveEnv optRefs v <;> rfl
-    | true =>
-        cases r with
-        | mk rb optRefs =>
-          cases v with
-          | inl x =>
-              simp [RefOf.addRef, RefOf.validAt, validOptWith, PredRef.allValidAt, Bool.and_assoc]
-          | inr y =>
-              simp [RefOf.addRef, RefOf.validAt, validOptWith, PredRef.allValidAt]
-
 /-! ### Orthogonal `Residual.Kernel.RefTy` Bridge -/
 
 /-- Trivial singleton `ShapeSystem` over `SemTy _ d.toRTy` (erased carrier shape is fixed by `d`). -/
@@ -622,16 +499,6 @@ def ExportContract.trivial {pol : BoundaryPolicy} {m : Mod}
   req       := .litBool true
   ens       := .litBool true
 
-/-- Lift a closed-dependency `Residual.FnContract` into an `ExportContract` by weakening over `impTys`. -/
-def ExportContract.ofFnContract {pol : BoundaryPolicy} {m : Mod}
-    (impTys : List (RTy tsPrimSig)) {sig : FnSig}
-    (c : FnContract tsPrimSig pol m (sig.params.map DataTy.toRTy) sig.ret.toRTy) :
-    ExportContract pol m impTys sig where
-  paramRefs := RefParams.plain sig.params
-  retRef    := RefOf.plain sig.ret
-  req       := c.req.weakenRight impTys
-  ens       := c.ens.weakenRight impTys
-
 /-- Semantic satisfaction of an `ExportContract` by a denoted function `f` at predicate resolver
     `resolveEnv` and linked dependency environment `depEnv`, automatically assuming parameter
     refinements `ec.paramRefs.allValidAt`. -/
@@ -647,54 +514,6 @@ def ExportContract.satisfiedAt {pol : BoundaryPolicy} {m : Mod}
     denote (ρ := fun _ => Unit) ec.ens
       (evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ, appendEnv γ depEnv) = true
 
-/-- Semantic return-refinement validity of a denoted function `f` under valid refined arguments. -/
-def ExportContract.retValidAt {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig}
-    (ec : ExportContract pol m impTys sig)
-    (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys)
-    (f : SemTy (fun _ => Unit) sig.toRTy) : Prop :=
-  ∀ (γ : SemEnv (fun _ => Unit) (sig.params.map DataTy.toRTy)),
-    ec.paramRefs.allValidAt resolveEnv γ = true →
-    denote (ρ := fun _ => Unit) ec.req (appendEnv γ depEnv) = true →
-    ec.retRef.validAt resolveEnv (evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ) = true
-
-theorem ExportContract.trivial_satisfiedAt {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig}
-    (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys)
-    (f : SemTy (fun _ => Unit) sig.toRTy) :
-    (ExportContract.trivial (pol := pol) (m := m) (impTys := impTys) (sig := sig)).satisfiedAt
-      resolveEnv depEnv f :=
-  fun _ _ _ => rfl
-
-theorem ExportContract.ofFnContract_satisfiedAt_iff {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig}
-    (c : FnContract tsPrimSig pol m (sig.params.map DataTy.toRTy) sig.ret.toRTy)
-    (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys)
-    (f : SemTy (fun _ => Unit) sig.toRTy) :
-    (ExportContract.ofFnContract impTys c).satisfiedAt resolveEnv depEnv f ↔
-      c.satisfiedBy (fun _ => Unit) (sig.toRTy_eq_arrs ▸ f) := by
-  constructor
-  · intro h γ hReq
-    have hReq' : denote (ρ := fun _ => Unit) (c.req.weakenRight impTys) (appendEnv γ depEnv) = true := by
-      rwa [denote_weakenRight]
-    have hEns := h γ (RefParams.plain_allValidAt resolveEnv sig.params γ) hReq'
-    have hEq := denote_weakenRight (ρ := fun _ => Unit) c.ens
-      (evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ, γ) depEnv
-    dsimp [appendEnv] at hEq
-    dsimp [ExportContract.ofFnContract] at hEns
-    rwa [hEq] at hEns
-  · intro h γ _ hReq
-    dsimp [ExportContract.ofFnContract] at hReq ⊢
-    rw [denote_weakenRight] at hReq
-    have hEns := h γ hReq
-    have hEq := denote_weakenRight (ρ := fun _ => Unit) c.ens
-      (evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ, γ) depEnv
-    dsimp [appendEnv] at hEq
-    rwa [hEq]
-
 /-- Build the postcondition `ScopedObl` directly from an `ExportContract` and function body
     living in context `sig.params.map DataTy.toRTy ++ impTys`. -/
 def ExportContract.ensuresObl {pol : BoundaryPolicy} {m : Mod}
@@ -708,7 +527,7 @@ def ExportContract.ensuresObl {pol : BoundaryPolicy} {m : Mod}
   path   := .assumeTrue ec.req (.bindLet body .nil)
   check  := ec.ens
 
-/-! ## 4. Module `ensures` (`ModObl`), `LinkedModObl`, Unified `CallObl`, & `ModContractInfo` -/
+/-! ## 4. Module `ensures` (`ModObl`), Unified `CallObl`, & `ModContractInfo` -/
 
 /-- Convert a right-nested argument tuple of type `SemTy _ (paramsTupleRTy ps)` into an
     argument telescope `SemEnv _ (ps.map DataTy.toRTy)`. -/
@@ -761,32 +580,6 @@ def ModObl.holdsUnder {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
     (P_dep : SemEnv (fun _ => Unit) impTys → Prop) : Prop :=
   ∀ depEnv, P_dep depEnv → mobl.holdsAt resolveEnv depEnv
 
-/-- Project-linked `ModObl` bundling its resolved `PredEnvResolver` and `depEnv`, allowing
-    heterogeneous modules' refined obligations to be checked uniformly by `Residual.Tool` and `Cert`. -/
-structure LinkedModObl (pol : BoundaryPolicy) where
-  impTys     : List (RTy tsPrimSig)
-  resolveEnv : PredEnvResolver
-  depEnv     : SemEnv (fun _ => Unit) impTys
-  mobl       : ModObl pol impTys
-
-def ModObl.toLinked {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
-    (mobl : ModObl pol impTys) (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys) : LinkedModObl pol where
-  impTys     := impTys
-  resolveEnv := resolveEnv
-  depEnv     := depEnv
-  mobl       := mobl
-
-def LinkedModObl.eval {pol : BoundaryPolicy} (l : LinkedModObl pol)
-    (γ : SemEnv (fun _ => Unit) (l.mobl.paramTys.map DataTy.toRTy)) : Option Bool :=
-  l.mobl.evalAt l.resolveEnv l.depEnv γ
-
-def LinkedModObl.holds {pol : BoundaryPolicy} (l : LinkedModObl pol) : Prop :=
-  l.mobl.holdsAt l.resolveEnv l.depEnv
-
-theorem LinkedModObl.holds_iff_eval {pol : BoundaryPolicy} (l : LinkedModObl pol) :
-    l.holds ↔ EvalHolds l.eval := Iff.rfl
-
 /-- Construct an `ensures` `ModObl` from an `ExportContract` and function body with `hParamΓ := rfl`. -/
 def ModContractInfo.ensuresOblFor {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)} {sig : FnSig}
@@ -837,22 +630,6 @@ theorem ExportContract.ensuresObl_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
         have hSat := h γ hParam hReq
         rw [hf γ] at hSat
         exact hSat
-
-theorem ExportContract.ofFnContract_ensuresObl_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig}
-    (fnName : String) (paramNames : List String)
-    (c : FnContract tsPrimSig pol m (sig.params.map DataTy.toRTy) sig.ret.toRTy)
-    (body : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy)
-    (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys) :
-    (ModContractInfo.ensuresOblFor fnName paramNames (ExportContract.ofFnContract impTys c) body).holdsAt
-      resolveEnv depEnv ↔
-    (ExportContract.ofFnContract impTys c).satisfiedAt resolveEnv depEnv
-      (sig.toRTy_eq_arrs.symm ▸
-        curryEnv (fun γ => denote (ρ := fun _ => Unit) body (appendEnv γ depEnv))) := by
-  exact ExportContract.ensuresObl_holdsAt_iff fnName paramNames (ExportContract.ofFnContract impTys c)
-    body resolveEnv depEnv _
-    (fun γ => by rw [eq_rec_symm_cancel, evalAppEnv_curryEnv])
 
 /-- Unified call-site obligation covering BOTH `callRequires` (`kind = "callRequires"`) and
     Refinement Intro checks (`kind = "refinement"`), for both same-module (`calleeDepIdx? = none`)
@@ -972,26 +749,12 @@ def ModContractInfo.selectiveExportContractsHold {pol : BoundaryPolicy} {surface
 
 /-- Semantic postcondition property: every contracted export present in `expVal` satisfies its
     `ExportContract` (`paramRefs → req → ens`) at `(resolveEnv, depEnv)`. -/
-def ModContractInfo.allExportContractsHold {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+abbrev ModContractInfo.allExportContractsHold {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     {impTys : List (RTy tsPrimSig)} (info : ModContractInfo pol surface impTys)
     (resolveEnv : PredEnvResolver)
     (depEnv : SemEnv (fun _ => Unit) impTys)
     (expVal : SemTy (fun _ => Unit) (exportsToRTy surface.exports)) : Prop :=
-  ∀ (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
-    (name, ⟨sig, ec⟩) ∈ info.exportContracts →
-    ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
-      projectExportSem name surface.exports expVal = some ⟨.fn sig, f⟩ →
-      ec.satisfiedAt resolveEnv depEnv f
-
-/-- Local obligation soundness predicate for a module body: proves that for ANY predicate resolver
-    `resolveEnv` and dependency environment `depEnv`, whenever every `ensures` `ModObl` in
-    `info.localObls` holds, `denote body depEnv` satisfies `info.allExportContractsHold`. -/
-def ModContractInfo.SoundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
-    {impTys : List (RTy tsPrimSig)} (info : ModContractInfo pol surface impTys)
-    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) : Prop :=
-  ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys),
-    AllHold (fun mobl => mobl.holdsAt resolveEnv depEnv) info.localObls →
-    info.allExportContractsHold resolveEnv depEnv (denote (ρ := fun _ => Unit) body depEnv)
+  info.selectiveExportContractsHold (fun _ => true) resolveEnv depEnv expVal
 
 /-- Per-export local obligation soundness for a module body: for ANY predicate resolver `resolveEnv`,
     dependency environment `depEnv`, and contracted export `(name, ⟨sig, ec⟩)`, holding ONLY the
@@ -1009,85 +772,11 @@ def ModContractInfo.SoundPerExport {pol : BoundaryPolicy} {surface : ModSurfaceM
         some ⟨.fn sig, f⟩ →
       ec.satisfiedAt resolveEnv depEnv f
 
-theorem ModContractInfo.SoundPerExport.toSoundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
-    {impTys : List (RTy tsPrimSig)} {info : ModContractInfo pol surface impTys}
-    {body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)}
-    (h : info.SoundPerExport body) :
-    info.SoundFor body :=
-  fun resolveEnv depEnv hAll name sig ec hMem f hProj =>
-    h resolveEnv depEnv name sig ec hMem (fun mobl hm _ => hAll mobl hm) f hProj
-
 /-- `ModContractInfo.empty` is trivially sound (per-export) for any module body. -/
 theorem ModContractInfo.empty_soundPerExport {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
     {impTys : List (RTy tsPrimSig)}
     (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) :
     (ModContractInfo.empty (pol := pol) (surface := surface) (impTys := impTys)).SoundPerExport body :=
   fun _ _ _ _ _ hMem => by cases hMem
-
-/-- `ModContractInfo.empty` is trivially sound for any module body. -/
-theorem ModContractInfo.empty_soundFor {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
-    {impTys : List (RTy tsPrimSig)}
-    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports)) :
-    (ModContractInfo.empty (pol := pol) (surface := surface) (impTys := impTys)).SoundFor body :=
-  (ModContractInfo.empty_soundPerExport body).toSoundFor
-
-theorem ModContractInfo.ensuresOblFor_holdsAt_iff {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig}
-    (fnName : String) (paramNames : List String)
-    (ec : ExportContract pol m impTys sig)
-    (fnBody : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) sig.ret.toRTy)
-    (resolveEnv : PredEnvResolver)
-    (depEnv : SemEnv (fun _ => Unit) impTys)
-    (f : SemTy (fun _ => Unit) sig.toRTy)
-    (hf : ∀ γ, evalAppEnv (sig.toRTy_eq_arrs ▸ f) γ =
-          denote (ρ := fun _ => Unit) fnBody (appendEnv γ depEnv))
-    (spanLine : Nat := 0) (spanCol : Nat := 0) :
-    (ModContractInfo.ensuresOblFor fnName paramNames ec fnBody spanLine spanCol).holdsAt resolveEnv depEnv ↔
-      ec.satisfiedAt resolveEnv depEnv f :=
-  ExportContract.ensuresObl_holdsAt_iff fnName paramNames ec fnBody resolveEnv depEnv f hf spanLine spanCol
-
-/-- Proof-carrying hook assembling `ModContractInfo.SoundPerExport body` whenever every entry in
-    `info.exportContracts` is either already satisfied (e.g., trivial) or backed by an obligation
-    in `info.localObls` tagged with the same `fnName`. -/
-theorem ModContractInfo.ensuresLinkedPerExport {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
-    {impTys : List (RTy tsPrimSig)}
-    (info : ModContractInfo pol surface impTys)
-    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports))
-    (hLink : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
-        (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
-        (name, ⟨sig, ec⟩) ∈ info.exportContracts →
-        ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
-          projectExportSem name surface.exports (denote (ρ := fun _ => Unit) body depEnv) =
-            some ⟨.fn sig, f⟩ →
-          ec.satisfiedAt resolveEnv depEnv f ∨
-          (∃ mobl ∈ info.localObls, mobl.fnName = name ∧
-            (mobl.holdsAt resolveEnv depEnv → ec.satisfiedAt resolveEnv depEnv f))) :
-    info.SoundPerExport body := by
-  intro resolveEnv depEnv name sig ec hMem hForName f hProj
-  rcases hLink resolveEnv depEnv name sig ec hMem f hProj with hSat | ⟨mobl, hmMem, hName, hImp⟩
-  · exact hSat
-  · exact hImp (hForName mobl hmMem hName)
-
-/-- Proof-carrying hook assembling `ModContractInfo.SoundFor body` whenever every entry in
-    `info.exportContracts` is either already satisfied (e.g., trivial) or backed by an obligation
-    in `info.localObls`. -/
-theorem ModContractInfo.ensuresLinked {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
-    {impTys : List (RTy tsPrimSig)}
-    (info : ModContractInfo pol surface impTys)
-    (body : Term tsPrimSig pol surface.modName impTys (exportsToRTy surface.exports))
-    (hLink : ∀ (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
-        (name : String) (sig : FnSig) (ec : ExportContract pol surface.modName impTys sig),
-        (name, ⟨sig, ec⟩) ∈ info.exportContracts →
-        ∀ (f : SemTy (fun _ => Unit) sig.toRTy),
-          projectExportSem name surface.exports (denote (ρ := fun _ => Unit) body depEnv) =
-            some ⟨.fn sig, f⟩ →
-          ec.satisfiedAt resolveEnv depEnv f ∨
-          (∃ mobl ∈ info.localObls,
-            mobl.holdsAt resolveEnv depEnv → ec.satisfiedAt resolveEnv depEnv f)) :
-    info.SoundFor body := by
-  intro resolveEnv depEnv hAll name sig ec hMem f hProj
-  rcases hLink resolveEnv depEnv name sig ec hMem f hProj with hSat | ⟨mobl, hmMem, hImp⟩
-  · exact hSat
-  · exact hImp (hAll mobl hmMem)
 
 end SoundTs

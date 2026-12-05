@@ -132,19 +132,12 @@ end
     Except String (SemTy (fun _ => Unit) d.toRTy) :=
   decodeJsonOptBaseVal d.opt d.base j
 
-private def encodeStrEnumVal : (ls : List String) →
-    SemTy (fun _ => Unit) (strEnumToRTy ls) → String
-  | [], ()                  => ""
-  | [x], ()                 => x
-  | x :: _ :: _, .inl ()    => x
-  | _ :: x₂ :: rest, .inr r => encodeStrEnumVal (x₂ :: rest) r
-
 mutual
   def encodeJsonBaseVal : (b : BaseTy) → SemTy (fun _ => Unit) b.toRTy → Json
     | .str,  s => Json.str s
     | .big,  n => mkBigIntJson n
     | .bool, b => Json.bool b
-    | .strEnum ls, v => Json.str (encodeStrEnumVal ls v)
+    | .strEnum ls, v => Json.str (strEnumTagVal ls v)
     | .list opt b, xs => Json.arr (encodeJsonListVal opt b xs).toArray
     | .brand _ c, v => encodeJsonBaseVal c v
     | .record fs, v => Json.mkObj (encodeJsonFieldsVal fs v)

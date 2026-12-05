@@ -1280,7 +1280,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                       exact ec.ens.denote_of_isLitTrue hTriv _
                     · have hOblMem : ensObl ∈ allLocal := by simp [allLocal, hTriv]
                       have hHolds := hForName ensObl hOblMem rfl
-                      exact (ModContractInfo.ensuresOblFor_holdsAt_iff name paramNames ec fnBodyClosed
+                      exact (ExportContract.ensuresObl_holdsAt_iff name paramNames ec fnBodyClosed
                         resolveEnv depEnv (denote (ρ := fun _ => Unit) fnT (lc.evalEnv depEnv))
                         (fun γ => by
                           rw [evalAppEnv_denote_mkLams sig.params fnBodyRaw γ (lc.evalEnv depEnv)]

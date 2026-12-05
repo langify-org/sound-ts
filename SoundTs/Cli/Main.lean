@@ -43,15 +43,16 @@ private def getObjOpt (j : Json) (k : String) : Json :=
 private def getBoolOpt (j : Json) (k : String) (default : Bool := false) : Bool :=
   (j.getObjVal? k >>= Json.getBool?).toOption.getD default
 
+private def mkKernelError (fields : List (String × Json)) : Json :=
+  Json.mkObj ([
+    ("schemaVersion", toJson soundTsSchemaVersion),
+    ("kernelVersion", Json.str soundTsKernelVersion),
+    ("ok", Json.bool false)
+  ] ++ fields)
+
 private def handleRequest (input : String) : Json :=
   match Json.parse input with
-  | .error e =>
-      Json.mkObj [
-        ("schemaVersion", toJson soundTsSchemaVersion),
-        ("kernelVersion", Json.str soundTsKernelVersion),
-        ("ok", Json.bool false),
-        ("error", Json.str s!"JSON parse error: {e}")
-      ]
+  | .error e => mkKernelError [("error", Json.str s!"JSON parse error: {e}")]
   | .ok j =>
       let kind := match j.getObjVal? "kind" with
         | .ok v => (v.getStr?).toOption.getD "check"
@@ -63,31 +64,13 @@ private def handleRequest (input : String) : Json :=
         ]
       else
         match j.getObjVal? "project" with
-        | .error e =>
-            Json.mkObj [
-              ("schemaVersion", toJson soundTsSchemaVersion),
-              ("kernelVersion", Json.str soundTsKernelVersion),
-              ("ok", Json.bool false),
-              ("error", Json.str s!"Missing 'project': {e}")
-            ]
+        | .error e => mkKernelError [("error", Json.str s!"Missing 'project': {e}")]
         | .ok projJ =>
             match decodeTsProjectSnapshot projJ with
-            | .error e =>
-                Json.mkObj [
-                  ("schemaVersion", toJson soundTsSchemaVersion),
-                  ("kernelVersion", Json.str soundTsKernelVersion),
-                  ("ok", Json.bool false),
-                  ("error", Json.str s!"TsProjectSnapshot decode error: {e}")
-                ]
+            | .error e => mkKernelError [("error", Json.str s!"TsProjectSnapshot decode error: {e}")]
             | .ok snapshot =>
                 match extractProject snapshot >>= checkProject with
-                | .error diags =>
-                    Json.mkObj [
-                      ("schemaVersion", toJson soundTsSchemaVersion),
-                      ("kernelVersion", Json.str soundTsKernelVersion),
-                      ("ok", Json.bool false),
-                      ("diagnostics", toJson diags)
-                    ]
+                | .error diags => mkKernelError [("diagnostics", toJson diags)]
                 | .ok verified =>
                     match kind with
                     | "check" => toJson (buildCheckReport verified (getBoolOpt j "dumpIr" false))

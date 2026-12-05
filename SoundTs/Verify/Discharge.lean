@@ -9,10 +9,11 @@ import SoundTs.Model.Cert
   `Ts`, `Cli`, `Lean`, or `Std`):
   - `tsBaseEnum?` / `tsBaseEnum?_complete`: complete finite-domain enumerator for `tsPrimSig`
     base types (`unit ↦ some [()]`, `str | big ↦ none`).
-  - `DischargeOutcome` (`proved | refuted witness | vacuous | unknown`), `dischargeTool`,
-    `dischargeEnsures` (`ensures`: vacuity stays `.vacuous` `[E]`), and `dischargeCall`
+  - `DischargeOutcome` (`proved | refuted witness | vacuous | unknown`), `dischargeEnsures`
+    (`ensures`: vacuity stays `.vacuous`), and `dischargeCall`
     (`callRequires` & `refinement`: unreachable/dead-code sites discharge to `.proved` `[P]`)
     with exact soundness proofs over parameter-refined obligations.
+    (Composed into the unified `Residual.Tool (ProjectObl.holds p)` `frameTool` in `Verify/Arith.lean`.)
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -138,87 +139,7 @@ private theorem modObl_evalAt_of_isLitTrue {pol : BoundaryPolicy} {impTys : List
     | none => trivial
     | some δ => exact mobl.obl.check.denote_of_isLitTrue hl δ
 
-/-! ## 2. Exact `[P]` Tool (`dischargeTool`) over `LinkedModObl` -/
-
-/-- Exact `[P]` vacuity-guarded finite-domain discharge tool for `LinkedModObl`s in a
-    `VerifiedProject`, subsuming syntactic `.litBool true`, 0-arg, and finite-domain exhaustive
-    checks while refusing to launder vacuous obligations into `[P]`. -/
-def dischargeTool (p : VerifiedProject) :
-    Tool (LinkedModObl.holds (pol := p.pol)) where
-  run l :=
-    match dischargeWithEval l.mobl.obl.check l.eval with
-    | .proved    => .exact []
-    | .refuted _ => .refuted
-    | .vacuous   => .exact [l]
-    | .unknown   => .exact [l]
-  sound_exact l Δ h := by
-    cases hd : dischargeWithEval l.mobl.obl.check l.eval with
-    | proved =>
-        simp only [hd, Verdict.exact.injEq] at h
-        subst h
-        exact ⟨fun _ => dischargeWithEval_proved
-            (modObl_evalAt_of_isLitTrue l.mobl l.resolveEnv l.depEnv) hd,
-          fun _ _ hm => by cases hm⟩
-    | refuted _ => simp [hd] at h
-    | vacuous =>
-        simp only [hd, Verdict.exact.injEq] at h
-        subst h
-        exact ⟨fun hΔ => hΔ l (List.mem_cons_self ..),
-          fun hl x hx => by have : x = l := List.mem_singleton.mp hx; simpa [this] using hl⟩
-    | unknown =>
-        simp only [hd, Verdict.exact.injEq] at h
-        subst h
-        exact ⟨fun hΔ => hΔ l (List.mem_cons_self ..),
-          fun hl x hx => by have : x = l := List.mem_singleton.mp hx; simpa [this] using hl⟩
-  sound_approx l _ h := by
-    cases hd : dischargeWithEval l.mobl.obl.check l.eval <;> simp [hd] at h
-  sound_refute l h := by
-    cases hd : dischargeWithEval l.mobl.obl.check l.eval with
-    | proved | vacuous | unknown => simp [hd] at h
-    | refuted _ => exact (dischargeWithEval_refuted hd).2
-
-/-- `dischargeTool` never over-approximates (always returns `.exact Δ` or `.refuted`). -/
-theorem dischargeTool_isExact (p : VerifiedProject) :
-    (dischargeTool p).IsExact := by
-  intro l Δ h
-  dsimp [dischargeTool] at h
-  cases hd : dischargeWithEval l.mobl.obl.check l.eval <;> simp [hd] at h
-
-/-- Soundness of `[P]` discharge: returning `.exact []` proves `l.holds`. -/
-theorem dischargeTool_sound_discharged (p : VerifiedProject)
-    (l : LinkedModObl p.pol)
-    (h : (dischargeTool p).run l = .exact []) :
-    l.holds :=
-  ((dischargeTool p).sound_exact l [] h).mp (fun _ hm => by cases hm)
-
-/-- Soundness of `[P]` refutation: returning `.refuted` proves `¬ l.holds`. -/
-theorem dischargeTool_sound_refuted (p : VerifiedProject)
-    (l : LinkedModObl p.pol)
-    (h : (dischargeTool p).run l = .refuted) :
-    ¬ l.holds :=
-  (dischargeTool p).sound_refute l h
-
-/-- Running `dischargeTool` over `p.localFixedObls root` reduces the residual checklist while
-    preserving the end-to-end export-contract certificate for `root`. -/
-theorem dischargeTool_apply_contracts_cert (p : VerifiedProject) (root : Fin p.numMods)
-    {res : List (LinkedModObl p.pol)}
-    (hRun : (runAll (dischargeTool p).run (p.localFixedObls root)).residual? = some res) :
-    Cert (LinkedModObl.holds (pol := p.pol))
-         res
-         ((p.dag.impl root).contracts.allExportContractsHold
-           (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root)) :=
-  (dischargeTool p).applyCert (verifiedProject_contracts_cert p root) hRun
-
-/-- When `dischargeTool` discharges every local obligation of `root` (`runAll ... = .exact []`),
-    all export contracts of `root` hold unconditionally at `[P]`. -/
-theorem dischargeTool_all_discharged_contracts_hold (p : VerifiedProject) (root : Fin p.numMods)
-    (hRun : runAll (dischargeTool p).run (p.localFixedObls root) = .exact []) :
-    (p.dag.impl root).contracts.allExportContractsHold
-      (p.resolvePredEnv root) (p.evalDepEnv root) (p.eval root) :=
-  (dischargeTool_apply_contracts_cert p root (res := []) (by simp [hRun, Verdict.residual?])).sound
-    (fun _ h => by cases h)
-
-/-! ## 3. Unified Vacuity-Guarded `[P]` Discharge (`dischargeEnsures`, `dischargeCall`) -/
+/-! ## 2. Unified Vacuity-Guarded `[P]` Discharge (`dischargeEnsures`, `dischargeCall`) -/
 
 /-- Computable exact `[P]` discharger for a project-linked `ensures` `ModObl` in module `i`. -/
 def dischargeEnsures (p : VerifiedProject) (i : Fin p.numMods)

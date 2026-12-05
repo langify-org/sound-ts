@@ -107,18 +107,18 @@ structure ContractManifestJson where
   ensExpr : Option String := none
   deriving Repr
 
+private def optField {α : Type} [ToJson α] (k : String) : Option α → List (String × Json)
+  | some v => [(k, toJson v)]
+  | none   => []
+
 instance : ToJson ContractManifestJson where
   toJson c :=
-    let base : List (String × Json) := [
+    Json.mkObj ([
       ("fnName", toJson c.fnName),
       ("sig",    toJson c.sig),
       ("hasReq", toJson c.hasReq),
       ("hasEns", toJson c.hasEns)
-    ]
-    let withIr :=
-      (match c.reqExpr with | some r => [("reqExpr", toJson r)] | none => []) ++
-      (match c.ensExpr with | some e => [("ensExpr", toJson e)] | none => [])
-    Json.mkObj (base ++ withIr)
+    ] ++ optField "reqExpr" c.reqExpr ++ optField "ensExpr" c.ensExpr)
 
 structure EffFnManifestJson where
   fnName        : String
@@ -157,7 +157,7 @@ structure OblReportJson where
 
 instance : ToJson OblReportJson where
   toJson o :=
-    let base : List (String × Json) := [
+    Json.mkObj ([
       ("kind",           toJson o.kind),
       ("fnName",         toJson o.fnName),
       ("verdict",        toJson o.verdict),
@@ -166,14 +166,10 @@ instance : ToJson OblReportJson where
       ("trials",         toJson o.trials),
       ("valid",          toJson o.valid),
       ("span",           toJson o.span)
-    ]
-    let withCallee :=
-      (match o.calleeMod with | some m => [("calleeMod", toJson m)] | none => []) ++
-      (match o.calleeName with | some n => [("calleeName", toJson n)] | none => [])
-    let withDetails :=
-      (match o.counterexample with | some c => [("counterexample", toJson c)] | none => []) ++
-      (match o.abstractDetail with | some d => [("abstractDetail", toJson d)] | none => [])
-    Json.mkObj (base ++ withCallee ++ withDetails)
+    ] ++ optField "calleeMod" o.calleeMod
+      ++ optField "calleeName" o.calleeName
+      ++ optField "counterexample" o.counterexample
+      ++ optField "abstractDetail" o.abstractDetail)
 
 structure ContractDiagJson where
   filePath : String
@@ -288,12 +284,6 @@ private def renderWrapGateLine (dumpIr : Bool) (g : WrapGateJson) : String :=
     s!"    - [wrap] {g.ownerMod}.{g.tag}{envPart}: {g.expr}"
   else
     s!"    - [wrap] {g.ownerMod}.{g.tag} ({g.envTys.length} env binding(s))"
-
-private def dedupStrings : List String → List String
-  | []      => []
-  | x :: xs =>
-      let rest := dedupStrings xs
-      if rest.contains x then rest else x :: rest
 
 private def collectUnownedTags (p : VerifiedProject) : RTy tsPrimSig → List String
   | .int | .bool | .base _ | .tvar _ => []
@@ -456,7 +446,7 @@ def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckRepor
       collectUnownedTags p fn.retTy.toRTy ++
       (fn.capSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.resTy.toRTy) ++
       (fn.resSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.handleTy.toRTy)
-    let secretTags := dedupStrings (collectUnownedTags p cm.base.expTy ++ effSecretTags)
+    let secretTags := dedupKeepFirst (collectUnownedTags p cm.base.expTy ++ effSecretTags)
     let effJsons : List EffFnManifestJson := cm.effFns.map fun fn => {
       fnName        := fn.fnName
       isBoundary    := fn.isBoundary
@@ -504,8 +494,8 @@ def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckRepor
           | .val _ => "[value] "
         (n, tag ++ s.pretty)
       exportKinds     := pureExportKinds ++ effExportKinds
-      shapes          := dedupStrings sm.exportedShapes
-      exportedSecrets := dedupStrings sm.exportedSecrets
+      shapes          := dedupKeepFirst sm.exportedShapes
+      exportedSecrets := dedupKeepFirst sm.exportedSecrets
       brands          := brandJsons
       secrets         := secretTags
       wrapGates       := gates

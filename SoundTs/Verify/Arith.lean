@@ -1,46 +1,28 @@
 import Residual.Bridge.SymArith
 import SoundTs.Model.Cert
 import SoundTs.Verify.Discharge
+import SoundTs.Verify.Witness
 
 /-!
   SoundTs/Verify/Arith.lean
   ==========================
   Layer 2 trusted certified modular Assume–Guarantee linear-arithmetic & string-equality prover
-  adapter over `Residual.Bridge.SymArith`, `SoundTs.Model.Cert`, and `SoundTs.Verify.Discharge`
-  (imports ONLY those three modules — ZERO `Frontend`, `Ts`, `Cli`, `Lean`, or `Std`):
+  and unified `Residual.Tool` (`frameTool`, `verifiedPipelineTool`) over `ProjectObl p`
+  (imports ONLY `Residual.Bridge.SymArith`, `SoundTs.Model.Cert`, `SoundTs.Verify.Discharge`,
+  and `SoundTs.Verify.Witness` — ZERO `Frontend`, `Ts`, `Cli`, `Lean`, or `Std`):
 
-  1. `tsSymPrimSig : SymPrimSig tsPrimSig` with Kripke `AgreesBelow` soundness laws:
-     - exact `LinExpr` linear arithmetic (`+`, `-`, unary `-`, constant-scaled `*`, `=`, `<`, `<=`)
-       with sound uninterpreted fresh variables for nonlinear `x * y`;
-     - exact `SymStr` string equality (`===`) with constant-folding and empty-string identity
-       for string concatenation (`++`), and sound uninterpreted fresh variables otherwise;
-     - singleton `Unit` base domain and total `symFreshVal_dataTy_isSome` / `symFreshDataVal`.
-  2. `ProjectSymTable` with per-prefix guards (`guardsBefore`) and topologically-guarded
-     `resolveSymPredEnv` / `resolveSymCalleeDepEnv` (module `i` strictly reads ONLY entries `< i`).
+  1. `tsSymPrimSig : SymPrimSig tsPrimSig` with Kripke `AgreesBelow` soundness laws.
+  2. Canonical prefix `ProjectSymTable p := SymDAGTable tsSymPrimSig (fun _ => Unit) p.numMods`
+     and topologically-guarded `resolveSymPredEnv` / `resolveSymCalleeDepEnv`.
   3. Structural `RefParams` / `RefOf` / `RefBaseTy` / `RefFields` / `RefVariants` symbolic
-     assumption encoder (`symValidPredRefs`, `symValidBase`, `symValidFields`, `symValidVariants`,
-     `symValidOf`, `symValidParams`) with general Kripke soundness proofs.
-  4. **Selective Symbolic Contract Cut** (`cutSymFn`, `abstractExports`, `buildSelectiveSymTable`,
-     `buildModularSymTable`):
-     parameterizes export abstraction by `allowCut : String → Bool`, replacing ONLY trusted
-     upstream exported functions (`trusted j name = true`, `!ec.ens.isLitTrue`, `!sig.ret.hasList`)
-     with an uninterpreted fresh symbolic return constrained solely by `(paramRefs ∧ req) → ens`,
-     while leaving untrusted (`[T]` / `[E]` / refuted) exports uncut (zero contract assumption!).
-     Proves `buildSelectiveSymTable_sound_general` & `buildModularSymTable_sound_general` for ANY
-     contract-conforming `SelectiveModularProjectEnv` / `ModularProjectEnv`.
-  5. Top-level computable modular dischargers & Assume–Guarantee / Per-Claim Frame theorems backed
-     directly by upstream `Residual.symCheckGuardedBool` and `Residual.symCheckPath`:
-     - `arithDischargeEnsuresWithTable` / `arithDischargeEnsures`
-       (`arithDischargeEnsures_selective_general`, `arithDischargeEnsures_selective_sound`,
-        `arithDischargeEnsures_modular_general`, `arithDischargeEnsures_modular_sound`),
-     - Vacuity-guarded `arithCertifyEnsuresWithTable` / `arithCertifyEnsures`
-       (`arithCertifyEnsuresWithTable_selective_proved`, `arithCertifyEnsures_modular_proved`),
-     - `arithDischargeCallWithTable` / `arithDischargeCall`
-       (`arithDischargeCall_selective_general`, `arithDischargeCall_selective_sound`,
-        `arithDischargeCall_modular_general`, `arithDischargeCall_modular_sound`),
-     - Machine-checked per-claim selective frame DAG composition (`arithSelective_contracts_hold`,
-       `arithSelective_call_sound`, `arithSelectivePrefix_contracts_hold`,
-       `arithSelectivePrefix_call_sound`) and whole-project `arithAllTransitive_contracts_hold`.
+     assumption encoder factored via Kripke conjunction `symAndThen`.
+  4. **Selective Symbolic Contract Cut** (`cutSymFn`, `abstractExports`, `buildSelectiveSymTableStep`,
+     `buildSelectiveSymTablePrefix`) cutting ONLY certified `[P]` upstream exports.
+  5. **Unified `Residual.Tool (ProjectObl.holds p)` (`frameTool`, `verifiedPipelineTool`)**:
+     computes the non-circular DAG prefix selective frame in one O(n) pass, subsumes exact
+     finite-domain `Discharge` + symbolic `Arith` across BOTH `ensures` and `CallObl`, composes
+     with `projectWitnessTool` via `Residual.Tool.comp`, and discharges `verifiedProject_all_project_cert`
+     / `verifiedProject_transitive_contracts_cert` through `Tool.applyCert` and `GradedCert`.
 
   Strictly total, computable, machine-checked, and standard-kernel-only.
 -/
@@ -456,11 +438,6 @@ theorem symFreshVal_dataTy_isSome (d : DataTy) (hNoList : d.hasList = false) (n 
     ∃ sv n', symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n = some (sv, n') :=
   symFreshVal_optRTy_isSome (symFreshVal_baseTy_isSome d.base hNoList) d.opt n
 
-/-- Optional fresh symbolic value allocator for any `DataTy` (returns `none` on list types). -/
-def symFreshDataVal? (d : DataTy) (n : Nat) :
-    Option (SymVal tsSymPrimSig (fun _ => Unit) d.toRTy × Nat) :=
-  symFreshVal tsSymPrimSig (fun _ => Unit) d.toRTy n
-
 /-- Total computable fresh symbolic value allocator for any list-free `DataTy`. -/
 def symFreshDataVal (d : DataTy) (hNoList : d.hasList = false) (n : Nat) :
     SymVal tsSymPrimSig (fun _ => Unit) d.toRTy × Nat :=
@@ -482,20 +459,11 @@ theorem symFreshDataVal_eq (d : DataTy) (hNoList : d.hasList = false) (n : Nat) 
 
 /-! ## 2. Project Symbolic Table (`ProjectSymTable`) & Topologically-Guarded Resolvers -/
 
-/-- Memoized modular symbolic evaluation table across all modules in a `VerifiedProject`.
-    - `exports[j]` holds module `j`'s symbolic export record (with contracted functions cut).
-    - `guardsBefore[i]` records ONLY the table guards accumulated strictly BEFORE module `i`
-      (modules `0 .. i - 1`), ensuring verifying module `i` never depends on modules `≥ i`. -/
-structure ProjectSymTable (p : VerifiedProject) where
-  exports      : Array (Option (SymExport tsSymPrimSig (fun _ => Unit)))
-  guards       : List SymBool
-  nextId       : Nat
-  guardsBefore : Array (List SymBool)
-
-/-- Table guards accumulated strictly before module `i` (modules `0 .. i - 1`). -/
-def ProjectSymTable.guardsFor {p : VerifiedProject} (tbl : ProjectSymTable p) (i : Fin p.numMods) :
-    List SymBool :=
-  tbl.guardsBefore.getD i.val tbl.guards
+/-- Prefix modular symbolic evaluation table for `p`, reusing upstream `Residual.SymDAGTable`
+    directly: when verifying module `i`, the prefix table built from modules `0 .. i - 1` holds
+    strictly upstream exports and guards (`tbl.guards`). -/
+abbrev ProjectSymTable (p : VerifiedProject) :=
+  SymDAGTable tsSymPrimSig (fun _ => Unit) p.numMods
 
 private def buildDepSymEnvFromExports {n : Nat}
     (exports : Array (Option (SymExport tsSymPrimSig (fun _ => Unit)))) :
@@ -614,6 +582,55 @@ private theorem symValidPredRef_sound {p : VerifiedProject} {tbl : ProjectSymTab
     rw [hPredRes]
     exact hr' e'' hA
 
+/-- Kripke-sound monadic conjunction of two symbolic Boolean constraint builders. -/
+private def symAndThen
+    (m1 : Option (SymBool × List SymBool × Nat))
+    (m2 : Nat → Option (SymBool × List SymBool × Nat)) :
+    Option (SymBool × List SymBool × Nat) :=
+  m1.bind fun (g1, cs1, n1) =>
+    (m2 n1).map fun (g2, cs2, n2) =>
+      (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+
+private theorem symAndThen_sound
+    {n : Nat} {env : SymValEnv} {b1 b2 : Bool}
+    {m1 : Option (SymBool × List SymBool × Nat)}
+    {m2 : Nat → Option (SymBool × List SymBool × Nat)}
+    {g : SymBool} {cs : List SymBool} {n' : Nat}
+    (h1 : ∀ g1 cs1 n1, m1 = some (g1, cs1, n1) →
+      n ≤ n1 ∧ ∃ env1, AgreesBelow n env env1 ∧
+        (∀ c ∈ cs1, StableTrue n1 env1 c) ∧
+        (∀ e'', AgreesBelow n1 env1 e'' → g1.eval e'' = b1))
+    (h2 : ∀ n1 env1, n ≤ n1 → AgreesBelow n env env1 →
+      ∀ g2 cs2 n2, m2 n1 = some (g2, cs2, n2) →
+        n1 ≤ n2 ∧ ∃ env2, AgreesBelow n1 env1 env2 ∧
+          (∀ c ∈ cs2, StableTrue n2 env2 c) ∧
+          (∀ e'', AgreesBelow n2 env2 e'' → g2.eval e'' = b2))
+    (hEnc : symAndThen m1 m2 = some (g, cs, n')) :
+    n ≤ n' ∧ ∃ env', AgreesBelow n env env' ∧
+      (∀ c ∈ cs, StableTrue n' env' c) ∧
+      (∀ e'', AgreesBelow n' env' e'' → g.eval e'' = (b1 && b2)) := by
+  dsimp [symAndThen] at hEnc
+  cases hm1 : m1 with
+  | none => simp [hm1] at hEnc
+  | some r1 =>
+    rcases r1 with ⟨g1, cs1, n1⟩
+    simp only [hm1, Option.bind_some] at hEnc
+    cases hm2 : m2 n1 with
+    | none => simp [hm2] at hEnc
+    | some r2 =>
+      rcases r2 with ⟨g2, cs2, n2⟩
+      simp only [hm2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
+      rcases hEnc with ⟨rfl, rfl, rfl⟩
+      rcases h1 g1 cs1 n1 hm1 with ⟨hn1, env1, hAg1, hcs1, hg1⟩
+      rcases h2 n1 env1 hn1 hAg1 g2 cs2 n2 hm2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
+      refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
+      · intro c hc
+        rcases List.mem_append.mp hc with hc1 | hc2
+        · exact (hcs1 c hc1).mono hn2 hAg2
+        · exact hcs2 c hc2
+      · simp only [SymBool.eval_mkAnd]
+        rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
+
 /-- Symbolic conjunction of a list of owner-pinned `PredRef`s. -/
 def symValidPredRefs {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : Fin p.numMods)
     {carrier : RTy tsPrimSig} :
@@ -621,9 +638,7 @@ def symValidPredRefs {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : 
     Option (SymBool × List SymBool × Nat)
   | [], _, n => some (.const true, [], n)
   | pr :: rest, sv, n =>
-      (symValidPredRef tbl selfIdx pr sv n).bind fun (g1, cs1, n1) =>
-        (symValidPredRefs tbl selfIdx rest sv n1).map fun (g2, cs2, n2) =>
-          (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+      symAndThen (symValidPredRef tbl selfIdx pr sv n) (symValidPredRefs tbl selfIdx rest sv)
 
 private theorem symValidPredRefs_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
     {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
@@ -646,32 +661,12 @@ private theorem symValidPredRefs_sound {p : VerifiedProject} {tbl : ProjectSymTa
   | [], _, _, n, env, _, _, _, _, _, _, hEnc => by
       cases hEnc
       exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
-  | pr :: rest, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
-      dsimp [symValidPredRefs] at hEnc
-      cases h1 : symValidPredRef tbl selfIdx pr sv n with
-      | none => simp [h1] at hEnc
-      | some r1 =>
-        rcases r1 with ⟨g1, cs1, n1⟩
-        simp only [h1, Option.bind_some] at hEnc
-        cases h2 : symValidPredRefs tbl selfIdx rest sv n1 with
-        | none => simp [h2] at hEnc
-        | some r2 =>
-          rcases r2 with ⟨g2, cs2, n2⟩
-          simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-          rcases hEnc with ⟨rfl, rfl, rfl⟩
-          rcases symValidPredRef_sound hPred pr sv v n env hle hAg0 hsv h1 with
-            ⟨hn1, env1, hAg1, hcs1, hg1⟩
-          rcases symValidPredRefs_sound hPred rest sv v n1 env1
-            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-            (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-          refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-          · intro c hc
-            rcases List.mem_append.mp hc with hc1 | hc2
-            · exact (hcs1 c hc1).mono hn2 hAg2
-            · exact hcs2 c hc2
-          · simp only [SymBool.eval_mkAnd, PredRef.allValidAt, List.all_cons]
-            rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
-            rfl
+  | pr :: rest, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc =>
+      symAndThen_sound
+        (fun _ _ _ h1 => symValidPredRef_sound hPred pr sv v n env hle hAg0 hsv h1)
+        (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred rest sv v n1 env1
+          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+        hEnc
 
 /-- Branch-aware symbolic validator over `SymSum`, guarding each branch's auxiliary constraints
     with `guardConstraints` so untaken branches remain Kripke-sound. -/
@@ -812,14 +807,11 @@ def symValidOptWith {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : F
       SymVal tsSymPrimSig (fun _ => Unit) (optRTy opt b.toRTy) → Nat →
       Option (SymBool × List SymBool × Nat)
   | false, _, checkBase, optRefs, sv, n =>
-      (checkBase sv n).bind fun (g1, cs1, n1) =>
-        (symValidPredRefs tbl selfIdx optRefs sv n1).map fun (g2, cs2, n2) =>
-          (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+      symAndThen (checkBase sv n) (symValidPredRefs tbl selfIdx optRefs sv)
   | true, b, checkBase, optRefs, sv, n =>
-      (symValidSum (a := b.toRTy) (b := .bool)
-        checkBase (fun _ k => some (.const true, [], k)) sv n).bind fun (g1, cs1, n1) =>
-        (symValidPredRefs tbl selfIdx optRefs sv n1).map fun (g2, cs2, n2) =>
-          (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+      symAndThen
+        (symValidSum (a := b.toRTy) (b := .bool) checkBase (fun _ k => some (.const true, [], k)) sv n)
+        (symValidPredRefs tbl selfIdx optRefs sv)
 
 private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
     {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
@@ -852,64 +844,27 @@ private theorem symValidOptWith_sound {p : VerifiedProject} {tbl : ProjectSymTab
         g.eval env'' = validOptWith resolveEnv opt semCheck optRefs v) := by
   cases opt with
   | false =>
-    dsimp [symValidOptWith] at hEnc
-    cases h1 : symCheck sv n with
-    | none => simp [h1] at hEnc
-    | some r1 =>
-      rcases r1 with ⟨g1, cs1, n1⟩
-      simp only [h1, Option.bind_some] at hEnc
-      cases h2 : symValidPredRefs tbl selfIdx optRefs sv n1 with
-      | none => simp [h2] at hEnc
-      | some r2 =>
-        rcases r2 with ⟨g2, cs2, n2⟩
-        simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-        rcases hEnc with ⟨rfl, rfl, rfl⟩
-        rcases hBase sv v n env hle hAg0 hsv h1 with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-        rcases symValidPredRefs_sound hPred optRefs sv v n1 env1
-          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-          (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-        refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-        · intro c hc
-          rcases List.mem_append.mp hc with hc1 | hc2
-          · exact (hcs1 c hc1).mono hn2 hAg2
-          · exact hcs2 c hc2
-        · simp only [SymBool.eval_mkAnd, validOptWith]
-          rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
+      exact symAndThen_sound
+        (fun _ _ _ h1 => hBase sv v n env hle hAg0 hsv h1)
+        (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred optRefs sv v n1 env1
+          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+        hEnc
   | true =>
-    dsimp [symValidOptWith] at hEnc
-    cases h1 : symValidSum (a := b.toRTy) (b := .bool)
-        symCheck (fun _ k => some (.const true, [], k)) sv n with
-    | none => simp [h1] at hEnc
-    | some r1 =>
-      rcases r1 with ⟨g1, cs1, n1⟩
-      simp only [h1, Option.bind_some] at hEnc
-      cases h2 : symValidPredRefs tbl selfIdx optRefs sv n1 with
-      | none => simp [h2] at hEnc
-      | some r2 =>
-        rcases r2 with ⟨g2, cs2, n2⟩
-        simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-        rcases hEnc with ⟨rfl, rfl, rfl⟩
-        have hSum := symValidSum_sound (tblN := tbl.nextId) (env0 := env0)
-          (gl := semCheck) (gr := fun _ => true)
-          hBase
+      rcases symAndThen_sound
+        (b1 := Sum.elim semCheck (fun _ => true) v)
+        (b2 := PredRef.allValidAt resolveEnv optRefs v)
+        (fun _ _ _ h1 => symValidSum_sound (tblN := tbl.nextId) (env0 := env0)
+          (gl := semCheck) (gr := fun _ => true) hBase
           (fun _ _ k envK _ _ _ _ _ _ hK => by
             cases hK
             exact ⟨Nat.le_refl k, envK, AgreesBelow.refl k envK, (fun _ h => nomatch h), fun _ _ => rfl⟩)
-          sv v n env hle hAg0 hsv h1
-        rcases hSum with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-        rcases symValidPredRefs_sound hPred optRefs sv v n1 env1
-          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-          (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-        refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-        · intro c hc
-          rcases List.mem_append.mp hc with hc1 | hc2
-          · exact (hcs1 c hc1).mono hn2 hAg2
-          · exact hcs2 c hc2
-        · simp only [SymBool.eval_mkAnd]
-          rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
-          cases v with
-          | inl x => rfl
-          | inr y => simp [validOptWith]
+          sv v n env hle hAg0 hsv h1)
+        (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred optRefs sv v n1 env1
+          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+        hEnc with ⟨hn', env', hAg', hcs', hg'⟩
+      refine ⟨hn', env', hAg', hcs', fun e'' hA => ?_⟩
+      rw [hg' e'' hA]
+      cases v <;> simp [validOptWith]
 
 mutual
   /-- Full structural symbolic assumption encoder for `RefBaseTy` (`.str`, `.big`, `.bool`,
@@ -924,17 +879,11 @@ mutual
     | .strEnum _, .strEnum _ refs, sv, n => symValidPredRefs tbl selfIdx refs sv n
     | .list _ _, .list _ _ _ _, _, _ => none
     | .record _, .record fs refs, sv, n =>
-        (symValidFields tbl selfIdx fs sv n).bind fun (g1, cs1, n1) =>
-          (symValidPredRefs tbl selfIdx refs sv n1).map fun (g2, cs2, n2) =>
-            (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+        symAndThen (symValidFields tbl selfIdx fs sv n) (symValidPredRefs tbl selfIdx refs sv)
     | .union _ _, .union _ vs refs, sv, n =>
-        (symValidVariants tbl selfIdx vs sv n).bind fun (g1, cs1, n1) =>
-          (symValidPredRefs tbl selfIdx refs sv n1).map fun (g2, cs2, n2) =>
-            (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+        symAndThen (symValidVariants tbl selfIdx vs sv n) (symValidPredRefs tbl selfIdx refs sv)
     | .brand _ _, .brand _ inner refs, sv, n =>
-        (symValidBase tbl selfIdx inner sv n).bind fun (g1, cs1, n1) =>
-          (symValidPredRefs tbl selfIdx refs sv n1).map fun (g2, cs2, n2) =>
-            (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+        symAndThen (symValidBase tbl selfIdx inner sv n) (symValidPredRefs tbl selfIdx refs sv)
   termination_by _ rb _ _ => sizeOf rb
 
   /-- Full structural symbolic assumption encoder for record `RefFields`. -/
@@ -944,9 +893,9 @@ mutual
         Option (SymBool × List SymBool × Nat)
     | [], .nil, (), n => some (.const true, [], n)
     | (_, opt, _) :: _, .cons _ _ hb hOpt tl, (sv, sr), n =>
-        (symValidOptWith tbl selfIdx opt (symValidBase tbl selfIdx hb) hOpt sv n).bind fun (g1, cs1, n1) =>
-          (symValidFields tbl selfIdx tl sr n1).map fun (g2, cs2, n2) =>
-            (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+        symAndThen
+          (symValidOptWith tbl selfIdx opt (symValidBase tbl selfIdx hb) hOpt sv n)
+          (symValidFields tbl selfIdx tl sr)
   termination_by _ rfs _ _ => sizeOf rfs
 
   /-- Full structural symbolic assumption encoder for discriminated-union `RefVariants`. -/
@@ -997,81 +946,27 @@ mutual
         exact symValidPredRefs_sound hPred refs sv v n env hle hAg0 hsv hEnc
     | .list _ _, .list _ _ _ _, _, _, _, _, _, _, _, _, _, _, hEnc => by
         rw [symValidBase] at hEnc; cases hEnc
-    | .record _, .record fs refs, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
+    | .record _, .record fs refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        cases h1 : symValidFields tbl selfIdx fs sv n with
-        | none => simp [h1] at hEnc
-        | some r1 =>
-          rcases r1 with ⟨g1, cs1, n1⟩
-          simp only [h1, Option.bind_some] at hEnc
-          cases h2 : symValidPredRefs tbl selfIdx refs sv n1 with
-          | none => simp [h2] at hEnc
-          | some r2 =>
-            rcases r2 with ⟨g2, cs2, n2⟩
-            simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-            rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidFields_sound hPred fs sv v n env hle hAg0 hsv h1 with
-              ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hPred refs sv v n1 env1
-              (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-              (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-            refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-            · intro c hc
-              rcases List.mem_append.mp hc with hc1 | hc2
-              · exact (hcs1 c hc1).mono hn2 hAg2
-              · exact hcs2 c hc2
-            · simp only [SymBool.eval_mkAnd, RefBaseTy.validAt]
-              rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
-    | .union _ _, .union _ vs refs, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
+        exact symAndThen_sound
+          (fun _ _ _ h1 => symValidFields_sound hPred fs sv v n env hle hAg0 hsv h1)
+          (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred refs sv v n1 env1
+            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+          hEnc
+    | .union _ _, .union _ vs refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        cases h1 : symValidVariants tbl selfIdx vs sv n with
-        | none => simp [h1] at hEnc
-        | some r1 =>
-          rcases r1 with ⟨g1, cs1, n1⟩
-          simp only [h1, Option.bind_some] at hEnc
-          cases h2 : symValidPredRefs tbl selfIdx refs sv n1 with
-          | none => simp [h2] at hEnc
-          | some r2 =>
-            rcases r2 with ⟨g2, cs2, n2⟩
-            simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-            rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidVariants_sound hPred vs sv v n env hle hAg0 hsv h1 with
-              ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hPred refs sv v n1 env1
-              (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-              (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-            refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-            · intro c hc
-              rcases List.mem_append.mp hc with hc1 | hc2
-              · exact (hcs1 c hc1).mono hn2 hAg2
-              · exact hcs2 c hc2
-            · simp only [SymBool.eval_mkAnd, RefBaseTy.validAt]
-              rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
-    | .brand _ _, .brand _ inner refs, sv, v, n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
+        exact symAndThen_sound
+          (fun _ _ _ h1 => symValidVariants_sound hPred vs sv v n env hle hAg0 hsv h1)
+          (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred refs sv v n1 env1
+            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+          hEnc
+    | .brand _ _, .brand _ inner refs, sv, v, n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidBase] at hEnc
-        cases h1 : symValidBase tbl selfIdx inner sv n with
-        | none => simp [h1] at hEnc
-        | some r1 =>
-          rcases r1 with ⟨g1, cs1, n1⟩
-          simp only [h1, Option.bind_some] at hEnc
-          cases h2 : symValidPredRefs tbl selfIdx refs sv n1 with
-          | none => simp [h2] at hEnc
-          | some r2 =>
-            rcases r2 with ⟨g2, cs2, n2⟩
-            simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-            rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidBase_sound hPred inner sv v n env hle hAg0 hsv h1 with
-              ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidPredRefs_sound hPred refs sv v n1 env1
-              (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-              (SymVal.Rel.mono hn1 hAg1 hsv) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-            refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-            · intro c hc
-              rcases List.mem_append.mp hc with hc1 | hc2
-              · exact (hcs1 c hc1).mono hn2 hAg2
-              · exact hcs2 c hc2
-            · simp only [SymBool.eval_mkAnd, RefBaseTy.validAt]
-              rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
+        exact symAndThen_sound
+          (fun _ _ _ h1 => symValidBase_sound hPred inner sv v n env hle hAg0 hsv h1)
+          (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidPredRefs_sound hPred refs sv v n1 env1
+            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv) h2)
+          hEnc
   termination_by _ rb _ _ _ _ _ _ _ _ _ _ _ => sizeOf rb
 
   private theorem symValidFields_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
@@ -1096,32 +991,15 @@ mutual
         rw [symValidFields] at hEnc
         cases hEnc
         exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
-    | (_, opt, _) :: _, .cons _ _ hb hOpt tl, (sv, sr), (v, r), n, env, hle, hAg0, hsv, g, cs, n', hEnc => by
+    | (_, opt, _) :: _, .cons _ _ hb hOpt tl, (sv, sr), (v, r), n, env, hle, hAg0, hsv, _, _, _, hEnc => by
         rw [symValidFields] at hEnc
-        cases h1 : symValidOptWith tbl selfIdx opt (symValidBase tbl selfIdx hb) hOpt sv n with
-        | none => simp [h1] at hEnc
-        | some r1 =>
-          rcases r1 with ⟨g1, cs1, n1⟩
-          simp only [h1, Option.bind_some] at hEnc
-          cases h2 : symValidFields tbl selfIdx tl sr n1 with
-          | none => simp [h2] at hEnc
-          | some r2 =>
-            rcases r2 with ⟨g2, cs2, n2⟩
-            simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-            rcases hEnc with ⟨rfl, rfl, rfl⟩
-            rcases symValidOptWith_sound hPred opt
-              (fun sa x k envK hk hAgK hR => symValidBase_sound hPred hb sa x k envK hk hAgK hR)
-              hOpt sv v n env hle hAg0 hsv.1 h1 with ⟨hn1, env1, hAg1, hcs1, hg1⟩
-            rcases symValidFields_sound hPred tl sr r n1 env1
-              (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-              (SymVal.Rel.mono hn1 hAg1 hsv.2) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-            refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-            · intro c hc
-              rcases List.mem_append.mp hc with hc1 | hc2
-              · exact (hcs1 c hc1).mono hn2 hAg2
-              · exact hcs2 c hc2
-            · simp only [SymBool.eval_mkAnd, RefFields.validAt]
-              rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
+        exact symAndThen_sound
+          (fun _ _ _ h1 => symValidOptWith_sound hPred opt
+            (fun sa x k envK hk hAgK hR => symValidBase_sound hPred hb sa x k envK hk hAgK hR)
+            hOpt sv v n env hle hAg0 hsv.1 h1)
+          (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidFields_sound hPred tl sr r n1 env1
+            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymVal.Rel.mono hn1 hAg1 hsv.2) h2)
+          hEnc
   termination_by _ rfs _ _ _ _ _ _ _ _ _ _ _ => sizeOf rfs
 
   private theorem symValidVariants_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
@@ -1199,9 +1077,7 @@ def symValidParams {p : VerifiedProject} (tbl : ProjectSymTable p) (selfIdx : Fi
       Option (SymBool × List SymBool × Nat)
   | [], .nil, (), n => some (.const true, [], n)
   | _ :: _, .cons h tl, (sv, sγ), n =>
-      (symValidOf tbl selfIdx h sv n).bind fun (g1, cs1, n1) =>
-        (symValidParams tbl selfIdx tl sγ n1).map fun (g2, cs2, n2) =>
-          (SymBool.mkAnd g1 g2, cs1 ++ cs2, n2)
+      symAndThen (symValidOf tbl selfIdx h sv n) (symValidParams tbl selfIdx tl sγ)
 
 private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSymTable p}
     {resolveEnv : PredEnvResolver} {env0 : SymValEnv} {selfIdx : Fin p.numMods}
@@ -1224,31 +1100,13 @@ private theorem symValidParams_eval_sound {p : VerifiedProject} {tbl : ProjectSy
   | [], .nil, (), (), n, env, _, _, _, _, _, _, hEnc => by
       cases hEnc
       exact ⟨Nat.le_refl n, env, AgreesBelow.refl n env, (fun _ h => nomatch h), fun _ _ => rfl⟩
-  | _ :: _, .cons h tl, (sv, sγ), (v, γ), n, env, hle, hAg0, hR, g, cs, n', hEnc => by
+  | _ :: _, .cons h tl, (sv, sγ), (v, γ), n, env, hle, hAg0, hR, _, _, _, hEnc => by
       rw [symValidParams] at hEnc
-      cases h1 : symValidOf tbl selfIdx h sv n with
-      | none => simp [h1] at hEnc
-      | some r1 =>
-        rcases r1 with ⟨g1, cs1, n1⟩
-        simp only [h1, Option.bind_some] at hEnc
-        cases h2 : symValidParams tbl selfIdx tl sγ n1 with
-        | none => simp [h2] at hEnc
-        | some r2 =>
-          rcases r2 with ⟨g2, cs2, n2⟩
-          simp only [h2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hEnc
-          rcases hEnc with ⟨rfl, rfl, rfl⟩
-          rcases symValidOf_sound hPred h sv v n env hle hAg0 hR.1 h1 with
-            ⟨hn1, env1, hAg1, hcs1, hg1⟩
-          rcases symValidParams_eval_sound hPred tl sγ γ n1 env1
-            (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle))
-            (SymEnv.Rel.mono hn1 hAg1 hR.2) h2 with ⟨hn2, env2, hAg2, hcs2, hg2⟩
-          refine ⟨Nat.le_trans hn1 hn2, env2, hAg1.trans (hAg2.mono hn1), ?_, fun e'' hA => ?_⟩
-          · intro c hc
-            rcases List.mem_append.mp hc with hc1 | hc2
-            · exact (hcs1 c hc1).mono hn2 hAg2
-            · exact hcs2 c hc2
-          · simp only [SymBool.eval_mkAnd, RefParams.allValidAt]
-            rw [hg1 e'' (hAg2.trans (hA.mono hn2)), hg2 e'' hA]
+      exact symAndThen_sound
+        (fun _ _ _ h1 => symValidOf_sound hPred h sv v n env hle hAg0 hR.1 h1)
+        (fun n1 env1 hn1 hAg1 _ _ _ h2 => symValidParams_eval_sound hPred tl sγ γ n1 env1
+          (Nat.le_trans hle hn1) (hAg0.trans (hAg1.mono hle)) (SymEnv.Rel.mono hn1 hAg1 hR.2) h2)
+        hEnc
 
 /-- Soundness of `symValidParams`: whenever `paramRefs.allValidAt resolveEnv paramEnv = true`
     and `SymEnv.Rel n env paramSymEnv paramEnv`, the returned `(refGuard, refCs, n')` yields an
@@ -1527,45 +1385,42 @@ def abstractExports {p : VerifiedProject} (tbl_j : ProjectSymTable p) (j : Fin p
     exports stay concrete/uncut and add zero contract guards. -/
 def buildSelectiveSymTableStep (p : VerifiedProject) (allowCut : String → Bool) (j : Fin p.numMods)
     (tbl : ProjectSymTable p) : ProjectSymTable p :=
-  let guardsBefore' := tbl.guardsBefore.push tbl.guards
   match tbl.depSymEnv j with
   | none =>
-      { exports      := tbl.exports.push none
-        guards       := tbl.guards
-        nextId       := tbl.nextId
-        guardsBefore := guardsBefore' }
+      { exports := tbl.exports.push none
+        guards  := tbl.guards
+        nextId  := tbl.nextId }
   | some depSymEnv =>
       let (svBody, csBody, nBodyRaw) := symDenote tsSymPrimSig (p.dag.impl j).base.body depSymEnv tbl.nextId
       let nBody := max tbl.nextId nBodyRaw
       let (svAbs, csCut, nAbsRaw) := abstractExports tbl j depSymEnv
         (p.dag.impl j).contracts.exportContracts allowCut [] (p.dag.impl j).surface.exports svBody nBody
       let nAbs := max nBody nAbsRaw
-      { exports      := tbl.exports.push (some ⟨exportsToRTy (p.dag.impl j).surface.exports, svAbs⟩)
-        guards       := csCut ++ csBody ++ tbl.guards
-        nextId       := nAbs
-        guardsBefore := guardsBefore' }
+      { exports := tbl.exports.push (some ⟨exportsToRTy (p.dag.impl j).surface.exports, svAbs⟩)
+        guards  := csCut ++ csBody ++ tbl.guards
+        nextId  := nAbs }
 
-/-- Build the selective prefix symbolic table covering strictly modules `0 .. k - 1`. -/
+/-- Canonical prefix selective symbolic table covering strictly modules `0 .. k - 1`. -/
 def buildSelectiveSymTablePrefix (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) :
     (k : Nat) → k ≤ p.numMods → ProjectSymTable p
-  | 0, _      => ⟨#[], [], 0, #[]⟩
+  | 0, _      => ⟨#[], [], 0⟩
   | k + 1, hk => buildSelectiveSymTableStep p (trusted ⟨k, hk⟩) ⟨k, hk⟩
       (buildSelectiveSymTablePrefix p trusted k (Nat.le_of_succ_le hk))
 
-/-- Build the selective modular Assume–Guarantee project symbolic table ONCE in O(n) over `p.dag`,
-    cutting ONLY upstream exported functions `(j, name)` with `trusted j name = true` (and a
-    non-trivial list-free `!ec.ens.isLitTrue` contract). All untrusted exports remain uncut! -/
-def buildSelectiveSymTable (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool) : ProjectSymTable p :=
-  buildSelectiveSymTablePrefix p trusted p.numMods (Nat.le_refl p.numMods)
+private theorem buildSelectiveSymTablePrefix_congr (p : VerifiedProject)
+    (t₁ t₂ : (j : Fin p.numMods) → String → Bool) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods),
+      (∀ j : Fin p.numMods, j.val < k → t₁ j = t₂ j) →
+      buildSelectiveSymTablePrefix p t₁ k hk = buildSelectiveSymTablePrefix p t₂ k hk
+  | 0, _, _ => rfl
+  | k + 1, hk, hEq => by
+      dsimp [buildSelectiveSymTablePrefix]
+      rw [hEq ⟨k, hk⟩ (Nat.lt_succ_self k),
+        buildSelectiveSymTablePrefix_congr p t₁ t₂ k (Nat.le_of_succ_le hk)
+          (fun j hj => hEq j (Nat.lt_succ_of_lt hj))]
 
-/-- Build the modular Assume–Guarantee project symbolic table ONCE in O(n) over `p.dag`,
-    cutting every upstream exported function with a non-trivial `!ec.ens.isLitTrue` contract. -/
-def buildModularSymTable (p : VerifiedProject) : ProjectSymTable p :=
-  buildSelectiveSymTable p (fun _ _ => true)
-
-/-! ### Selective & Modular Assume–Guarantee Semantics & Soundness -/
+/-! ### Selective Assume–Guarantee Semantics & Prefix Table Soundness -/
 
 /-- Trusted upstream exports strictly before `k` satisfy their contracts on `p.eval`:
     ONLY exports `(j, name)` with `j.val < k` AND `trusted j name = true` are assumed to satisfy
@@ -1575,17 +1430,6 @@ def SelectiveUpstreamContractsHold (p : VerifiedProject)
   ∀ (j : Fin p.numMods), j.val < k →
     (p.dag.impl j).contracts.selectiveExportContractsHold (trusted j)
       (p.resolvePredEnv j) (p.evalDepEnv j) (p.eval j)
-
-/-- All upstream modules strictly before `k` satisfy their export contracts on `p.eval`. -/
-def UpstreamContractsHold (p : VerifiedProject) (k : Nat) : Prop :=
-  ∀ (j : Fin p.numMods), j.val < k →
-    (p.dag.impl j).contracts.allExportContractsHold
-      (p.resolvePredEnv j) (p.evalDepEnv j) (p.eval j)
-
-private theorem selectiveUpstreamContractsHold_of_all {p : VerifiedProject} {k : Nat}
-    (hUp : UpstreamContractsHold p k) :
-    SelectiveUpstreamContractsHold p (fun _ _ => true) k :=
-  fun j hj name sig ec _ hMem f hProj => hUp j hj name sig ec hMem f hProj
 
 private theorem buildSemEnv_isSome_of_same_types :
     ∀ (impTys : List (RTy tsPrimSig))
@@ -1760,13 +1604,6 @@ def SelectiveExportsConform {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy
        | none    => v = rv) ∧
       SelectiveExportsConform contracts allowCut resolveEnv depEnv (name :: seen) rest vr rvr
 
-/-- Whole-module component-wise conformance (`allowCut := fun _ => true`). -/
-abbrev ExportsConformAt {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
-    (contracts : List (String × Σ sig : FnSig, ExportContract pol m impTys sig))
-    (resolveEnv : PredEnvResolver) (depEnv : SemEnv (fun _ => Unit) impTys)
-    (seen : List String) :=
-  SelectiveExportsConform contracts (fun _ => true) resolveEnv depEnv seen
-
 /-- General selective Assume–Guarantee project environment up to index `k`: an arbitrary family of
     module export values agreeing with each module body on ALL untrusted (`trusted j name = false`)
     and uncontracted exports, and satisfying `ExportContract.satisfiedAt` ONLY for trusted
@@ -1780,10 +1617,6 @@ structure SelectiveModularProjectEnv (p : VerifiedProject)
       (p.dag.impl j).surface.exports
       (modVal j)
       (denote (ρ := fun _ => Unit) (p.dag.impl j).base.body (depEnvOf p modVal j))
-
-/-- Whole-module Assume–Guarantee project environment (`trusted := fun _ _ => true`). -/
-abbrev ModularProjectEnv (p : VerifiedProject) (k : Nat) :=
-  SelectiveModularProjectEnv p (fun _ _ => true) k
 
 def SelectiveModularProjectEnv.depEnv {p : VerifiedProject}
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
@@ -1810,23 +1643,6 @@ def SelectiveModularProjectEnv.callOblHolds {p : VerifiedProject}
   ∃ calleeDepEnv,
     M.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
     cobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) calleeDepEnv
-
-abbrev ModularProjectEnv.depEnv {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
-    (i : Fin p.numMods) : SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
-  SelectiveModularProjectEnv.depEnv M i
-
-abbrev ModularProjectEnv.resolvePredEnv {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
-    (selfIdx : Fin p.numMods) : PredEnvResolver :=
-  SelectiveModularProjectEnv.resolvePredEnv M selfIdx
-
-abbrev ModularProjectEnv.resolveCalleeDepEnv? {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
-    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
-    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
-  SelectiveModularProjectEnv.resolveCalleeDepEnv? M i cobl
-
-abbrev ModularProjectEnv.callOblHolds {p : VerifiedProject} {k : Nat} (M : ModularProjectEnv p k)
-    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) : Prop :=
-  SelectiveModularProjectEnv.callOblHolds M i cobl
 
 private theorem selectiveExportsConform_of_selectiveContracts {pol : BoundaryPolicy} {m : Mod}
     {impTys : List (RTy tsPrimSig)}
@@ -1898,11 +1714,6 @@ def SelectiveModularProjectEnv.ofReal (p : VerifiedProject)
       (p.dag.impl j).contracts.exportContracts (trusted j) (p.resolvePredEnv j) (p.evalDepEnv j)
       [] (p.dag.impl j).surface.exports (p.eval j)
       (fun name sig ec hAllow _ hMem f hProj => hUp j hj name sig ec hAllow hMem f hProj)
-
-/-- Concrete `p.eval` forms a valid `ModularProjectEnv p k` whenever `UpstreamContractsHold p k`. -/
-def ModularProjectEnv.ofReal (p : VerifiedProject) (k : Nat) (hUp : UpstreamContractsHold p k) :
-    ModularProjectEnv p k :=
-  SelectiveModularProjectEnv.ofReal p (fun _ _ => true) k (selectiveUpstreamContractsHold_of_all hUp)
 
 private theorem abstractExports_sound {p : VerifiedProject} {tbl_j : ProjectSymTable p} {j : Fin p.numMods}
     {resolveEnv_j : PredEnvResolver} {depEnv_j : SemEnv (fun _ => Unit) (p.dag.impl j).impTys}
@@ -2155,113 +1966,22 @@ private theorem resolveSymCalleeDepEnv_sound_of_bound (p : VerifiedProject)
       · simp [hImp] at hRes
     · simp [hLt] at hRes
 
-private theorem buildSelectiveSymTableStep_sizes (p : VerifiedProject) (allowCut : String → Bool)
+private theorem buildSelectiveSymTableStep_exports_size (p : VerifiedProject) (allowCut : String → Bool)
     (j : Fin p.numMods) (tbl : ProjectSymTable p) :
-    (buildSelectiveSymTableStep p allowCut j tbl).exports.size = tbl.exports.size + 1 ∧
-    (buildSelectiveSymTableStep p allowCut j tbl).guardsBefore.size = tbl.guardsBefore.size + 1 ∧
-    tbl.nextId ≤ (buildSelectiveSymTableStep p allowCut j tbl).nextId ∧
-    (∀ idx < tbl.exports.size, (buildSelectiveSymTableStep p allowCut j tbl).exports[idx]? = tbl.exports[idx]?) ∧
-    (∀ idx < tbl.guardsBefore.size, (buildSelectiveSymTableStep p allowCut j tbl).guardsBefore[idx]? = tbl.guardsBefore[idx]?) ∧
-    (buildSelectiveSymTableStep p allowCut j tbl).guardsBefore[tbl.guardsBefore.size]? = some tbl.guards := by
+    (buildSelectiveSymTableStep p allowCut j tbl).exports.size = tbl.exports.size + 1 := by
   dsimp [buildSelectiveSymTableStep]
-  cases tbl.depSymEnv j with
-  | none =>
-    refine ⟨by simp, by simp, Nat.le_refl _,
-      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
-      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
-      by simp⟩
-  | some depSymEnv =>
-    refine ⟨by simp, by simp, Nat.le_trans (Nat.le_max_left ..) (Nat.le_max_left ..),
-      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
-      fun idx hidx => by simp [Array.getElem?_push, Nat.ne_of_lt hidx],
-      by simp⟩
+  cases tbl.depSymEnv j <;> simp
 
-private theorem buildSelectiveSymTablePrefix_sizes (p : VerifiedProject)
+private theorem buildSelectiveSymTablePrefix_exports_size (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) :
     ∀ (k : Nat) (hk : k ≤ p.numMods),
-      (buildSelectiveSymTablePrefix p trusted k hk).exports.size = k ∧
-      (buildSelectiveSymTablePrefix p trusted k hk).guardsBefore.size = k
-  | 0, _ => ⟨rfl, rfl⟩
+      (buildSelectiveSymTablePrefix p trusted k hk).exports.size = k
+  | 0, _ => rfl
   | k + 1, hk => by
-      have ih := buildSelectiveSymTablePrefix_sizes p trusted k (Nat.le_of_succ_le hk)
-      have hOne := buildSelectiveSymTableStep_sizes p (trusted ⟨k, hk⟩) ⟨k, hk⟩
+      have ih := buildSelectiveSymTablePrefix_exports_size p trusted k (Nat.le_of_succ_le hk)
+      have hOne := buildSelectiveSymTableStep_exports_size p (trusted ⟨k, hk⟩) ⟨k, hk⟩
         (buildSelectiveSymTablePrefix p trusted k (Nat.le_of_succ_le hk))
-      exact ⟨by simpa [buildSelectiveSymTablePrefix, ih.1] using hOne.1,
-             by simpa [buildSelectiveSymTablePrefix, ih.2] using hOne.2.1⟩
-
-private theorem buildSelectiveSymTablePrefix_mono (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool)
-    (k₁ : Nat) (hk₁ : k₁ ≤ p.numMods) :
-    ∀ (k₂ : Nat) (hk₂ : k₂ ≤ p.numMods), k₁ ≤ k₂ →
-      let t₁ := buildSelectiveSymTablePrefix p trusted k₁ hk₁
-      let t₂ := buildSelectiveSymTablePrefix p trusted k₂ hk₂
-      t₁.nextId ≤ t₂.nextId ∧
-      (∀ idx < k₁, t₂.exports[idx]? = t₁.exports[idx]?) ∧
-      (∀ idx < k₁, t₂.guardsBefore[idx]? = t₁.guardsBefore[idx]?) ∧
-      (k₁ < k₂ → t₂.guardsBefore[k₁]? = some t₁.guards)
-  | 0, hk₂, hle => by
-      have hk10 : k₁ = 0 := Nat.eq_zero_of_le_zero hle
-      subst hk10
-      exact ⟨Nat.le_refl _, fun _ h => absurd h (Nat.not_lt_zero _),
-        fun _ h => absurd h (Nat.not_lt_zero _), fun h => absurd h (Nat.not_lt_zero _)⟩
-  | k₂ + 1, hk₂, hle => by
-      by_cases hEq : k₁ = k₂ + 1
-      · subst hEq
-        exact ⟨Nat.le_refl _, fun _ _ => rfl, fun _ _ => rfl, fun h => absurd h (Nat.lt_irrefl _)⟩
-      · have hlePrev : k₁ ≤ k₂ := by omega
-        have ih := buildSelectiveSymTablePrefix_mono p trusted k₁ hk₁ k₂ (Nat.le_of_succ_le hk₂) hlePrev
-        let tPrev := buildSelectiveSymTablePrefix p trusted k₂ (Nat.le_of_succ_le hk₂)
-        have hSz := buildSelectiveSymTablePrefix_sizes p trusted k₂ (Nat.le_of_succ_le hk₂)
-        have hOne := buildSelectiveSymTableStep_sizes p (trusted ⟨k₂, hk₂⟩) ⟨k₂, hk₂⟩ tPrev
-        refine ⟨Nat.le_trans ih.1 hOne.2.2.1, ?_, ?_, ?_⟩
-        · intro idx hidx
-          have hlt2 : idx < tPrev.exports.size := by rw [hSz.1]; exact Nat.lt_of_lt_of_le hidx hlePrev
-          exact (hOne.2.2.2.1 idx hlt2).trans (ih.2.1 idx hidx)
-        · intro idx hidx
-          have hlt2 : idx < tPrev.guardsBefore.size := by rw [hSz.2]; exact Nat.lt_of_lt_of_le hidx hlePrev
-          exact (hOne.2.2.2.2.1 idx hlt2).trans (ih.2.2.1 idx hidx)
-        · intro _
-          by_cases hlt : k₁ < k₂
-          · have hlt2 : k₁ < tPrev.guardsBefore.size := by rw [hSz.2]; exact hlt
-            exact (hOne.2.2.2.2.1 k₁ hlt2).trans (ih.2.2.2 hlt)
-          · have hEq2 : k₁ = k₂ := by omega
-            subst hEq2
-            have hAt := hOne.2.2.2.2.2
-            rw [hSz.2] at hAt
-            exact hAt
-
-private theorem buildSelectiveSymTablePrefix_guardsBefore_sub (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool) :
-    ∀ (k : Nat) (hk : k ≤ p.numMods) (idx : Nat) (gs : List SymBool),
-      (buildSelectiveSymTablePrefix p trusted k hk).guardsBefore[idx]? = some gs →
-      ∀ g ∈ gs, g ∈ (buildSelectiveSymTablePrefix p trusted k hk).guards
-  | 0, _, _, _, h => by simp [buildSelectiveSymTablePrefix] at h
-  | k + 1, hk, idx, gs, h => by
-      let tPrev := buildSelectiveSymTablePrefix p trusted k (Nat.le_of_succ_le hk)
-      have hMemSub : ∀ g ∈ tPrev.guards, g ∈ (buildSelectiveSymTableStep p (trusted ⟨k, hk⟩) ⟨k, hk⟩ tPrev).guards := by
-        intro g hg
-        dsimp [buildSelectiveSymTableStep]
-        cases tPrev.depSymEnv ⟨k, hk⟩ with
-        | none => exact hg
-        | some _ => exact List.mem_append_right _ hg
-      have hOne := buildSelectiveSymTableStep_sizes p (trusted ⟨k, hk⟩) ⟨k, hk⟩ tPrev
-      have hSz := buildSelectiveSymTablePrefix_sizes p trusted k (Nat.le_of_succ_le hk)
-      by_cases hlt : idx < k
-      · have hlt' : idx < tPrev.guardsBefore.size := by rw [hSz.2]; exact hlt
-        rw [buildSelectiveSymTablePrefix, hOne.2.2.2.2.1 idx hlt'] at h
-        intro g hg
-        exact hMemSub g (buildSelectiveSymTablePrefix_guardsBefore_sub p trusted k (Nat.le_of_succ_le hk) idx gs h g hg)
-      · by_cases heq : idx = k
-        · subst heq
-          have hAt := hOne.2.2.2.2.2
-          rw [hSz.2] at hAt
-          rw [buildSelectiveSymTablePrefix, hAt] at h
-          cases Option.some.inj h
-          exact hMemSub
-        · have hgt : (buildSelectiveSymTableStep p (trusted ⟨k, hk⟩) ⟨k, hk⟩ tPrev).guardsBefore.size ≤ idx := by
-            rw [hOne.2.1, hSz.2]; omega
-          rw [buildSelectiveSymTablePrefix, Array.getElem?_eq_none hgt] at h
-          cases h
+      simpa [buildSelectiveSymTablePrefix, ih] using hOne
 
 private theorem buildSelectiveSymTablePrefix_sound (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (bound : Nat)
@@ -2282,7 +2002,7 @@ private theorem buildSelectiveSymTablePrefix_sound (p : VerifiedProject)
       rcases ih with ⟨env, hGs, hExps⟩
       let tPrev := buildSelectiveSymTablePrefix p trusted k (Nat.le_of_succ_le hk)
       let cur : Fin p.numMods := ⟨k, hk⟩
-      have hSz := buildSelectiveSymTablePrefix_sizes p trusted k (Nat.le_of_succ_le hk)
+      have hSz := buildSelectiveSymTablePrefix_exports_size p trusted k (Nat.le_of_succ_le hk)
       dsimp [buildSelectiveSymTablePrefix, buildSelectiveSymTableStep]
       cases hDep : tPrev.depSymEnv cur with
       | none =>
@@ -2291,7 +2011,7 @@ private theorem buildSelectiveSymTablePrefix_sound (p : VerifiedProject)
         split at hget
         · cases hget
         · rename_i hNeSz
-          have hjLt : j.val < k := by rw [hSz.1] at hNeSz; omega
+          have hjLt : j.val < k := by rw [hSz] at hNeSz; omega
           exact hExps j exp hjLt hget
       | some depSymEnv =>
         have hDepRel : SymEnv.Rel tPrev.nextId env depSymEnv (M.depEnv cur) :=
@@ -2359,23 +2079,22 @@ private theorem buildSelectiveSymTablePrefix_sound (p : VerifiedProject)
           split at hget
           · rename_i hEqSz
             cases Option.some.inj hget
-            have hjEq : j = cur := Fin.ext (hEqSz.trans hSz.1)
+            have hjEq : j = cur := Fin.ext (hEqSz.trans hSz)
             subst hjEq
             exact ⟨rfl, hAbsRel⟩
           · rename_i hNeSz
-            have hjLt : j.val < k := by rw [hSz.1] at hNeSz; omega
+            have hjLt : j.val < k := by rw [hSz] at hNeSz; omega
             rcases hExps j exp hjLt hget with ⟨hEqJ, hrJ⟩
             exact ⟨hEqJ, SymVal.Rel.mono hnFull hAgFull hrJ⟩
 
-/-- Shared-world selective Kripke soundness invariant of `tbl` for ANY
-    `SelectiveModularProjectEnv p trusted k` at the single shared world `(tbl.nextId, env)`.
+/-- Shared-world selective Kripke soundness invariant of a prefix table `tbl` (covering modules
+    `0 .. k - 1`) for ANY `SelectiveModularProjectEnv p trusted k` at `(tbl.nextId, env)`.
     Covers EVERY module `i` with `i.val ≤ k`. -/
 def SelectiveTableSoundUpTo (p : VerifiedProject)
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
     (M : SelectiveModularProjectEnv p trusted k)
     (tbl : ProjectSymTable p) (env : SymValEnv) : Prop :=
-  (∀ (i : Fin p.numMods), i.val ≤ k →
-    ∀ grd ∈ tbl.guardsFor i, StableTrue tbl.nextId env grd) ∧
+  (∀ grd ∈ tbl.guards, StableTrue tbl.nextId env grd) ∧
   (∀ (i : Fin p.numMods), i.val ≤ k →
     ∀ (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl i).impTys),
       tbl.depSymEnv i = some senv →
@@ -2393,11 +2112,6 @@ def SelectiveTableSoundUpTo (p : VerifiedProject)
       ∃ calleeDepEnv, M.resolveCalleeDepEnv? i cobl = some calleeDepEnv ∧
         SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv)
 
-/-- Whole-module Kripke soundness invariant (`trusted := fun _ _ => true`). -/
-abbrev ModularTableSoundUpTo (p : VerifiedProject) {k : Nat} (M : ModularProjectEnv p k)
-    (tbl : ProjectSymTable p) (env : SymValEnv) : Prop :=
-  SelectiveTableSoundUpTo p M tbl env
-
 /-- **Prefix Selective Symbolic-Table Soundness (`buildSelectiveSymTablePrefix_sound_general`)**:
     for ANY `trusted`, ANY `k ≤ p.numMods`, and ANY `SelectiveModularProjectEnv p trusted k`,
     there exists ONE shared valuation `env` validating the incremental prefix table
@@ -2409,98 +2123,15 @@ theorem buildSelectiveSymTablePrefix_sound_general (p : VerifiedProject)
       SelectiveTableSoundUpTo p M (buildSelectiveSymTablePrefix p trusted k hk) env := by
   let tK := buildSelectiveSymTablePrefix p trusted k hk
   rcases buildSelectiveSymTablePrefix_sound p trusted k M k hk (Nat.le_refl k) with ⟨env, hGsK, hExpsK⟩
-  have hSzK : tK.guardsBefore.size = k := (buildSelectiveSymTablePrefix_sizes p trusted k hk).2
-  have hGuards : ∀ (i : Fin p.numMods), i.val ≤ k →
-      ∀ grd ∈ tK.guardsFor i, StableTrue tK.nextId env grd := by
-    intro i hi grd hgrd
-    dsimp [ProjectSymTable.guardsFor, Array.getD] at hgrd
-    by_cases hlt : i.val < k
-    · have hLtSz : i.val < tK.guardsBefore.size := hSzK.symm ▸ hlt
-      have hGetSome : tK.guardsBefore[i.val]? = some (tK.guardsBefore[i.val]'hLtSz) :=
-        Array.getElem?_eq_getElem hLtSz
-      have hgrdAt : grd ∈ tK.guardsBefore[i.val]'hLtSz := by
-        simpa [hLtSz] using hgrd
-      exact hGsK grd (buildSelectiveSymTablePrefix_guardsBefore_sub p trusted k hk i.val _ hGetSome grd hgrdAt)
-    · have hNotLtSz : ¬ i.val < tK.guardsBefore.size := by rw [hSzK]; exact hlt
-      have hgrdK : grd ∈ tK.guards := by simpa [hNotLtSz] using hgrd
-      exact hGsK grd hgrdK
-  exact ⟨env, hGuards,
+  exact ⟨env, hGsK,
     fun i hi => depSymEnv_sound_of_bound p M.modVal tK env k hExpsK i hi,
     fun selfIdx hSelf => resolveSymPredEnv_sound_of_bound p M.modVal tK env k hExpsK selfIdx hSelf,
     fun i hi => resolveSymCalleeDepEnv_sound_of_bound p M.modVal tK env k hExpsK i hi⟩
 
-/-- **General Selective Symbolic-Table Soundness (`buildSelectiveSymTable_sound_general`)**:
-    for ANY `trusted`, ANY `k ≤ p.numMods`, and ANY `SelectiveModularProjectEnv p trusted k`,
-    there exists ONE shared valuation `env` validating `buildSelectiveSymTable p trusted` up to `k`
-    at `(tbl.nextId, env)` — needing ZERO contract assumptions on untrusted exports! -/
-theorem buildSelectiveSymTable_sound_general (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool) (k : Nat) (hk : k ≤ p.numMods)
-    (M : SelectiveModularProjectEnv p trusted k) :
-    ∃ env : SymValEnv, SelectiveTableSoundUpTo p M (buildSelectiveSymTable p trusted) env := by
-  let tbl := buildSelectiveSymTable p trusted
-  let tK := buildSelectiveSymTablePrefix p trusted k hk
-  rcases buildSelectiveSymTablePrefix_sound p trusted k M k hk (Nat.le_refl k) with ⟨env, hGsK, hExpsK⟩
-  have hMono := buildSelectiveSymTablePrefix_mono p trusted k hk p.numMods (Nat.le_refl p.numMods) hk
-  have hIdLe : tK.nextId ≤ tbl.nextId := hMono.1
-  have hExpTbl : ∀ (j : Fin p.numMods) (exp : SymExport tsSymPrimSig (fun _ => Unit)),
-      j.val < k →
-      tbl.exports[j.val]? = some (some exp) →
-      ∃ hEq : exp.1 = exportsToRTy (p.dag.impl j).surface.exports,
-        SymVal.Rel tbl.nextId env (hEq ▸ exp.2) (M.modVal j) := by
-    intro j exp hj hget
-    change (buildSelectiveSymTablePrefix p trusted p.numMods (Nat.le_refl p.numMods)).exports[j.val]? = some (some exp) at hget
-    rw [hMono.2.1 j.val hj] at hget
-    rcases hExpsK j exp hj hget with ⟨hEq, hr⟩
-    exact ⟨hEq, SymVal.Rel.mono hIdLe (AgreesBelow.refl tK.nextId env) hr⟩
-  have hGuards : ∀ (i : Fin p.numMods), i.val ≤ k →
-      ∀ grd ∈ tbl.guardsFor i, StableTrue tbl.nextId env grd := by
-    intro i hi grd hgrd
-    dsimp [ProjectSymTable.guardsFor, Array.getD] at hgrd
-    have hSzFull : tbl.guardsBefore.size = p.numMods :=
-      (buildSelectiveSymTablePrefix_sizes p trusted p.numMods (Nat.le_refl p.numMods)).2
-    have hLtSz : i.val < tbl.guardsBefore.size := hSzFull.symm ▸ i.isLt
-    have hGetSome : tbl.guardsBefore[i.val]? = some (tbl.guardsBefore[i.val]'hLtSz) :=
-      Array.getElem?_eq_getElem hLtSz
-    have hgrdAt : grd ∈ tbl.guardsBefore[i.val]'hLtSz := by
-      simpa [hLtSz] using hgrd
-    by_cases hlt : i.val < k
-    · have hEqBefore : tbl.guardsBefore[i.val]? = tK.guardsBefore[i.val]? := hMono.2.2.1 i.val hlt
-      rw [hGetSome] at hEqBefore
-      have hMemK := buildSelectiveSymTablePrefix_guardsBefore_sub p trusted k hk i.val _ hEqBefore.symm grd hgrdAt
-      exact (hGsK grd hMemK).mono hIdLe (AgreesBelow.refl tK.nextId env)
-    · have hEqK : i.val = k := Nat.le_antisymm hi (Nat.not_lt.mp hlt)
-      have hkLt : k < p.numMods := hEqK ▸ i.isLt
-      have hAtK : tbl.guardsBefore[i.val]? = some tK.guards := hEqK.symm ▸ hMono.2.2.2 hkLt
-      rw [hGetSome] at hAtK
-      have hListEq := Option.some.inj hAtK
-      rw [hListEq] at hgrdAt
-      exact (hGsK grd hgrdAt).mono hIdLe (AgreesBelow.refl tK.nextId env)
-  exact ⟨env, hGuards,
-    fun i hi => depSymEnv_sound_of_bound p M.modVal tbl env k hExpTbl i hi,
-    fun selfIdx hSelf => resolveSymPredEnv_sound_of_bound p M.modVal tbl env k hExpTbl selfIdx hSelf,
-    fun i hi => resolveSymCalleeDepEnv_sound_of_bound p M.modVal tbl env k hExpTbl i hi⟩
-
-/-- **General Modular Symbolic-Table Soundness (`buildModularSymTable_sound_general`)**:
-    for ANY `k ≤ p.numMods` and ANY contract-conforming `ModularProjectEnv p k`, there exists
-    ONE shared valuation `env` validating `buildModularSymTable p` up to `k` at `(tbl.nextId, env)`. -/
-theorem buildModularSymTable_sound_general (p : VerifiedProject) (k : Nat) (hk : k ≤ p.numMods)
-    (M : ModularProjectEnv p k) :
-    ∃ env : SymValEnv, ModularTableSoundUpTo p M (buildModularSymTable p) env :=
-  buildSelectiveSymTable_sound_general p (fun _ _ => true) k hk M
-
-/-! ## 5. Top-Level Modular Dischargers & Assume–Guarantee Soundness Theorems -/
+/-! ## 5. Top-Level Modular Dischargers & Prefix Assume–Guarantee Soundness Theorems -/
 
 /-- Default symbolic branch split cap for Layer 2 arithmetic & string-equality discharge. -/
 def arithMaxBranches : Nat := 128
-
-private theorem castSymEnv_rel {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁ = Γ₂)
-    {n : Nat} {env : SymValEnv}
-    {sγ : SymEnv tsSymPrimSig (fun _ => Unit) Γ₂}
-    {γ : SemEnv (fun _ => Unit) Γ₂}
-    (hR : SymEnv.Rel n env sγ γ) :
-    SymEnv.Rel n env (hEq.symm ▸ sγ) (hEq.symm ▸ γ) := by
-  cases hEq
-  exact hR
 
 /-- Computable modular symbolic linear-arithmetic & string-equality discharger for an `ensures`
     `ModObl`, backed directly by upstream `Residual.symCheckPath` / `Residual.symCheckGuardedBool`. -/
@@ -2518,16 +2149,10 @@ def arithDischargeEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable 
           | some (refGuard, refCs, nRef) =>
               let initBranch : SymPathBranch tsSymPrimSig (fun _ => Unit)
                   (mobl.obl.paramΓ ++ (p.dag.impl i).impTys) :=
-                { guards := refGuard :: refCs ++ tbl.guardsFor i
+                { guards := refGuard :: refCs ++ tbl.guards
                   senv   := appendSymEnv (mobl.hParamΓ.symm ▸ paramSymEnv) depSymEnv
                   nextId := nRef }
               symCheckPath tsSymPrimSig maxBranches mobl.obl.path mobl.obl.check [initBranch]
-
-/-- Standalone computable modular `ensures` discharger (builds `buildModularSymTable p`). -/
-def arithDischargeEnsures (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches) : Bool :=
-  arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches
 
 private theorem arithDischargeEnsuresWithTable_sound_aux (p : VerifiedProject)
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
@@ -2570,12 +2195,12 @@ private theorem arithDischargeEnsuresWithTable_sound_aux (p : VerifiedProject)
               hF.1 hAg1 hParamRel hVal hRef with ⟨hnRef, env2, hAg2, hGuardStab, hRefCsStab⟩
             have hTblLe : tbl.nextId ≤ nRef := Nat.le_trans hF.1 hnRef
             have hTblAg : AgreesBelow tbl.nextId env0 env2 := hAg1.trans (hAg2.mono hF.1)
-            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guardsFor i, StableTrue nRef env2 g := fun g hg => by
+            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guards, StableTrue nRef env2 g := fun g hg => by
               rcases List.mem_cons.mp hg with rfl | hg'
               · exact hGuardStab
               · rcases List.mem_append.mp hg' with h1 | h2
                 · exact hRefCsStab g h1
-                · exact (hTbl.1 i hi g h2).mono hTblLe hTblAg
+                · exact (hTbl.1 g h2).mono hTblLe hTblAg
             have hParamRel2 : SymEnv.Rel nRef env2 paramSymEnv γ :=
               SymEnv.Rel.mono hnRef hAg2 hParamRel
             have hDepRel2 : SymEnv.Rel nRef env2 depSymEnv (M.depEnv i) :=
@@ -2583,39 +2208,26 @@ private theorem arithDischargeEnsuresWithTable_sound_aux (p : VerifiedProject)
             exact symCheckPath_sound tsSymPrimSig mobl.obl.path mobl.obl.check _ h
               (appendEnv (mobl.hParamΓ.symm ▸ γ) (M.depEnv i)) δ env2 hp
               ⟨_, List.mem_cons_self .., hGs,
-                appendSymEnv_rel (castSymEnv_rel mobl.hParamΓ hParamRel2) hDepRel2⟩
+                appendSymEnv_rel (castSymEnv_rel_eq mobl.hParamΓ.symm hParamRel2) hDepRel2⟩
 
-/-- **General Selective Assume–Guarantee Soundness (`arithDischargeEnsures_selective_general`)**:
-    when `arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) i mobl = true`,
+/-- **General Prefix Selective Assume–Guarantee Soundness**:
+    when `arithDischargeEnsuresWithTable p (buildSelectiveSymTablePrefix p trusted i.val _) i mobl = true`,
     `mobl` holds under **ANY** `SelectiveModularProjectEnv p trusted i.val` — needing ZERO contract
     assumption on any untrusted (`trusted j name = false`) export! -/
-theorem arithDischargeEnsures_selective_general (p : VerifiedProject)
+theorem arithDischargeEnsuresPrefix_selective_general (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
     (M : SelectiveModularProjectEnv p trusted i.val)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) i mobl maxBranches = true) :
+    (h : arithDischargeEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl maxBranches = true) :
     mobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) :=
-  let ⟨_, hTbl⟩ := buildSelectiveSymTable_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
-  arithDischargeEnsuresWithTable_sound_aux p M (buildSelectiveSymTable p trusted) hTbl i (Nat.le_refl i.val) mobl maxBranches h
-
-/-- Selective Assume–Guarantee soundness specialized to concrete `p.eval` under
-    `SelectiveUpstreamContractsHold p trusted i.val`. -/
-theorem arithDischargeEnsures_selective_sound (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
-    (h : arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) i mobl maxBranches = true) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
-  have hGen := arithDischargeEnsures_selective_general p trusted i
-    (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) mobl maxBranches h
-  simpa [SelectiveModularProjectEnv.ofReal, SelectiveModularProjectEnv.depEnv,
-    SelectiveModularProjectEnv.resolvePredEnv, depEnvOf_eval, resolvePredEnvOf_eval] using hGen
+  let ⟨_, hTbl⟩ := buildSelectiveSymTablePrefix_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
+  arithDischargeEnsuresWithTable_sound_aux p M
+    (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) hTbl i (Nat.le_refl i.val) mobl maxBranches h
 
 /-- Prefix selective Assume–Guarantee soundness specialized to concrete `p.eval` under
-    `SelectiveUpstreamContractsHold p trusted i.val` using the incremental prefix table
-    `buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)`. -/
+    `SelectiveUpstreamContractsHold p trusted i.val`. -/
 theorem arithDischargeEnsuresPrefix_selective_sound (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
@@ -2624,54 +2236,22 @@ theorem arithDischargeEnsuresPrefix_selective_sound (p : VerifiedProject)
     (h : arithDischargeEnsuresWithTable p
       (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl maxBranches = true) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
-  let M := SelectiveModularProjectEnv.ofReal p trusted i.val hUp
-  let ⟨_, hTbl⟩ := buildSelectiveSymTablePrefix_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
-  have hGen := arithDischargeEnsuresWithTable_sound_aux p M
-    (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) hTbl i (Nat.le_refl i.val) mobl maxBranches h
-  simpa [M, SelectiveModularProjectEnv.ofReal, SelectiveModularProjectEnv.depEnv,
+  have hGen := arithDischargeEnsuresPrefix_selective_general p trusted i
+    (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) mobl maxBranches h
+  simpa [SelectiveModularProjectEnv.ofReal, SelectiveModularProjectEnv.depEnv,
     SelectiveModularProjectEnv.resolvePredEnv, depEnvOf_eval, resolvePredEnvOf_eval] using hGen
 
-/-- **General Modular Assume–Guarantee Soundness (`arithDischargeEnsures_modular_general`)**:
-    when `arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl = true`, `mobl` holds
-    under **ANY** contract-conforming `ModularProjectEnv p i.val` — proving mathematically at `[P]`
-    that NO contract-respecting upstream callee mutation can ever falsify `mobl`! -/
-theorem arithDischargeEnsures_modular_general (p : VerifiedProject) (i : Fin p.numMods)
-    (M : ModularProjectEnv p i.val)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches = true) :
-    mobl.holdsAt (M.resolvePredEnv i) (M.depEnv i) :=
-  arithDischargeEnsures_selective_general p (fun _ _ => true) i M mobl maxBranches h
-
-/-- Modular Assume–Guarantee soundness specialized to concrete `p.eval` under `UpstreamContractsHold p i.val`. -/
-theorem arithDischargeEnsuresWithTable_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithDischargeEnsuresWithTable p (buildModularSymTable p) i mobl maxBranches = true) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
-  arithDischargeEnsures_selective_sound p (fun _ _ => true) i mobl maxBranches
-    (selectiveUpstreamContractsHold_of_all hUp) h
-
-/-- Standalone modular Assume–Guarantee soundness theorem for `arithDischargeEnsures`. -/
-theorem arithDischargeEnsures_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithDischargeEnsures p i mobl maxBranches = true) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
-  arithDischargeEnsuresWithTable_modular_sound p i mobl maxBranches hUp h
-
-/-- Vacuity-guarded certified modular `ensures` discharger: returns `.proved` ONLY when BOTH
-    modular symbolic discharge succeeds AND `reachWitness? = some γ₀` evaluates to `some true`
-    (guaranteeing contradictory preconditions like `x > 10 && x < 5` can NEVER launder to `[P]`). -/
+/-- Vacuity-guarded certified modular `ensures` discharger: executes symbolic discharge ONCE and
+    invokes the lazy reachability proposer `findReachWitness ()` ONLY when symbolic discharge
+    succeeds, returning `.proved` ONLY when `γ₀` evaluates to `some true` (guaranteeing
+    contradictory preconditions like `x > 10 && x < 5` can NEVER launder to `[P]`). -/
 def arithCertifyEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
+    (findReachWitness : Unit → Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
     (maxBranches : Nat := arithMaxBranches) :
     DischargeOutcome (mobl.paramTys.map DataTy.toRTy) :=
   if arithDischargeEnsuresWithTable p tbl i mobl maxBranches then
-    match reachWitness? with
+    match findReachWitness () with
     | some γ₀ =>
         if mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ == some true then
           .proved
@@ -2681,57 +2261,31 @@ def arithCertifyEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
   else
     .unknown
 
-def arithCertifyEnsures (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
-    (maxBranches : Nat := arithMaxBranches) :
-    DischargeOutcome (mobl.paramTys.map DataTy.toRTy) :=
-  arithCertifyEnsuresWithTable p (buildModularSymTable p) i mobl reachWitness? maxBranches
-
-theorem arithCertifyEnsuresWithTable_selective_proved (p : VerifiedProject)
+theorem arithCertifyEnsuresPrefix_selective_proved (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
+    (findReachWitness : Unit → Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
     (maxBranches : Nat := arithMaxBranches)
     (hUp : SelectiveUpstreamContractsHold p trusted i.val)
-    (h : arithCertifyEnsuresWithTable p (buildSelectiveSymTable p trusted) i mobl reachWitness? maxBranches = .proved) :
+    (h : arithCertifyEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl
+      findReachWitness maxBranches = .proved) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) ∧
     ∃ γ₀, mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ = some true := by
   dsimp [arithCertifyEnsuresWithTable] at h
-  cases hd : arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) i mobl maxBranches with
+  cases hd : arithDischargeEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl maxBranches with
   | false => simp [hd] at h
   | true =>
     simp only [hd, ↓reduceIte] at h
-    cases reachWitness? with
-    | none => cases h
+    cases hr : findReachWitness () with
+    | none => simp [hr] at h
     | some γ₀ =>
-      dsimp only at h
+      simp only [hr] at h
       split at h
       · rename_i hw
-        exact ⟨arithDischargeEnsures_selective_sound p trusted i mobl maxBranches hUp hd, γ₀, eq_of_beq hw⟩
+        exact ⟨arithDischargeEnsuresPrefix_selective_sound p trusted i mobl maxBranches hUp hd, γ₀, eq_of_beq hw⟩
       · cases h
-
-theorem arithCertifyEnsuresWithTable_modular_proved (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithCertifyEnsuresWithTable p (buildModularSymTable p) i mobl reachWitness? maxBranches = .proved) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) ∧
-    ∃ γ₀, mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ = some true :=
-  arithCertifyEnsuresWithTable_selective_proved p (fun _ _ => true) i mobl reachWitness? maxBranches
-    (selectiveUpstreamContractsHold_of_all hUp) h
-
-/-- Machine-checked modular non-vacuous certification theorem for `arithCertifyEnsures`. -/
-theorem arithCertifyEnsures_modular_proved (p : VerifiedProject) (i : Fin p.numMods)
-    (mobl : ModObl p.pol (p.dag.impl i).impTys)
-    (reachWitness? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithCertifyEnsures p i mobl reachWitness? maxBranches = .proved) :
-    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) ∧
-    ∃ γ₀, mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ = some true :=
-  arithCertifyEnsuresWithTable_modular_proved p i mobl reachWitness? maxBranches hUp h
 
 /-- Convert a symbolic argument tuple `SymVal _ (paramsTupleRTy ps)` into a symbolic environment
     `SymEnv _ (ps.map DataTy.toRTy)`, mirroring `tupleToEnv`. -/
@@ -2826,7 +2380,7 @@ def arithDischargeCallWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
           | some (refGuard, refCs, nRef) =>
               let initBranch : SymPathBranch tsSymPrimSig (fun _ => Unit)
                   ((cobl.paramTys.map DataTy.toRTy ++ (p.dag.impl i).impTys) ++ cobl.calleeImpTys) :=
-                { guards := refGuard :: refCs ++ tbl.guardsFor i
+                { guards := refGuard :: refCs ++ tbl.guards
                   senv   := appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym
                   nextId := nRef }
               match symEvalPath tsSymPrimSig maxBranches
@@ -2841,12 +2395,6 @@ def arithDischargeCallWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
                       symDenote tsSymPrimSig cobl.calleeReq (appendSymEnv calleeArgSymEnv sCalleeDep) n1
                     symCheckGuardedBool (csReq ++ csArgs ++ br.guards) sReq maxBranches
   | _, _ => false
-
-/-- Standalone computable modular `CallObl` discharger (builds `buildModularSymTable p`). -/
-def arithDischargeCall (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches) : Bool :=
-  arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches
 
 private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
@@ -2877,7 +2425,7 @@ private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
           simp only [hRef] at h
           cases hEv : symEvalPath tsSymPrimSig maxBranches
               (weakenPathRight cobl.calleeImpTys cobl.path)
-              [{ guards := refGuard :: (refCs ++ tbl.guardsFor i)
+              [{ guards := refGuard :: (refCs ++ tbl.guards)
                  senv   := appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym
                  nextId := nRef }] with
           | none => simp [hEv] at h
@@ -2892,12 +2440,12 @@ private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
               hF.1 hAg1 hParamRel hValid hRef with ⟨hnRef, env2, hAg2, hGuardStab, hRefCsStab⟩
             have hTblLe : tbl.nextId ≤ nRef := Nat.le_trans hF.1 hnRef
             have hTblAg : AgreesBelow tbl.nextId env0 env2 := hAg1.trans (hAg2.mono hF.1)
-            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guardsFor i, StableTrue nRef env2 g := fun g hg => by
+            have hGs : ∀ g ∈ refGuard :: refCs ++ tbl.guards, StableTrue nRef env2 g := fun g hg => by
               rcases List.mem_cons.mp hg with rfl | hg'
               · exact hGuardStab
               · rcases List.mem_append.mp hg' with h1 | h2
                 · exact hRefCsStab g h1
-                · exact (hTbl.1 i hi g h2).mono hTblLe hTblAg
+                · exact (hTbl.1 g h2).mono hTblLe hTblAg
             have hInitRel :
                 SymEnv.Rel nRef env2
                   (appendSymEnv (appendSymEnv paramSymEnv callerDepSym) calleeDepSym)
@@ -2947,39 +2495,23 @@ private theorem arithDischargeCallWithTable_sound_aux (p : VerifiedProject)
             have hEvReq := symCheckGuardedBool_sound _ _ maxBranches hCheck env5 hAllGs
             exact (hReqRel env5 (AgreesBelow.refl _ env5)).symm.trans hEvReq
 
-/-- **General Selective Assume–Guarantee `CallObl` Soundness (`arithDischargeCall_selective_general`)**:
-    when `arithDischargeCallWithTable p (buildSelectiveSymTable p trusted) i cobl = true`, `cobl`
-    holds under **ANY** `SelectiveModularProjectEnv p trusted i.val` — needing ZERO contract
-    assumption on any untrusted export! -/
-theorem arithDischargeCall_selective_general (p : VerifiedProject)
+/-- **General Prefix Selective Assume–Guarantee `CallObl` Soundness**:
+    when `arithDischargeCallWithTable p (buildSelectiveSymTablePrefix p trusted i.val _) i cobl = true`,
+    `cobl` holds under **ANY** `SelectiveModularProjectEnv p trusted i.val`! -/
+theorem arithDischargeCallPrefix_selective_general (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
     (M : SelectiveModularProjectEnv p trusted i.val)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeCallWithTable p (buildSelectiveSymTable p trusted) i cobl maxBranches = true) :
+    (h : arithDischargeCallWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i cobl maxBranches = true) :
     M.callOblHolds i cobl :=
-  let ⟨_, hTbl⟩ := buildSelectiveSymTable_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
-  arithDischargeCallWithTable_sound_aux p M (buildSelectiveSymTable p trusted) hTbl i (Nat.le_refl i.val) cobl maxBranches h
-
-/-- Selective Assume–Guarantee `CallObl` soundness specialized to concrete `p.eval` under
-    `SelectiveUpstreamContractsHold p trusted i.val`. -/
-theorem arithDischargeCall_selective_sound (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
-    (h : arithDischargeCallWithTable p (buildSelectiveSymTable p trusted) i cobl maxBranches = true) :
-    p.callOblHolds i cobl := by
-  have hGen := arithDischargeCall_selective_general p trusted i
-    (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) cobl maxBranches h
-  simpa [SelectiveModularProjectEnv.callOblHolds, SelectiveModularProjectEnv.ofReal,
-    SelectiveModularProjectEnv.depEnv, SelectiveModularProjectEnv.resolvePredEnv,
-    SelectiveModularProjectEnv.resolveCalleeDepEnv?, VerifiedProject.callOblHolds,
-    depEnvOf_eval, resolvePredEnvOf_eval, resolveCalleeDepEnvOf_eval] using hGen
+  let ⟨_, hTbl⟩ := buildSelectiveSymTablePrefix_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
+  arithDischargeCallWithTable_sound_aux p M
+    (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) hTbl i (Nat.le_refl i.val) cobl maxBranches h
 
 /-- Prefix selective Assume–Guarantee `CallObl` soundness specialized to concrete `p.eval` under
-    `SelectiveUpstreamContractsHold p trusted i.val` using the incremental prefix table
-    `buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)`. -/
+    `SelectiveUpstreamContractsHold p trusted i.val`. -/
 theorem arithDischargeCallPrefix_selective_sound (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
@@ -2988,113 +2520,12 @@ theorem arithDischargeCallPrefix_selective_sound (p : VerifiedProject)
     (h : arithDischargeCallWithTable p
       (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i cobl maxBranches = true) :
     p.callOblHolds i cobl := by
-  let M := SelectiveModularProjectEnv.ofReal p trusted i.val hUp
-  let ⟨_, hTbl⟩ := buildSelectiveSymTablePrefix_sound_general p trusted i.val (Nat.le_of_lt i.isLt) M
-  have hGen := arithDischargeCallWithTable_sound_aux p M
-    (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) hTbl i (Nat.le_refl i.val) cobl maxBranches h
-  simpa [M, SelectiveModularProjectEnv.callOblHolds, SelectiveModularProjectEnv.ofReal,
+  have hGen := arithDischargeCallPrefix_selective_general p trusted i
+    (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) cobl maxBranches h
+  simpa [SelectiveModularProjectEnv.callOblHolds, SelectiveModularProjectEnv.ofReal,
     SelectiveModularProjectEnv.depEnv, SelectiveModularProjectEnv.resolvePredEnv,
     SelectiveModularProjectEnv.resolveCalleeDepEnv?, VerifiedProject.callOblHolds,
     depEnvOf_eval, resolvePredEnvOf_eval, resolveCalleeDepEnvOf_eval] using hGen
-
-/-- **General Modular Assume–Guarantee `CallObl` Soundness (`arithDischargeCall_modular_general`)**:
-    when `arithDischargeCallWithTable p (buildModularSymTable p) i cobl = true`, `cobl` holds
-    under **ANY** contract-conforming `ModularProjectEnv p i.val`! -/
-theorem arithDischargeCall_modular_general (p : VerifiedProject) (i : Fin p.numMods)
-    (M : ModularProjectEnv p i.val)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (h : arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches = true) :
-    M.callOblHolds i cobl :=
-  arithDischargeCall_selective_general p (fun _ _ => true) i M cobl maxBranches h
-
-theorem arithDischargeCallWithTable_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithDischargeCallWithTable p (buildModularSymTable p) i cobl maxBranches = true) :
-    p.callOblHolds i cobl :=
-  arithDischargeCall_selective_sound p (fun _ _ => true) i cobl maxBranches
-    (selectiveUpstreamContractsHold_of_all hUp) h
-
-/-- Standalone modular Assume–Guarantee soundness theorem for `arithDischargeCall`. -/
-theorem arithDischargeCall_modular_sound (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hUp : UpstreamContractsHold p i.val)
-    (h : arithDischargeCall p i cobl maxBranches = true) :
-    p.callOblHolds i cobl :=
-  arithDischargeCallWithTable_modular_sound p i cobl maxBranches hUp h
-
-private theorem arithSelective_aux (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool)
-    (maxBranches : Nat) :
-    ∀ (n : Nat), n ≤ p.numMods →
-      (∀ (k : Fin p.numMods), k.val < n →
-        ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
-          trusted k mobl.fnName = true →
-          dischargeEnsures p k mobl = .proved ∨
-          arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) k mobl maxBranches = true) →
-      SelectiveUpstreamContractsHold p trusted n
-  | 0, _, _ => fun _ hj => absurd hj (Nat.not_lt_zero _)
-  | n + 1, hn, hAll => by
-      have hPrev : SelectiveUpstreamContractsHold p trusted n :=
-        arithSelective_aux p trusted maxBranches n (Nat.le_of_succ_le hn)
-          (fun k hk => hAll k (Nat.lt_succ_of_lt hk))
-      intro j hj
-      by_cases hlt : j.val < n
-      · exact hPrev j hlt
-      · have hjEq : j.val = n := by omega
-        have hUpJ : SelectiveUpstreamContractsHold p trusted j.val := hjEq ▸ hPrev
-        apply verifiedProject_selective_contracts_of_localObls p j (trusted j)
-        intro mobl hm hTrust
-        rcases hAll j hj mobl hm hTrust with hDis | hArith
-        · exact dischargeEnsures_proved p j mobl hDis
-        · exact arithDischargeEnsures_selective_sound p trusted j mobl maxBranches hUpJ hArith
-
-/-- **Machine-Checked Per-Claim Selective Frame Theorem (`arithSelective_contracts_hold`)**:
-    for ANY export selector `trusted : (j : Fin p.numMods) → String → Bool`, whenever every local
-    `ensures` obligation belonging to a trusted export (`trusted k mobl.fnName = true`) is
-    discharged by either `dischargeEnsures` OR `arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted)`,
-    EVERY trusted export contract `(name, ec)` with `trusted k name = true` holds **UNCONDITIONALLY**
-    on the real `p.eval` — completely independent of any untrusted (`[T]`, `[E]`, or even refuted)
-    sibling or upstream contracts, with ZERO trust in the Frontend's `fnDeps`! -/
-theorem arithSelective_contracts_hold (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool)
-    (maxBranches : Nat := arithMaxBranches)
-    (hAll : ∀ (k : Fin p.numMods), ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
-      trusted k mobl.fnName = true →
-      dischargeEnsures p k mobl = .proved ∨
-      arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) k mobl maxBranches = true) :
-    ∀ (k : Fin p.numMods),
-      (p.dag.impl k).contracts.selectiveExportContractsHold (trusted k)
-        (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k) :=
-  fun k => arithSelective_aux p trusted maxBranches p.numMods (Nat.le_refl p.numMods)
-    (fun m _ => hAll m) k k.isLt
-
-/-- **Machine-Checked Per-Claim Selective Call-Site Frame Theorem (`arithSelective_call_sound`)**:
-    whenever all strictly upstream trusted `ensures` obligations (`k.val < i.val`, `trusted k mobl.fnName = true`)
-    are discharged under `buildSelectiveSymTable p trusted`, and a `CallObl` in module `i` is discharged
-    by either `dischargeCall` OR `arithDischargeCallWithTable p (buildSelectiveSymTable p trusted)`,
-    `p.callOblHolds i cobl` holds **UNCONDITIONALLY** on the real `p.eval`! -/
-theorem arithSelective_call_sound (p : VerifiedProject)
-    (trusted : (j : Fin p.numMods) → String → Bool)
-    (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys)
-    (maxBranches : Nat := arithMaxBranches)
-    (hTrusted : ∀ (k : Fin p.numMods), k.val < i.val →
-      ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
-        trusted k mobl.fnName = true →
-        dischargeEnsures p k mobl = .proved ∨
-        arithDischargeEnsuresWithTable p (buildSelectiveSymTable p trusted) k mobl maxBranches = true)
-    (hCall : dischargeCall p i cobl = .proved ∨
-      arithDischargeCallWithTable p (buildSelectiveSymTable p trusted) i cobl maxBranches = true) :
-    p.callOblHolds i cobl := by
-  rcases hCall with hDis | hArith
-  · exact dischargeCall_proved p i cobl hDis
-  · have hUp : SelectiveUpstreamContractsHold p trusted i.val :=
-      arithSelective_aux p trusted maxBranches i.val (Nat.le_of_lt i.isLt) hTrusted
-    exact arithDischargeCall_selective_sound p trusted i cobl maxBranches hUp hArith
 
 private theorem arithSelectivePrefix_aux (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool)
@@ -3123,8 +2554,9 @@ private theorem arithSelectivePrefix_aux (p : VerifiedProject)
         · exact dischargeEnsures_proved p j mobl hDis
         · exact arithDischargeEnsuresPrefix_selective_sound p trusted j mobl maxBranches hUpJ hArith
 
-/-- Incremental-prefix per-claim selective frame theorem directly matching the O(n) single-pass
-    topological loop executed by `Cli.Pbt.verifyProjectContracts`. -/
+/-- Incremental-prefix per-claim selective frame theorem: any export selector `trusted` whose
+    local `ensures` obligations discharge under `buildSelectiveSymTablePrefix` holds unconditionally
+    on concrete `p.eval` — independent of untrusted (`[T]`, `[E]`, or refuted) siblings! -/
 theorem arithSelectivePrefix_contracts_hold (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool)
     (maxBranches : Nat := arithMaxBranches)
@@ -3139,7 +2571,7 @@ theorem arithSelectivePrefix_contracts_hold (p : VerifiedProject)
   fun k => arithSelectivePrefix_aux p trusted maxBranches p.numMods (Nat.le_refl p.numMods)
     (fun m _ => hAll m) k k.isLt
 
-/-- Incremental-prefix selective call-site frame theorem directly matching `Cli.Pbt.verifyProjectContracts`. -/
+/-- Incremental-prefix selective call-site frame theorem over `buildSelectiveSymTablePrefix`. -/
 theorem arithSelectivePrefix_call_sound (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool)
     (i : Fin p.numMods)
@@ -3162,20 +2594,478 @@ theorem arithSelectivePrefix_call_sound (p : VerifiedProject)
     exact arithDischargeCallPrefix_selective_sound p trusted i cobl maxBranches hUp hArith
 
 /-- **Unconditional Whole-Project Modular DAG Composition (`arithAllTransitive_contracts_hold`)**:
-    by strong induction across topological order `0 .. p.numMods - 1`, whenever every local
-    `ensures` obligation across the project is discharged by either `dischargeEnsures` (exact
-    finite-domain / syntactic) OR `arithDischargeEnsuresWithTable p (buildModularSymTable p)`
-    (Symbolic Contract Cut), EVERY module's export contracts hold **unconditionally** at `[P]`! -/
+    when every local `ensures` obligation across the project discharges under the incremental
+    prefix table, EVERY module's export contracts hold unconditionally at `[P]`! -/
 theorem arithAllTransitive_contracts_hold (p : VerifiedProject)
     (maxBranches : Nat := arithMaxBranches)
     (hAll : ∀ (k : Fin p.numMods), ∀ mobl ∈ (p.dag.impl k).contracts.localObls,
       dischargeEnsures p k mobl = .proved ∨
-      arithDischargeEnsuresWithTable p (buildModularSymTable p) k mobl maxBranches = true) :
+      arithDischargeEnsuresWithTable p
+        (buildSelectiveSymTablePrefix p (fun _ _ => true) k.val (Nat.le_of_lt k.isLt)) k mobl maxBranches = true) :
     ∀ (k : Fin p.numMods),
       (p.dag.impl k).contracts.allExportContractsHold
         (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k) :=
-  fun k name sig ec hMem f hProj =>
-    arithSelective_contracts_hold p (fun _ _ => true) maxBranches
-      (fun m mobl hm _ => hAll m mobl hm) k name sig ec rfl hMem f hProj
+  arithSelectivePrefix_contracts_hold p (fun _ _ => true) maxBranches
+    (fun m mobl hm _ => hAll m mobl hm)
+
+/-! ## 6. Unified Selective-Frame `Residual.Tool` (`frameTool` & `verifiedPipelineTool`) -/
+
+/-- Untrusted reachability-witness proposer for non-vacuity certification of `ensures` obligations. -/
+abbrev ReachProposer (p : VerifiedProject) :=
+  (i : Fin p.numMods) → (mobl : ModObl p.pol (p.dag.impl i).impTys) →
+  Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy))
+
+/-- Exact per-obligation outcome of the Layer-2 selective frame engine (`frameTool`):
+    - `proved`: machine-checked `[P]` discharge (`ProjectObl.holds p o`);
+    - `refuted witness?`: machine-checked `[P]` disproof (`¬ ProjectObl.holds p o`), with concrete
+      counterexample witness when refuted by finite-domain evaluation (`none` iff callee unresolved);
+    - `vacuous`: finite parameter domain exhaustively checked with zero reaching inputs (never `[P]`);
+    - `residual`: remaining obligation handed off to witness search / Stage-2 conditional A–G / PBT. -/
+inductive FrameOutcome (p : VerifiedProject) (o : ProjectObl p) where
+  | proved
+  | refuted (witness : Option (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy)))
+  | vacuous
+  | residual
+
+/-- Project a `FrameOutcome` into an exact `Residual.Verdict (ProjectObl p)`. -/
+def FrameOutcome.toVerdict {p : VerifiedProject} {o : ProjectObl p} :
+    FrameOutcome p o → Verdict (ProjectObl p)
+  | .proved    => .exact []
+  | .refuted _ => .refuted
+  | .vacuous   => .exact [o]
+  | .residual  => .exact [o]
+
+/-- Single-pass Layer-2 frame evaluator for an `ensures` obligation against prefix table `tbl`:
+    runs `dischargeEnsures`, then at most ONCE `arithCertifyEnsuresWithTable` with lazy
+    `proposeReach i mobl`. -/
+def evalFrameEnsures (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    FrameOutcome p (.ensures i mobl) :=
+  match dischargeEnsures p i mobl with
+  | .proved    => .proved
+  | .refuted w => .refuted (some w)
+  | .vacuous   => .vacuous
+  | .unknown   =>
+      match arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches with
+      | .proved => .proved
+      | _       => .residual
+
+theorem evalFrameEnsures_proved (p : VerifiedProject)
+    (trusted : (j : Fin p.numMods) → String → Bool)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
+    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
+    (h : evalFrameEnsures p (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt))
+      i mobl proposeReach maxBranches = .proved) :
+    mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
+  dsimp [evalFrameEnsures] at h
+  cases hd : dischargeEnsures p i mobl with
+  | proved => exact dischargeEnsures_proved p i mobl hd
+  | refuted _ => simp [hd] at h
+  | vacuous => simp [hd] at h
+  | unknown =>
+      simp only [hd] at h
+      cases hc : arithCertifyEnsuresWithTable p
+          (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl
+          (fun () => proposeReach i mobl) maxBranches with
+      | proved =>
+          exact (arithCertifyEnsuresPrefix_selective_proved p trusted i mobl
+            (fun () => proposeReach i mobl) maxBranches hUp hc).1
+      | refuted _ | vacuous | unknown => simp [hc] at h
+
+theorem evalFrameEnsures_refuted (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
+    {w? : Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy))}
+    (h : evalFrameEnsures p tbl i mobl proposeReach maxBranches = .refuted w?) :
+    ¬ mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
+  dsimp [evalFrameEnsures] at h
+  cases hd : dischargeEnsures p i mobl with
+  | proved | vacuous => simp [hd] at h
+  | refuted w => exact (dischargeEnsures_refuted p i mobl hd).2
+  | unknown =>
+      simp only [hd] at h
+      cases hc : arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches <;>
+        simp [hc] at h
+
+theorem evalFrameEnsures_vacuous (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
+    (h : evalFrameEnsures p tbl i mobl proposeReach maxBranches = .vacuous) :
+    ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
+      mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ = none := by
+  dsimp [evalFrameEnsures] at h
+  cases hd : dischargeEnsures p i mobl with
+  | proved | refuted _ => simp [hd] at h
+  | vacuous => exact dischargeEnsures_vacuous p i mobl hd
+  | unknown =>
+      simp only [hd] at h
+      cases hc : arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches <;>
+        simp [hc] at h
+
+/-- Single-pass Layer-2 frame evaluator for a unified `CallObl` against prefix table `tbl`. -/
+def evalFrameCall (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches) :
+    FrameOutcome p (.call i cobl) :=
+  match p.resolveCalleeDepEnv? i cobl with
+  | none => .refuted none
+  | some _ =>
+      match dischargeCall p i cobl with
+      | .proved    => .proved
+      | .refuted w => .refuted (some w)
+      | .vacuous   => .proved
+      | .unknown   =>
+          if arithDischargeCallWithTable p tbl i cobl maxBranches then
+            .proved
+          else
+            .residual
+
+theorem evalFrameCall_proved (p : VerifiedProject)
+    (trusted : (j : Fin p.numMods) → String → Bool)
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches)
+    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
+    (h : evalFrameCall p (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt))
+      i cobl maxBranches = .proved) :
+    p.callOblHolds i cobl := by
+  dsimp [evalFrameCall] at h
+  cases hRes : p.resolveCalleeDepEnv? i cobl with
+  | none => simp [hRes] at h
+  | some _ =>
+      simp only [hRes] at h
+      cases hd : dischargeCall p i cobl with
+      | proved => exact dischargeCall_proved p i cobl hd
+      | vacuous => exact False.elim (dischargeCall_ne_vacuous p i cobl hd)
+      | refuted _ => simp [hd] at h
+      | unknown =>
+          simp only [hd] at h
+          cases ha : arithDischargeCallWithTable p
+              (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i cobl maxBranches with
+          | true => exact arithDischargeCallPrefix_selective_sound p trusted i cobl maxBranches hUp ha
+          | false => simp [ha] at h
+
+theorem evalFrameCall_refuted (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches)
+    {w? : Option (SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy))}
+    (h : evalFrameCall p tbl i cobl maxBranches = .refuted w?) :
+    ¬ p.callOblHolds i cobl := by
+  dsimp [evalFrameCall] at h
+  cases hRes : p.resolveCalleeDepEnv? i cobl with
+  | none =>
+      intro ⟨_, hSome, _⟩
+      rw [hRes] at hSome
+      cases hSome
+  | some _ =>
+      simp only [hRes] at h
+      cases hd : dischargeCall p i cobl with
+      | proved | vacuous => simp [hd] at h
+      | refuted w => exact (dischargeCall_refuted p i cobl hd).2
+      | unknown =>
+          simp only [hd] at h
+          cases ha : arithDischargeCallWithTable p tbl i cobl maxBranches <;> simp [ha] at h
+
+/-- Evaluate all local `ensures` obligations of module `j` once against prefix table `tbl`. -/
+def evalModEnsuresFrame (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (j : Fin p.numMods) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    List (Σ mobl : ModObl p.pol (p.dag.impl j).impTys, FrameOutcome p (.ensures j mobl)) :=
+  (p.dag.impl j).contracts.localObls.map fun mobl =>
+    ⟨mobl, evalFrameEnsures p tbl j mobl proposeReach maxBranches⟩
+
+/-- Selective export-cut predicate extracted from module `j`'s already-evaluated `ensures`
+    `FrameOutcome`s: an export `name` is eligible for Symbolic Contract Cut iff EVERY local
+    `ensures` obligation of `name` in module `j` was certified `.proved`. -/
+def modCutAllowOfOutcomes {p : VerifiedProject} {j : Fin p.numMods}
+    (outcomes : List (Σ mobl : ModObl p.pol (p.dag.impl j).impTys, FrameOutcome p (.ensures j mobl))) :
+    String → Bool :=
+  let badNames : List String :=
+    outcomes.filterMap fun ⟨mobl, out⟩ =>
+      match out with
+      | .proved => none
+      | _       => some mobl.fnName
+  fun name => !badNames.contains name
+
+private theorem modCutAllowOfOutcomes_proved {p : VerifiedProject}
+    {tbl : ProjectSymTable p} {j : Fin p.numMods}
+    {proposeReach : ReachProposer p} {maxBranches : Nat}
+    {mobl : ModObl p.pol (p.dag.impl j).impTys}
+    (hm : mobl ∈ (p.dag.impl j).contracts.localObls)
+    (hAllow : modCutAllowOfOutcomes (evalModEnsuresFrame p tbl j proposeReach maxBranches) mobl.fnName = true) :
+    evalFrameEnsures p tbl j mobl proposeReach maxBranches = .proved := by
+  dsimp [modCutAllowOfOutcomes] at hAllow
+  cases hOut : evalFrameEnsures p tbl j mobl proposeReach maxBranches with
+  | proved => rfl
+  | refuted _ | vacuous | residual =>
+      have hInBad : mobl.fnName ∈
+          (evalModEnsuresFrame p tbl j proposeReach maxBranches).filterMap (fun ⟨m, out⟩ =>
+            match out with | .proved => none | _ => some m.fnName) := by
+        rw [List.mem_filterMap]
+        refine ⟨⟨mobl, evalFrameEnsures p tbl j mobl proposeReach maxBranches⟩, ?_, ?_⟩
+        · exact List.mem_map_of_mem hm
+        · simp [hOut]
+      have hContains :
+          ((evalModEnsuresFrame p tbl j proposeReach maxBranches).filterMap (fun ⟨m, out⟩ =>
+            match out with | .proved => none | _ => some m.fnName)).contains mobl.fnName = true :=
+        List.contains_iff_mem.mpr hInBad
+      rw [hContains] at hAllow
+      cases hAllow
+
+/-- State of the topological selective-frame pass up to module index `k` (`0 .. k - 1`):
+    - `tbl`: the incremental selective symbolic table cutting ONLY exports certified `.proved`
+      by `evalFrameEnsures` in modules `0 .. k - 1`;
+    - `trusted`: the exact selector recording which exports were cut at each `j < k`. -/
+structure FramePrefix (p : VerifiedProject) where
+  tbl     : ProjectSymTable p
+  trusted : (j : Fin p.numMods) → String → Bool
+
+/-- Single-module step of the canonical topological selective-frame pass: evaluates every local
+    `ensures` obligation of module `j` ONCE and advances `st.tbl` cutting ONLY certified exports. -/
+def frameStep (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat) (j : Fin p.numMods) (st : FramePrefix p) :
+    FramePrefix p ×
+    List (Σ mobl : ModObl p.pol (p.dag.impl j).impTys, FrameOutcome p (.ensures j mobl)) :=
+  let outcomes := evalModEnsuresFrame p st.tbl j proposeReach maxBranches
+  let allowCut := modCutAllowOfOutcomes outcomes
+  let nextTbl := buildSelectiveSymTableStep p allowCut j st.tbl
+  let nextTrusted : (m : Fin p.numMods) → String → Bool :=
+    fun m => if m = j then allowCut else st.trusted m
+  ({ tbl := nextTbl, trusted := nextTrusted }, outcomes)
+
+/-- Canonical prefix selective-frame state over modules `0 .. k - 1`. -/
+def buildFramePrefix (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (k : Nat) → k ≤ p.numMods → FramePrefix p
+  | 0, _      => { tbl := ⟨#[], [], 0⟩, trusted := fun _ _ => false }
+  | k + 1, hk =>
+      (frameStep p proposeReach maxBranches ⟨k, hk⟩
+        (buildFramePrefix p proposeReach maxBranches k (Nat.le_of_succ_le hk))).1
+
+/-- Core inductive invariant of `buildFramePrefix`: at EVERY `k ≤ p.numMods`,
+    1. `fp.tbl` equals `buildSelectiveSymTablePrefix p fp.trusted k hk`;
+    2. EVERY cut export in `0 .. k - 1` unconditionally satisfies its contract on concrete `p.eval`! -/
+theorem buildFramePrefix_inv (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods),
+      let fp := buildFramePrefix p proposeReach maxBranches k hk
+      fp.tbl = buildSelectiveSymTablePrefix p fp.trusted k hk ∧
+      SelectiveUpstreamContractsHold p fp.trusted k
+  | 0, _ => ⟨rfl, fun _ hj => absurd hj (Nat.not_lt_zero _)⟩
+  | k + 1, hk => by
+      have ih := buildFramePrefix_inv p proposeReach maxBranches k (Nat.le_of_succ_le hk)
+      rcases ih with ⟨hTblPrev, hUpPrev⟩
+      let fpPrev := buildFramePrefix p proposeReach maxBranches k (Nat.le_of_succ_le hk)
+      let cur : Fin p.numMods := ⟨k, hk⟩
+      let outcomes := evalModEnsuresFrame p fpPrev.tbl cur proposeReach maxBranches
+      let allowCut := modCutAllowOfOutcomes outcomes
+      let nextTrusted : (m : Fin p.numMods) → String → Bool :=
+        fun m => if m = cur then allowCut else fpPrev.trusted m
+      have hCongr :
+          buildSelectiveSymTablePrefix p fpPrev.trusted k (Nat.le_of_succ_le hk) =
+          buildSelectiveSymTablePrefix p nextTrusted k (Nat.le_of_succ_le hk) := by
+        apply buildSelectiveSymTablePrefix_congr
+        intro j hj
+        have hNe : j ≠ cur := fun hEq => Nat.ne_of_lt hj (congrArg Fin.val hEq)
+        simp [nextTrusted, hNe]
+      refine ⟨?_, ?_⟩
+      · change buildSelectiveSymTableStep p allowCut cur fpPrev.tbl =
+          buildSelectiveSymTableStep p (nextTrusted cur) cur
+            (buildSelectiveSymTablePrefix p nextTrusted k (Nat.le_of_succ_le hk))
+        have hCur : nextTrusted cur = allowCut := by simp [nextTrusted]
+        rw [hCur, hTblPrev, hCongr]
+      · intro j hj
+        change (p.dag.impl j).contracts.selectiveExportContractsHold (nextTrusted j)
+          (p.resolvePredEnv j) (p.evalDepEnv j) (p.eval j)
+        by_cases hlt : j.val < k
+        · have hNe : j ≠ cur := fun hEq => Nat.ne_of_lt hlt (congrArg Fin.val hEq)
+          simp only [nextTrusted, hNe, ↓reduceIte]
+          exact hUpPrev j hlt
+        · have hjEq : j = cur := Fin.ext (Nat.le_antisymm (Nat.lt_succ_iff.mp hj) (Nat.not_lt.mp hlt))
+          subst hjEq
+          simp only [nextTrusted, ↓reduceIte]
+          apply verifiedProject_selective_contracts_of_localObls p cur allowCut
+          intro mobl hm hAllow
+          have hPrv := modCutAllowOfOutcomes_proved hm hAllow
+          rw [hTblPrev] at hPrv
+          exact evalFrameEnsures_proved p fpPrev.trusted cur mobl proposeReach maxBranches hUpPrev hPrv
+
+/-- Evaluate any `ProjectObl p` against the canonical prefix selective-frame table. -/
+def evalFrameObl (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (o : ProjectObl p) → FrameOutcome p o
+  | .ensures i mobl =>
+      let fp := buildFramePrefix p proposeReach maxBranches i.val (Nat.le_of_lt i.isLt)
+      evalFrameEnsures p fp.tbl i mobl proposeReach maxBranches
+  | .call i cobl =>
+      let fp := buildFramePrefix p proposeReach maxBranches i.val (Nat.le_of_lt i.isLt)
+      evalFrameCall p fp.tbl i cobl maxBranches
+
+theorem evalFrameObl_proved (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) (o : ProjectObl p)
+    (h : evalFrameObl p proposeReach maxBranches o = .proved) :
+    ProjectObl.holds p o := by
+  cases o with
+  | ensures i mobl =>
+      dsimp [evalFrameObl] at h
+      rcases buildFramePrefix_inv p proposeReach maxBranches i.val (Nat.le_of_lt i.isLt) with ⟨hTbl, hUp⟩
+      rw [hTbl] at h
+      exact evalFrameEnsures_proved p _ i mobl proposeReach maxBranches hUp h
+  | call i cobl =>
+      dsimp [evalFrameObl] at h
+      rcases buildFramePrefix_inv p proposeReach maxBranches i.val (Nat.le_of_lt i.isLt) with ⟨hTbl, hUp⟩
+      rw [hTbl] at h
+      exact evalFrameCall_proved p _ i cobl maxBranches hUp h
+
+theorem evalFrameObl_refuted (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) (o : ProjectObl p)
+    {w? : Option (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy))}
+    (h : evalFrameObl p proposeReach maxBranches o = .refuted w?) :
+    ¬ ProjectObl.holds p o := by
+  cases o with
+  | ensures i mobl => exact evalFrameEnsures_refuted p _ i mobl proposeReach maxBranches h
+  | call i cobl    => exact evalFrameCall_refuted p _ i cobl maxBranches h
+
+/-- **Unified Selective-Frame `Residual.Tool` (`frameTool`)**:
+    genuine `Residual.Tool (ProjectObl.holds p)` unifying finite-domain discharge, syntactic
+    discharge, vacuity-guarded arithmetic discharge, and selective Symbolic Contract Cut across
+    BOTH `ensures` and `callRequires`/`refinement` obligations! -/
+def frameTool (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    Tool (ProjectObl.holds p) where
+  run o := (evalFrameObl p proposeReach maxBranches o).toVerdict
+  sound_exact o Δ h := by
+    cases hOut : evalFrameObl p proposeReach maxBranches o with
+    | proved =>
+        rw [hOut] at h
+        cases h
+        exact ⟨fun _ => evalFrameObl_proved p proposeReach maxBranches o hOut,
+               fun _ _ hx => nomatch hx⟩
+    | refuted _ =>
+        rw [hOut] at h
+        cases h
+    | vacuous | residual =>
+        rw [hOut] at h
+        cases h
+        exact ⟨fun hΔ => hΔ o (List.mem_cons_self ..),
+               fun ho x hx => by have := List.mem_singleton.mp hx; simpa [this] using ho⟩
+  sound_approx o _ h := by
+    cases hOut : evalFrameObl p proposeReach maxBranches o <;> simp [hOut, FrameOutcome.toVerdict] at h
+  sound_refute o h := by
+    cases hOut : evalFrameObl p proposeReach maxBranches o with
+    | refuted _ => exact evalFrameObl_refuted p proposeReach maxBranches o hOut
+    | proved | vacuous | residual => simp [hOut, FrameOutcome.toVerdict] at h
+
+theorem frameTool_isExact (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (frameTool p proposeReach maxBranches).IsExact := by
+  intro o Δ h
+  dsimp [frameTool] at h
+  cases hOut : evalFrameObl p proposeReach maxBranches o <;> simp [hOut, FrameOutcome.toVerdict] at h
+
+theorem frameTool_sound_discharged (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) (o : ProjectObl p)
+    (h : (frameTool p proposeReach maxBranches).run o = .exact []) :
+    ProjectObl.holds p o :=
+  ((frameTool p proposeReach maxBranches).sound_exact o [] h).mp (fun _ hx => nomatch hx)
+
+theorem frameTool_sound_refuted (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) (o : ProjectObl p)
+    (h : (frameTool p proposeReach maxBranches).run o = .refuted) :
+    ¬ ProjectObl.holds p o :=
+  (frameTool p proposeReach maxBranches).sound_refute o h
+
+/-- Applying `frameTool` to `verifiedProject_transitive_contracts_cert` shrinks the residual
+    checklist `Γ` via `Residual.Tool.applyCert`. -/
+theorem frameTool_apply_transitive_cert (p : VerifiedProject) (root : Fin p.numMods)
+    (proposeReach : ReachProposer p) (res : List (ProjectObl p))
+    (maxBranches : Nat := arithMaxBranches)
+    (hRun : (runAll (frameTool p proposeReach maxBranches).run
+      (p.transitiveEnsuresObls root)).residual? = some res) :
+    Cert (ProjectObl.holds p) res
+      (∀ k, Reachable p.dag root k →
+        (p.dag.impl k).contracts.allExportContractsHold
+          (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) :=
+  (frameTool p proposeReach maxBranches).applyCert
+    (verifiedProject_transitive_contracts_cert p root) hRun
+
+/-- Applying `frameTool` to `verifiedProject_all_project_cert` shrinks the whole-project residual
+    checklist `Γ` (`ensures` + `callObls`) via `Residual.Tool.applyCert`. -/
+theorem frameTool_apply_all_cert (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (res : List (ProjectObl p))
+    (maxBranches : Nat := arithMaxBranches)
+    (hRun : (runAll (frameTool p proposeReach maxBranches).run p.allProjectObls).residual? = some res) :
+    Cert (ProjectObl.holds p) res
+      ((∀ k : Fin p.numMods,
+         (p.dag.impl k).contracts.allExportContractsHold
+           (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) ∧
+       (∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+         p.callOblHolds k cobl)) :=
+  (frameTool p proposeReach maxBranches).applyCert (verifiedProject_all_project_cert p) hRun
+
+/-- **Complete Layer-2 Verification Pipeline Tool (`verifiedPipelineTool`)**:
+    composes the selective-frame discharger (`frameTool`) with the theorem-backed witness refuter
+    (`projectWitnessTool`) via `Residual.Tool.comp`. -/
+def verifiedPipelineTool (p : VerifiedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    Tool (ProjectObl.holds p) :=
+  (frameTool p proposeReach maxBranches).comp (projectWitnessTool p proposeRefute)
+
+theorem verifiedPipelineTool_isExact (p : VerifiedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (verifiedPipelineTool p proposeReach proposeRefute maxBranches).IsExact := by
+  intro o Δ h
+  dsimp [verifiedPipelineTool, Tool.comp] at h
+  cases h1 : (frameTool p proposeReach maxBranches).run o with
+  | refuted => rw [h1] at h; cases h
+  | approx _ => exact absurd h1 (frameTool_isExact p proposeReach maxBranches o _)
+  | exact Δ1 =>
+      rw [h1] at h
+      exact absurd h (runAll_no_approx (projectWitnessTool p proposeRefute)
+        (projectWitnessTool_isExact p proposeRefute) Δ1 Δ)
+
+/-- Applying `verifiedPipelineTool` to `verifiedProject_all_project_cert` produces a machine-checked
+    `Residual.Cert` over the exact residual checklist `res`. -/
+theorem verifiedPipelineTool_apply_all_cert (p : VerifiedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (res : List (ProjectObl p))
+    (maxBranches : Nat := arithMaxBranches)
+    (hRun : (runAll (verifiedPipelineTool p proposeReach proposeRefute maxBranches).run
+      p.allProjectObls).residual? = some res) :
+    Cert (ProjectObl.holds p) res
+      ((∀ k : Fin p.numMods,
+         (p.dag.impl k).contracts.allExportContractsHold
+           (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) ∧
+       (∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+         p.callOblHolds k cobl)) :=
+  (verifiedPipelineTool p proposeReach proposeRefute maxBranches).applyCert
+    (verifiedProject_all_project_cert p) hRun
+
+/-- End-to-end whole-project `GradedCert` over the residual checklist `res` remaining after
+    `verifiedPipelineTool` (`frameTool.comp projectWitnessTool`). -/
+theorem verifiedPipelineTool_gradedCert (p : VerifiedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (stratum : ProjectObl p → Stratum)
+    (res : List (ProjectObl p))
+    (maxBranches : Nat := arithMaxBranches)
+    (hRun : (runAll (verifiedPipelineTool p proposeReach proposeRefute maxBranches).run
+      p.allProjectObls).residual? = some res) :
+    GradedCert (ProjectObl.holds p)
+      stratum res (checklistStratum stratum res)
+      ((∀ k : Fin p.numMods,
+         (p.dag.impl k).contracts.allExportContractsHold
+           (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) ∧
+       (∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+         p.callOblHolds k cobl)) :=
+  GradedCert.ofCert stratum
+    (verifiedPipelineTool_apply_all_cert p proposeReach proposeRefute res maxBranches hRun)
 
 end SoundTs

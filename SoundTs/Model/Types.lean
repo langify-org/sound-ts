@@ -216,6 +216,14 @@ def strEnumToRTy : List String → RTy tsPrimSig
   | [_]         => .base .unit
   | _ :: s :: rest => .sum (.base .unit) (strEnumToRTy (s :: rest))
 
+/-- Decode a tight right-nested `strEnumToRTy` runtime value back into its literal string tag. -/
+def strEnumTagVal {ρ : String → Type} :
+    (ls : List String) → SemTy ρ (strEnumToRTy ls) → String
+  | [],          _       => ""
+  | [s],         _       => s
+  | s :: _ :: _, .inl _  => s
+  | _ :: s :: r, .inr v  => strEnumTagVal (s :: r) v
+
 mutual
   def BaseTy.toRTy : BaseTy → RTy tsPrimSig
     | .str        => .base .str
