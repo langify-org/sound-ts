@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { checkSources } from "@sound-ts/cli";
-import { Eff, type EffTraceEvent } from "sound-ts";
+import { Eff, Shape, boundary, type Capability, type EffTraceEvent, type Resource } from "sound-ts";
 
 describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket / Eff.run / Eff.runTraced)", () => {
   it("keeps Eff.do 100% cold: factory is never invoked until Eff.run and runs freshly on Eff.par(job, job) and repeated runs", async () => {
     let factoryCalls = 0;
     let tickCalls = 0;
-    const tick = Eff.capability("tick", (tag: string) => {
+    const tick = Eff.capability("tick", Shape.str, (tag: string) => {
       tickCalls += 1;
       return `${tag}#${tickCalls}`;
     });
@@ -49,6 +49,7 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
     const events: string[] = [];
     const db = Eff.resource(
       "db",
+      Shape.record({ conn: Shape.str }),
       async (id: string) => {
         if (id === "bad-acquire") {
           throw new Error("cannot-connect");
@@ -60,7 +61,7 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
         events.push(`rel:${h.conn}`);
       },
     );
-    const boom = Eff.capability("boom", (_x: string): string => {
+    const boom = Eff.capability("boom", Shape.str, (_x: string): string => {
       throw new Error("boom-thrown");
     });
 
@@ -101,13 +102,14 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
     let siblingReleased = false;
     const slowRes = Eff.resource(
       "slow",
+      Shape.str,
       async (name: string) => name,
       async () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
         siblingReleased = true;
       },
     );
-    const slowStep = Eff.capability("slowStep", async (x: string) => {
+    const slowStep = Eff.capability("slowStep", Shape.str, async (x: string) => {
       await new Promise((resolve) => setTimeout(resolve, 15));
       return x;
     });
@@ -123,17 +125,217 @@ describe("Algebraic Effects — Cold V8 Runtime (Eff.do / Eff.par / Eff.bracket 
   });
 
   it("Eff.runTraced supports explicit concurrent mode alongside default deterministic sequential mode", async () => {
-    const ping = Eff.capability("ping", (x: string) => `pong:${x}`);
+    const ping = Eff.capability("ping", Shape.str, (x: string) => `pong:${x}`);
     const prog = Eff.par(ping("a"), ping("b"));
     const seq = await Eff.runTraced(prog);
     const conc = await Eff.runTraced(prog, { mode: "concurrent" });
     assert.deepEqual(seq.outcome, { kind: "ok", value: { left: "pong:a", right: "pong:b" } });
     assert.deepEqual(conc.outcome, { kind: "ok", value: { left: "pong:a", right: "pong:b" } });
+    assert.equal(Object.isFrozen(seq.outcome), true);
+    assert.equal(Object.isFrozen(seq.outcome.kind === "ok" ? seq.outcome.value : undefined), true);
     assert.equal(seq.trace.length, 2);
     assert.equal(conc.trace.length, 2);
     const names = (t: readonly EffTraceEvent[]) =>
       t.map((e) => (e.kind === "ext" ? e.arg : "")).sort();
     assert.deepEqual(names(conc.trace), ["a", "b"]);
+  });
+
+  it("quarantines invalid inbound capability responses (bad union tag, number vs bigint, extra field, failed Shape.refined) without entering continuation or trace", async () => {
+    const NonNegShape = Shape.refined(Shape.big, (n) => n >= 0n);
+    const RespShape = Shape.union("kind", {
+      charged: Shape.record({ cents: NonNegShape }),
+      declined: Shape.record({ reason: Shape.str }),
+    });
+
+    const badPayloads: readonly (readonly [string, unknown])[] = [
+      ["bad union tag", { kind: "hacked", cents: 10n }],
+      ["number instead of bigint", { kind: "charged", cents: 10 }],
+      ["extra field", { kind: "charged", cents: 10n, extra: true }],
+      ["failed Shape.refined predicate", { kind: "charged", cents: -5n }],
+      ["lone surrogate string", { kind: "declined", reason: "\uD800" }],
+      ["null payload", null],
+    ];
+
+    for (const [label, payload] of badPayloads) {
+      let continuationEntered = false;
+      const cap = Eff.capability("pay", RespShape, async (_req: string) => payload as never);
+      const prog = Eff.do(function* () {
+        const res = yield* cap("ord-1");
+        continuationEntered = true;
+        return res.kind;
+      });
+      const traced = await Eff.runTraced(prog);
+      assert.equal(continuationEntered, false, `${label}: invalid payload must never enter continuation`);
+      assert.equal(traced.outcome.kind, "err", `${label}: expected err outcome`);
+      assert.match(traced.outcome.reason, /capability 'pay' returned invalid value/, label);
+      assert.deepEqual(traced.trace, [], `${label}: invalid response must not emit ext trace event`);
+    }
+
+    // Constructor guards: forged non-Shape rejected at capability/resource creation time
+    assert.throws(
+      () => Eff.capability("bad", {} as unknown as typeof Shape.str, (x: string) => x),
+      TypeError,
+    );
+    assert.throws(
+      () => Eff.resource("bad", {} as unknown as typeof Shape.str, (x: string) => x, () => {}),
+      TypeError,
+    );
+  });
+
+  it("deep-clones & deep-freezes mutable objects returned by capabilities & resources and final Eff.run results", async () => {
+    const sharedMutable = { nested: { score: 10n } };
+    const fetchObj = Eff.capability(
+      "fetchObj",
+      Shape.record({ nested: Shape.record({ score: Shape.big }) }),
+      (_k: string) => sharedMutable,
+    );
+
+    let seenInside: { readonly nested: { readonly score: bigint } } | undefined;
+    const prog = Eff.do(function* () {
+      const val = yield* fetchObj("k");
+      assert.equal(Object.isFrozen(val), true);
+      assert.equal(Object.isFrozen(val.nested), true);
+      // Mutating outer handler's object after return MUST NOT affect frozen copy inside Eff!
+      sharedMutable.nested.score = 9999n;
+      seenInside = val;
+      return { wrapped: { value: val.nested.score } };
+    });
+
+    const out = await Eff.run(prog);
+    assert.equal(out.kind, "ok");
+    assert.equal(seenInside?.nested.score, 10n);
+    assert.deepEqual(out.value, { wrapped: { value: 10n } });
+    assert.equal(Object.isFrozen(out.value), true);
+    assert.equal(Object.isFrozen(out.value.wrapped), true);
+  });
+
+  it("quarantines invalid resource handles from acquire cleanly WITHOUT calling release", async () => {
+    let releaseCalls = 0;
+    let useEntered = false;
+    const NonEmptyId = Shape.refined(Shape.str, (s) => s.length > 0);
+    const HandleShape = Shape.record({ txId: NonEmptyId });
+
+    const badRes = Eff.resource(
+      "tx",
+      HandleShape,
+      async (mode: string) =>
+        (mode === "empty" ? { txId: "" } : { txId: "ok", extra: 1 }) as unknown as {
+          readonly txId: string;
+        },
+      async () => {
+        releaseCalls += 1;
+      },
+    );
+
+    for (const mode of ["empty", "extra"]) {
+      const r = await Eff.runTraced(
+        Eff.bracket(badRes, mode, (h) => {
+          useEntered = true;
+          return Eff.pure(h.txId);
+        }),
+      );
+      assert.equal(r.outcome.kind, "err");
+      assert.match(r.outcome.reason, /resource 'tx' acquired invalid handle/);
+      assert.deepEqual(r.trace, []);
+    }
+    assert.equal(useEntered, false);
+    assert.equal(releaseCalls, 0);
+
+    // Valid mutable handle is deep-frozen for BOTH use and release
+    const rawHandle = { txId: "tx-42" };
+    let releasedTxId = "";
+    const goodRes = Eff.resource(
+      "tx",
+      HandleShape,
+      async (_arg: string) => rawHandle,
+      async (h) => {
+        assert.equal(Object.isFrozen(h), true);
+        releasedTxId = h.txId;
+      },
+    );
+    const okRun = await Eff.runTraced(
+      Eff.bracket(goodRes, "go", (h) => {
+        assert.equal(Object.isFrozen(h), true);
+        rawHandle.txId = "mutated-outer";
+        return Eff.pure(h.txId);
+      }),
+    );
+    assert.deepEqual(okRun.outcome, { kind: "ok", value: "tx-42" });
+    assert.equal(releasedTxId, "tx-42");
+  });
+
+  it("boundary([DataShapes...], (data..., caps...): Eff<...>) validates data, quarantines cap records, and rejects raw functions/hazards", async () => {
+    const NonNegShape = Shape.refined(Shape.big, (n) => n >= 0n);
+    const logCap = Eff.capability("log", Shape.str, (s: string) => `logged:${s}`);
+    const dbRes = Eff.resource(
+      "db",
+      Shape.record({ id: Shape.str }),
+      (k: string) => ({ id: k }),
+      () => {},
+    );
+
+    type MyCaps = {
+      readonly log: Capability<"log", string, string>;
+      readonly db: Resource<"db", string, { readonly id: string }>;
+    };
+
+    const entry = boundary(
+      [NonNegShape],
+      (n, caps: MyCaps): Eff<"log" | "db", string> =>
+        Eff.bracket(caps.db, "h1", (h) =>
+          Eff.do(function* () {
+            const msg = yield* caps.log(`${h.id}:${n}`);
+            return msg;
+          }),
+        ),
+    );
+
+    const capsObj = { log: logCap, db: dbRes };
+    const eff = entry(5n, capsObj);
+    // Mutating caller's caps object after boundary call MUST NOT affect the frozen clone!
+    (capsObj as { log: unknown }).log = () => Eff.pure("hijacked");
+    const runOk = await Eff.run(eff);
+    assert.deepEqual(runOk, { kind: "ok", value: "logged:h1:5" });
+
+    // Rejects invalid data arg, wrong arity, raw function cap, forged resource, getter/symbol/empty/cyclic caps, non-Eff return
+    assert.throws(() => entry(-1n, { log: logCap, db: dbRes }), TypeError);
+    assert.throws(() => (entry as (...a: unknown[]) => unknown)(5n), TypeError);
+    assert.throws(
+      () => entry(5n, { log: ((s: string) => Eff.pure(s)) as MyCaps["log"], db: dbRes }),
+      TypeError,
+    );
+    assert.throws(
+      () => entry(5n, { log: logCap, db: {} as MyCaps["db"] }),
+      TypeError,
+    );
+    const getterCaps = {
+      get log() {
+        return logCap;
+      },
+      db: dbRes,
+    };
+    assert.throws(() => entry(5n, getterCaps as MyCaps), TypeError);
+    const symCaps = { log: logCap, db: dbRes, [Symbol("k")]: logCap };
+    assert.throws(() => entry(5n, symCaps as MyCaps), TypeError);
+    assert.throws(() => entry(5n, {} as MyCaps), TypeError);
+    const cyclicCaps: Record<string, unknown> = { log: logCap };
+    cyclicCaps["self"] = cyclicCaps;
+    assert.throws(() => entry(5n, cyclicCaps as MyCaps), TypeError);
+
+    // Non-Eff return from effectful boundary with trailing cap param MUST throw TypeError
+    const forgedNonEff = boundary(
+      [Shape.str],
+      ((_s: string, _c: MyCaps) => "not-an-eff") as unknown as (
+        s: string,
+        c: MyCaps,
+      ) => Eff<"log", string>,
+    );
+    assert.throws(() => forgedNonEff("hi", { log: logCap, db: dbRes }), TypeError);
+
+    // 0-cap Eff boundary works cleanly
+    const pureEffEntry = boundary([NonNegShape], (n): Eff<never, bigint> => Eff.pure(n + 1n));
+    assert.deepEqual(await Eff.run(pureEffEntry(4n)), { kind: "ok", value: 5n });
+    assert.throws(() => pureEffEntry(-1n), TypeError);
   });
 });
 
@@ -526,18 +728,11 @@ export const f = (): Eff<never, bigint> => {
       [
         "Eff.resource inside *.sound.ts",
         `
-import { Eff } from "sound-ts";
+import { Eff, Shape } from "sound-ts";
 export const f = (): Eff<never, bigint> => {
-  const r = Eff.resource("x", (a: string) => a, (_h: string) => {});
+  const r = Eff.resource("x", Shape.str, (a: string) => a, (_h: string) => {});
   return Eff.pure(1n);
 };
-`,
-      ],
-      [
-        "boundary returning Eff",
-        `
-import { Eff, Shape, boundary } from "sound-ts";
-export const f = boundary([Shape.big], (x): Eff<never, bigint> => Eff.pure(x));
 `,
       ],
     ];
@@ -551,6 +746,167 @@ export const f = boundary([Shape.big], (x): Eff<never, bigint> => Eff.pure(x));
         `${label}: ${JSON.stringify(res.diagnostics)}`,
       );
     }
+  });
+
+  it("supports boundary([DataShapes...], (data..., caps...): Eff<...>) with [boundary]/[internal] manifest, E_BOUNDARY_UNREFINED_SHAPE, and rejects Brand/Opaque/cap shapes", () => {
+    const okRes = checkSources({
+      "svc.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type Data, type InferShape, type Refined } from "sound-ts";
+
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+
+export type Caps = Data<{
+  log: Capability<"log", bigint, string>;
+}>;
+
+export const entryEff = boundary(
+  [NonNegShape],
+  (n: NonNeg, caps: Caps): Eff<"log", bigint> =>
+    Eff.do(function* () {
+      yield* caps.log(n);
+      return n + 1n;
+    }),
+);
+
+export const internalEff = (n: NonNeg, caps: Caps): Eff<"log", bigint> =>
+  Eff.do(function* () {
+    yield* caps.log(n);
+    return n;
+  });
+
+export const zeroCapBoundary = boundary(
+  [NonNegShape],
+  (n): Eff<never, bigint> => Eff.pure(n),
+);
+`,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    const mod = okRes.modules[0]!;
+    const byFn = new Map(mod.effects.map((e) => [e.fnName, e]));
+    assert.equal(byFn.get("entryEff")!.isBoundary, true);
+    assert.equal(byFn.get("internalEff")!.isBoundary, false);
+    assert.equal(byFn.get("zeroCapBoundary")!.isBoundary, true);
+    assert.match(okRes.manifest, /effect entryEff: \[boundary\] \(n: bigint\) => Eff<"log", bigint>/);
+    assert.match(okRes.manifest, /effect internalEff: \[internal\] \(n: bigint\) => Eff<"log", bigint>/);
+    assert.match(okRes.manifest, /effect zeroCapBoundary: \[boundary\] \(n: bigint\) => Eff<never, bigint>/);
+
+    // 1. Unrefined shape paired with refined data param -> E_BOUNDARY_UNREFINED_SHAPE
+    const unrefRes = checkSources({
+      "bad_unref.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type Refined } from "sound-ts";
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+type NonNeg = Refined<bigint, typeof isNonNeg>;
+export const f = boundary(
+  [Shape.big],
+  (n: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", bigint> =>
+    Eff.do(function* () { yield* log(n); return n; }),
+);
+`,
+    });
+    assert.equal(unrefRes.ok, false);
+    assert.equal(unrefRes.diagnostics?.[0]?.code, "E_BOUNDARY_UNREFINED_SHAPE");
+
+    // 2. Brand/Opaque data param in Eff boundary -> E_BOUNDARY_TYPE_MISMATCH
+    const brandRes = checkSources({
+      "bad_brand.sound.ts": `
+import { Brand, Eff, Shape, boundary, type Capability, type Infer } from "sound-ts";
+const Tok = Brand("Tok", Shape.str);
+type Tok = Infer<typeof Tok>;
+export const f = boundary(
+  [Shape.str],
+  (t: Tok, log: Capability<"log", string, string>): Eff<"log", string> => log(t),
+);
+`,
+    });
+    assert.equal(brandRes.ok, false);
+    assert.equal(brandRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 3. Passing a Shape for a capability param -> E_BOUNDARY_TYPE_MISMATCH
+    const capShapeRes = checkSources({
+      "bad_cap_shape.sound.ts": `
+import { Eff, Shape, boundary, type Capability } from "sound-ts";
+export const f = boundary(
+  [Shape.str, Shape.str],
+  (s: string, log: Capability<"log", string, string>): Eff<"log", string> => log(s),
+);
+`,
+    });
+    assert.equal(capShapeRes.ok, false);
+    assert.equal(capShapeRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+
+    // 4. Data parameter after capability parameter / missing Shape -> E_BOUNDARY_TYPE_MISMATCH
+    const orderRes = checkSources({
+      "bad_order.sound.ts": `
+import { Eff, Shape, boundary, type Capability } from "sound-ts";
+export const f = boundary(
+  [Shape.str],
+  (s: string, n: bigint, log: Capability<"log", string, string>): Eff<"log", bigint> =>
+    Eff.do(function* () { yield* log(s); return n; }),
+);
+`,
+    });
+    assert.equal(orderRes.ok, false);
+    assert.equal(orderRes.diagnostics?.[0]?.code, "E_BOUNDARY_TYPE_MISMATCH");
+  });
+
+  it("proves return-type Σ-refinement Eff<Cap, Refined<R, typeof inv>> at PROVED [P] via frozen Verify/Arith and refutes buggy return at REFUTED [P]", () => {
+    const okRes = checkSources({
+      "eff_ret_ok.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type InferShape, type Refined } from "sound-ts";
+
+const isPos = (n: bigint): boolean => n > 0n;
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+export type Pos = Refined<bigint, typeof isPos>;
+
+export const bump = boundary(
+  [NonNegShape],
+  (x: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", Pos> =>
+    Eff.do(function* () {
+      yield* log(x);
+      return x + 1n;
+    }),
+);
+`,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    const okMod = okRes.modules[0]!;
+    assert.equal(okMod.grade, "PROVED");
+    assert.equal(okMod.stratum, "[P]");
+    assert.equal(okMod.obligations.length, 1);
+    assert.equal(okMod.obligations[0]!.kind, "refinement");
+    assert.equal(okMod.obligations[0]!.fnName, "bump");
+    assert.equal(okMod.obligations[0]!.verdict, "PROVED");
+    assert.equal(okMod.obligations[0]!.stratum, "[P]");
+
+    const badRes = checkSources({
+      "eff_ret_bad.sound.ts": `
+import { Eff, Shape, boundary, type Capability, type InferShape, type Refined } from "sound-ts";
+
+const isPos = (n: bigint): boolean => n > 0n;
+const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+export type Pos = Refined<bigint, typeof isPos>;
+
+export const badBump = boundary(
+  [NonNegShape],
+  (x: NonNeg, log: Capability<"log", bigint, string>): Eff<"log", Pos> =>
+    Eff.do(function* () {
+      yield* log(x);
+      return x;
+    }),
+);
+`,
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.refuted?.length, 1);
+    assert.equal(badRes.refuted?.[0]?.fnName, "badBump");
+    assert.equal(badRes.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(badRes.refuted?.[0]?.stratum, "[P]");
   });
 
   it("gates Eff, Capability, and Resource strictly on imports from 'sound-ts'", () => {

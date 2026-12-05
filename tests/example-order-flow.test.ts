@@ -65,6 +65,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(serviceMod.effects.length, 1);
     const proc = serviceMod.effects[0]!;
     assert.equal(proc.fnName, "processOrder");
+    assert.equal(proc.isBoundary, true);
     assert.equal(proc.stratum, "[P]");
     assert.deepEqual(proc.allowedCaps, ["fraud", "stock", "gateway", "log"]);
     assert.deepEqual(proc.allowedRes, ["db"]);
@@ -75,7 +76,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(proc.allPurePublic, true);
     assert.match(
       res.manifest,
-      /effect processOrder\(.*\): Eff<.*> \[PROVED \[P\]: caps=\[fraud, stock, gateway, log\], res=\[db\], bracket-balanced, secret-noninterfering\]/,
+      /effect processOrder: \[boundary\] \(.*\) => Eff<.*> \[PROVED \[P\]: caps=\[fraud, stock, gateway, log\], res=\[db\], bracket-balanced, secret-noninterfering\]/,
     );
 
     const allObls = res.modules.flatMap((m) => m.obligations);
@@ -95,5 +96,6 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.match(run.stdout, /Effectful processOrder happy path:/);
     assert.match(run.stdout, /Effectful bracket cleanup on failure:/);
     assert.match(run.stdout, /Effectful Secret non-interference verified: observable trace events = 5/);
+    assert.match(run.stdout, /Effectful boundary & inbound Shape quarantine verified:/);
   });
 });

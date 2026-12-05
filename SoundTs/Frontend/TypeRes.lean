@@ -1014,22 +1014,96 @@ mutual
   termination_by fs => sizeOf fs
 end
 
-def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands) (sp : Span) :
+private def refDataEq {pol : BoundaryPolicy} (a b : RefDataTy pol) : Bool :=
+  if h : a.erased = b.erased then
+    let bOnA : RefOf pol a.erased := h ▸ b.ref
+    a.ref.coversRefs bOnA && bOnA.coversRefs a.ref
+  else false
+
+mutual
+  def ResolvedCapType.equiv {pol : BoundaryPolicy} :
+      ResolvedCapType pol → ResolvedCapType pol → Bool
+    | .cap n₁ a₁ r₁, .cap n₂ a₂ r₂ => n₁ == n₂ && refDataEq a₁ a₂ && refDataEq r₁ r₂
+    | .res n₁ a₁ h₁, .res n₂ a₂ h₂ => n₁ == n₂ && refDataEq a₁ a₂ && refDataEq h₁ h₂
+    | .capRecord fs₁, .capRecord fs₂ => capFieldsEquiv fs₁ fs₂
+    | _, _ => false
+
+  private def capFieldsEquiv {pol : BoundaryPolicy} :
+      List (String × ResolvedCapType pol) → List (String × ResolvedCapType pol) → Bool
+    | [], [] => true
+    | (k₁, c₁) :: t₁, (k₂, c₂) :: t₂ => k₁ == k₂ && c₁.equiv c₂ && capFieldsEquiv t₁ t₂
+    | _, _ => false
+end
+
+def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
+    (isBoundary : Bool) (sp : Span) :
     List RawParam →
     ElabM (List (String × RefDataTy (projectPol brands)) ×
            List (String × ResolvedCapType (projectPol brands)))
   | [] => pure ([], [])
   | p :: rest => do
       let tctx := env.typeResCtx
-      let some rawTy := p.ty?
-        | elabFail env.fp "E_SYNTAX" s!"Parameter '{p.name}' requires an explicit type annotation." sp
       let capNames := env.capTypeEnv.map (·.1)
-      let (restData, restCaps) ← resolveEffParams env sp rest
-      if isCapRawType capNames rawTy then
-        let capTy ← resolveCapType env.fp tctx sp rawTy
-        pure (restData, (p.name, capTy) :: restCaps)
+      let (restData, restCaps) ← resolveEffParams env isBoundary sp rest
+      if isBoundary then
+        match p.shape? with
+        | some rawShape =>
+            if let some rawAnn := p.ty? then
+              if isCapRawType capNames rawAnn then
+                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                  s!"Capability/resource parameter '{p.name}' cannot have a runtime Shape in boundary(...)." sp
+            if let some rawRhs := p.rhsTy? then
+              if isCapRawType capNames rawRhs then
+                elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                  s!"Capability/resource parameter '{p.name}' cannot have a runtime Shape in boundary(...)." sp
+            let shapeInfo ← resolveRawShape env.fp env.tagScope env.shapeScope env.pass1ShapeNames
+              (.attachRefined env.predResolver) sp rawShape
+            let shapeRef := shapeInfo.ty
+            if let some rawAnn := p.ty? then
+              let annRef ← resolveRawType env.fp tctx sp rawAnn
+              checkBoundaryRefMatch env.fp p.name sp shapeRef annRef
+            if let some rawRhs := p.rhsTy? then
+              let rhsRef ← resolveRawType env.fp tctx sp rawRhs
+              checkBoundaryRefMatch env.fp p.name sp shapeRef rhsRef
+            pure ((p.name, shapeRef) :: restData, restCaps)
+        | none =>
+            let some rawTy := p.ty?
+              | elabFail env.fp "E_SYNTAX"
+                  s!"Boundary effectful parameter '{p.name}' without a Shape must be an explicitly typed Capability/Resource parameter." sp
+            if !isCapRawType capNames rawTy then
+              elabFail env.fp "E_BOUNDARY_TYPE_MISMATCH"
+                s!"Boundary effectful data parameter '{p.name}' requires a matching Shape in boundary([shapes...], ...); all data parameters must precede capability parameters." sp
+            let capTy ← resolveCapType env.fp tctx sp rawTy
+            if let some rawRhs := p.rhsTy? then
+              if !isCapRawType capNames rawRhs then
+                elabFail env.fp "E_TYPE_MISMATCH"
+                  s!"Arrow parameter '{p.name}' must match capability/resource type." sp
+              let rhsCap ← resolveCapType env.fp tctx sp rawRhs
+              if !capTy.equiv rhsCap then
+                elabFail env.fp "E_TYPE_MISMATCH"
+                  s!"Arrow capability parameter '{p.name}' does not match function type." sp
+            pure (restData, (p.name, capTy) :: restCaps)
       else
-        let dataTy ← resolveRawType env.fp tctx sp rawTy
-        pure ((p.name, dataTy) :: restData, restCaps)
+        let some rawTy := p.ty?
+          | elabFail env.fp "E_SYNTAX" s!"Parameter '{p.name}' requires an explicit type annotation." sp
+        if isCapRawType capNames rawTy then
+          let capTy ← resolveCapType env.fp tctx sp rawTy
+          if let some rawRhs := p.rhsTy? then
+            if !isCapRawType capNames rawRhs then
+              elabFail env.fp "E_TYPE_MISMATCH"
+                s!"Arrow parameter '{p.name}' must match capability/resource type." sp
+            let rhsCap ← resolveCapType env.fp tctx sp rawRhs
+            if !capTy.equiv rhsCap then
+              elabFail env.fp "E_TYPE_MISMATCH"
+                s!"Arrow capability parameter '{p.name}' does not match function type." sp
+          pure (restData, (p.name, capTy) :: restCaps)
+        else
+          let dataTy ← resolveRawType env.fp tctx sp rawTy
+          if let some rawRhs := p.rhsTy? then
+            let rhsRef ← resolveRawType env.fp tctx sp rawRhs
+            if !refDataEq dataTy rhsRef then
+              elabFail env.fp "E_TYPE_MISMATCH"
+                s!"Arrow parameter '{p.name}' annotation does not match function type." sp
+          pure ((p.name, dataTy) :: restData, restCaps)
 
 end SoundTs

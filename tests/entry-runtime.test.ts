@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   Brand,
+  Eff,
   Opaque,
   Secret,
   Shape,
   boundary,
+  type Capability,
   type Data,
   type Infer,
   type InferShape,
   type Refined,
+  type Resource,
 } from "sound-ts";
 
 const AdminUser = Brand("AdminUser", Shape.record({ role: Shape.str, name: Shape.str }));
@@ -637,5 +640,51 @@ describe("SoundTS Stateless Runtime (Brand, Opaque, Secret, boundary)", () => {
     void _envKeyLeak;
     void _envMoneyLeak;
     void _badEnv;
+  });
+
+  it("enforces compile-time and runtime Effect boundary & capability Shape contracts", async () => {
+    const PosShape = Shape.refined(Shape.big, (n) => n > 0n);
+    const ResShape = Shape.record({ ok: Shape.bool });
+    type Caps = Data<{
+      ping: Capability<"ping", bigint, { readonly ok: boolean }>;
+      db: Resource<"db", string, string>;
+    }>;
+
+    const okEntry = boundary(
+      [PosShape],
+      (n, caps: Caps): Eff<"ping" | "db", boolean> =>
+        Eff.bracket(caps.db, "k", (_h) =>
+          Eff.do(function* () {
+            const r = yield* caps.ping(n);
+            return r.ok;
+          }),
+        ),
+    );
+
+    const caps: Caps = {
+      ping: Eff.capability("ping", ResShape, (n) => ({ ok: n > 0n })),
+      db: Eff.resource(
+        "db",
+        Shape.str,
+        (k) => `conn:${k}`,
+        () => {},
+      ),
+    };
+
+    const res = await Eff.run(okEntry(3n, caps));
+    assert.deepEqual(res, { kind: "ok", value: true });
+    assert.throws(() => okEntry(0n, caps), TypeError);
+    assert.throws(
+      () => okEntry(3n, { ...caps, ping: (() => Eff.pure({ ok: true })) as Caps["ping"] }),
+      TypeError,
+    );
+
+    // Compile-time checks: non-CapArg trailing param and non-Eff return with extra param rejected
+    // @ts-expect-error trailing non-capability parameter must be rejected by boundary
+    const _badTail = boundary([PosShape], (n: bigint, bad: bigint): Eff<never, bigint> => Eff.pure(n + bad));
+    // @ts-expect-error non-Eff return with trailing capability parameter must be rejected
+    const _badRet = boundary([PosShape], (n: bigint, _caps: Caps): bigint => n);
+    void _badTail;
+    void _badRet;
   });
 });

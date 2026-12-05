@@ -13,7 +13,7 @@ import {
   snapshotSources,
   type ScriptedEffHandler,
 } from "@sound-ts/cli";
-import { Eff } from "sound-ts";
+import { Eff, Shape } from "sound-ts";
 import type { TsProjectSnapshot } from "@sound-ts/cli/snapshot";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -658,6 +658,11 @@ describe("Effect Differential Oracle: Lean runScriptedValEff vs Node 26 V8 Eff.r
       readonly PaymentApiKey: { readonly conceal: (s: string) => unknown };
     };
     const serviceFlowMod = (await import(pathToFileURL(path.join(ORDER_FLOW_DIR, "service.sound.ts")).href)) as {
+      readonly FraudResShape: typeof Shape.str;
+      readonly StockResShape: typeof Shape.str;
+      readonly DbTxShape: typeof Shape.str;
+      readonly GatewayResShape: typeof Shape.str;
+      readonly LogResShape: typeof Shape.str;
       readonly processOrder: (input: unknown, caps: unknown) => ReturnType<typeof Eff.pure>;
     };
 
@@ -695,15 +700,24 @@ describe("Effect Differential Oracle: Lean runScriptedValEff vs Node 26 V8 Eff.r
         return h.value;
       };
       const caps = {
-        fraud: Eff.capability("fraud", (_arg: unknown) => dispatch(ext["fraud"]!)),
-        stock: Eff.capability("stock", (_arg: unknown) => dispatch(ext["stock"]!)),
+        fraud: Eff.capability("fraud", serviceFlowMod.FraudResShape as never, (_arg: unknown) =>
+          dispatch(ext["fraud"]!) as never,
+        ),
+        stock: Eff.capability("stock", serviceFlowMod.StockResShape as never, (_arg: unknown) =>
+          dispatch(ext["stock"]!) as never,
+        ),
         db: Eff.resource(
           "db",
-          (_arg: unknown) => dispatch(res["db"]!),
+          serviceFlowMod.DbTxShape as never,
+          (_arg: unknown) => dispatch(res["db"]!) as never,
           (_h: unknown) => {},
         ),
-        gateway: Eff.capability("gateway", (_arg: unknown) => dispatch(ext["gateway"]!)),
-        log: Eff.capability("log", (_arg: unknown) => dispatch(ext["log"]!)),
+        gateway: Eff.capability("gateway", serviceFlowMod.GatewayResShape as never, (_arg: unknown) =>
+          dispatch(ext["gateway"]!) as never,
+        ),
+        log: Eff.capability("log", serviceFlowMod.LogResShape as never, (_arg: unknown) =>
+          dispatch(ext["log"]!) as never,
+        ),
       };
       return Eff.runTraced(serviceFlowMod.processOrder(input, caps));
     };
@@ -860,6 +874,16 @@ describe("Effect Differential Oracle: Lean runScriptedValEff vs Node 26 V8 Eff.r
     assert.deepEqual(obs(leanA.trace), obs(leanB.trace));
     assert.deepEqual(obs(v8A.trace), obs(v8B.trace));
     assert.deepEqual(obs(v8A.trace), obs(leanA.trace));
+
+    // Boundary hardening on effectful processOrder: rejects bad NonNeg & raw forged cap function
+    assert.throws(() => serviceFlowMod.processOrder({ ...baseInput, balanceCents: -1n }, {}), TypeError);
+    assert.throws(
+      () =>
+        serviceFlowMod.processOrder(baseInput, {
+          fraud: () => Eff.pure({ allowed: true, score: 0n }),
+        }),
+      TypeError,
+    );
   });
 
   it("matches Lean runKernelEff and V8 Eff.runTraced on cold Eff.par(job, job) reuse with arg-dispatched cases", async () => {

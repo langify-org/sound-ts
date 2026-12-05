@@ -1152,13 +1152,24 @@ private def extractImport (fp : String) (sp : TsSpan) (cs : List TsCstNode) :
       fail fp "E_SYNTAX"
         "Unsupported import declaration (side-effect imports and import attributes 'with { ... }' are forbidden)." sp
 
-private def zipBoundaryParams (fp : String) (sp : TsSpan) :
-    List RawShape → List (String × Option RawType) → ExtractM (List RawParam)
-  | [], [] => pure []
-  | sh :: shs, (pName, pTy?) :: ps => do
-      pure ({ name := pName, ty? := pTy?, shape? := some sh } :: (← zipBoundaryParams fp sp shs ps))
-  | shs, ps =>
-      fail fp "E_SYNTAX" s!"boundary(...) has {shs.length} shape(s) but {ps.length} parameter(s)." sp
+private def isEffRawRet : RawType → Bool
+  | .eff _ _    => true
+  | .data inner => isEffRawRet inner
+  | _           => false
+
+private def zipBoundaryParamsAux :
+    List RawShape → List (String × Option RawType) → List RawParam
+  | [], ps => ps.map fun (pName, pTy?) => { name := pName, ty? := pTy?, shape? := none }
+  | sh :: shs, (pName, pTy?) :: ps =>
+      { name := pName, ty? := pTy?, shape? := some sh } :: zipBoundaryParamsAux shs ps
+  | _ :: _, [] => []
+
+private def zipBoundaryParams (fp : String) (sp : TsSpan) (allowTrailing : Bool)
+    (shs : List RawShape) (ps : List (String × Option RawType)) : ExtractM (List RawParam) :=
+  if shs.length == ps.length || (allowTrailing && shs.length ≤ ps.length) then
+    pure (zipBoundaryParamsAux shs ps)
+  else
+    fail fp "E_SYNTAX" s!"boundary(...) has {shs.length} shape(s) but {ps.length} parameter(s)." sp
 
 private def zipTypedArrowParams (fp : String) (sp : TsSpan) :
     List (String × RawType) → List (String × Option RawType) → ExtractM (List RawParam)
@@ -1170,15 +1181,24 @@ private def zipTypedArrowParams (fp : String) (sp : TsSpan) :
       fail fp "E_SYNTAX"
         s!"Function type has {ls.length} parameter(s), but arrow initializer has {rs.length}." sp
 
-private def zipTypedBoundaryParams (fp : String) (sp : TsSpan) :
-    List (String × RawType) → List RawShape → List (String × Option RawType) → ExtractM (List RawParam)
-  | [], [], [] => pure []
-  | (_, lhsTy) :: ls, sh :: shs, (pName, rhsTy?) :: rs => do
-      pure ({ name := pName, ty? := some lhsTy, rhsTy? := rhsTy?, shape? := some sh } ::
-        (← zipTypedBoundaryParams fp sp ls shs rs))
-  | ls, shs, rs =>
-      fail fp "E_SYNTAX"
-        s!"boundary(...) arity mismatch: type has {ls.length}, shapes has {shs.length}, arrow has {rs.length} parameter(s)." sp
+private def zipTypedBoundaryParamsAux :
+    List (String × RawType) → List RawShape → List (String × Option RawType) → List RawParam
+  | (_, lhsTy) :: ls, sh :: shs, (pName, rhsTy?) :: rs =>
+      { name := pName, ty? := some lhsTy, rhsTy? := rhsTy?, shape? := some sh } ::
+        zipTypedBoundaryParamsAux ls shs rs
+  | (_, lhsTy) :: ls, [], (pName, rhsTy?) :: rs =>
+      { name := pName, ty? := some lhsTy, rhsTy? := rhsTy?, shape? := none } ::
+        zipTypedBoundaryParamsAux ls [] rs
+  | _, _, _ => []
+
+private def zipTypedBoundaryParams (fp : String) (sp : TsSpan) (allowTrailing : Bool)
+    (ls : List (String × RawType)) (shs : List RawShape) (rs : List (String × Option RawType)) :
+    ExtractM (List RawParam) :=
+  if ls.length == rs.length && (shs.length == ls.length || (allowTrailing && shs.length ≤ ls.length)) then
+    pure (zipTypedBoundaryParamsAux ls shs rs)
+  else
+    fail fp "E_SYNTAX"
+      s!"boundary(...) arity mismatch: type has {ls.length}, shapes has {shs.length}, arrow has {rs.length} parameter(s)." sp
 
 private def isShapeExpr (n : TsCstNode) : Bool :=
   match (unwrapParens n).1 with
@@ -1268,7 +1288,9 @@ private def extractBuilderDecl (fp name : String) (exported : Bool) (sp : TsSpan
         let (shapes, arrowParams, retTy?, body) ← extractBoundaryParts fp sp initNode
         let some retTy := retTy?
           | fail fp "E_SYNTAX" "boundary(...) arrow function requires an explicit return type annotation." sp
-        pure (.fnDecl exported true name (← zipBoundaryParams fp sp shapes arrowParams) retTy body (toSpan sp) none none)
+        pure (.fnDecl exported true name
+          (← zipBoundaryParams fp sp (isEffRawRet retTy) shapes arrowParams)
+          retTy body (toSpan sp) none none)
       else if isIdentRaw "contract" callee then
         fail fp "E_SYNTAX" "contract(...) has been removed; use 'Refined<T, typeof ens, typeof req?>' instead." sp
       else if isIdentRaw "Sealed" callee then
@@ -1296,7 +1318,7 @@ private def extractTopFnFromLhs (fp name : String) (exported : Bool) (sp : TsSpa
   let unwrapped := (unwrapParens initNode).1
   if isBoundaryCall initNode then
     let (shapes, arrowParams, arrowRetTy?, body) ← extractBoundaryParts fp sp initNode
-    let merged ← zipTypedBoundaryParams fp sp lhsParams shapes arrowParams
+    let merged ← zipTypedBoundaryParams fp sp (isEffRawRet lhsRet) lhsParams shapes arrowParams
     pure (.fnDecl exported true name merged lhsRet body (toSpan sp) fnRef? arrowRetTy?)
   else if unwrapped.kind == "ArrowFunction" then
     let (arrowParams, arrowRetTy?, body) ← extractArrow fp s!"const {name}" unwrapped

@@ -142,6 +142,11 @@ export interface Resource<ResName extends string, Arg, Handle> {
   readonly [RES_HANDLE]: Handle;
 }
 
+export type CapArg =
+  | Capability<string, any, any>
+  | Resource<string, any, any>
+  | { readonly [key: string]: CapArg };
+
 export type EffRunResult<A> =
   | { readonly kind: "ok"; readonly value: A }
   | { readonly kind: "err"; readonly reason: string };
@@ -171,8 +176,43 @@ type ShapeNode =
     }
   | { readonly kind: "refined"; readonly inner: ShapeNode; readonly pred: (v: unknown) => boolean };
 
+interface CapMeta {
+  readonly name: string;
+  readonly resNode: ShapeNode;
+}
+
+interface ResNode {
+  readonly name: string;
+  readonly handleNode: ShapeNode;
+  readonly acquire: (arg: unknown) => unknown | Promise<unknown>;
+  readonly release: (handle: unknown) => void | Promise<void>;
+}
+
+type EffNode =
+  | { readonly kind: "pure"; readonly value: unknown }
+  | { readonly kind: "fail"; readonly reason: string }
+  | {
+      readonly kind: "ext";
+      readonly name: string;
+      readonly arg: unknown;
+      readonly resNode: ShapeNode;
+      readonly handler: (arg: unknown) => unknown | Promise<unknown>;
+    }
+  | { readonly kind: "bind"; readonly m: Eff<string, unknown>; readonly k: (v: unknown) => Eff<string, unknown> }
+  | { readonly kind: "par"; readonly left: Eff<string, unknown>; readonly right: Eff<string, unknown> }
+  | {
+      readonly kind: "bracket";
+      readonly res: ResNode;
+      readonly arg: unknown;
+      readonly use: (handle: unknown) => Eff<string, unknown>;
+    }
+  | { readonly kind: "gen"; readonly factory: () => Generator<Eff<string, unknown>, unknown, any> };
+
 const shapeVault = new WeakMap<object, ShapeNode>();
 const secretVault = new WeakMap<object, ShapeNode>();
+const capVault = new WeakMap<Function, CapMeta>();
+const resVault = new WeakMap<object, ResNode>();
+const effVault = new WeakMap<object, EffNode>();
 const FAIL = Symbol("SOUNDTS_VALIDATE_FAIL");
 
 function registerShape<T>(node: ShapeNode): Shape<T> {
@@ -526,10 +566,85 @@ export function Secret<const Name extends string, T extends string | bigint | bo
   return secret;
 }
 
+type ShapeTupleValues<Shapes extends readonly Shape<any>[]> = {
+  [K in keyof Shapes]: InferShape<Shapes[K]>;
+};
+
+type ValidEffCapTail<Data extends readonly unknown[], All extends readonly unknown[]> =
+  Data extends readonly [infer DH, ...infer DT]
+    ? All extends readonly [infer AH, ...infer AT]
+      ? [DH] extends [AH]
+        ? ValidEffCapTail<DT, AT>
+        : never
+      : never
+    : All extends readonly [CapArg, ...CapArg[]]
+      ? All
+      : never;
+
+function validateCapArg(input: unknown, context: string, active: WeakSet<object>): unknown {
+  if (typeof input === "function") {
+    if (capVault.has(input)) return input;
+    throw new TypeError(
+      `${context}: unrecognized or raw capability function (must be created with Eff.capability).`,
+    );
+  }
+  if (typeof input === "object" && input !== null) {
+    if (resVault.has(input)) return input;
+    if (!isPlainObject(input)) {
+      throw new TypeError(`${context}: expected a Capability, Resource, or plain capability record.`);
+    }
+    if (active.has(input)) {
+      throw new TypeError(`${context}: cyclic capability record is not allowed.`);
+    }
+    if (Object.getOwnPropertySymbols(input).length > 0) {
+      throw new TypeError(`${context}: symbol properties are not allowed on capability records.`);
+    }
+    const ownNames = Object.getOwnPropertyNames(input);
+    if (ownNames.length === 0) {
+      throw new TypeError(`${context}: capability record cannot be empty.`);
+    }
+    active.add(input);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const key of ownNames) {
+        if (key === "__proto__") {
+          throw new TypeError(`${context}: '__proto__' field is forbidden in capability record.`);
+        }
+        const desc = Object.getOwnPropertyDescriptor(input, key);
+        if (!desc || !("value" in desc) || !desc.enumerable) {
+          throw new TypeError(
+            `${context}: capability record field '${key}' must be an enumerable data property.`,
+          );
+        }
+        defineFrozenProp(out, key, validateCapArg(desc.value, `${context}.${key}`, active));
+      }
+      return Object.freeze(out);
+    } finally {
+      active.delete(input);
+    }
+  }
+  throw new TypeError(`${context}: expected a Capability, Resource, or plain capability record.`);
+}
+
 export function boundary<const Shapes extends readonly Shape<any>[], R>(
   argShapes: Shapes,
-  fn: (...args: { [K in keyof Shapes]: InferShape<Shapes[K]> }) => R,
-): (...args: { [K in keyof Shapes]: InferShape<Shapes[K]> }) => R {
+  fn: (...args: ShapeTupleValues<Shapes>) => R,
+): (...args: ShapeTupleValues<Shapes>) => R;
+export function boundary<
+  const Shapes extends readonly Shape<any>[],
+  All extends readonly [...ShapeTupleValues<Shapes>, ...any[]],
+  Cap extends string,
+  A,
+>(
+  argShapes: Shapes,
+  fn: (...args: All) => Eff<Cap, A>,
+  ..._check: ValidEffCapTail<ShapeTupleValues<Shapes>, All> extends never ? [never] : []
+): (...args: All) => Eff<Cap, A>;
+export function boundary(
+  argShapes: readonly Shape<any>[],
+  fn: (...args: any[]) => unknown,
+  ..._check: never[]
+): (...args: any[]) => unknown {
   if (!Array.isArray(argShapes)) {
     throw new TypeError("boundary: argShapes must be an array of Shape descriptors.");
   }
@@ -537,13 +652,20 @@ export function boundary<const Shapes extends readonly Shape<any>[], R>(
     throw new TypeError("boundary: second argument must be a function.");
   }
   const nodes = argShapes.map((s, idx) => getShapeNode(s, `boundary.arg[${idx}]`));
-  return ((...args: unknown[]): R => {
-    if (args.length !== nodes.length) {
+  if (fn.length < nodes.length) {
+    throw new TypeError(
+      `boundary: expected function with at least ${nodes.length} parameter(s), got ${fn.length}.`,
+    );
+  }
+  const totalArity = fn.length;
+  const hasCapParams = totalArity > nodes.length;
+  return (...args: unknown[]): unknown => {
+    if (args.length !== totalArity) {
       throw new TypeError(
-        `SoundTS boundary: expected ${nodes.length} argument(s), got ${args.length}.`,
+        `SoundTS boundary: expected ${totalArity} argument(s), got ${args.length}.`,
       );
     }
-    const validated: unknown[] = new Array(nodes.length);
+    const validated: unknown[] = new Array(totalArity);
     for (let i = 0; i < nodes.length; i++) {
       const v = validateAndFreeze(nodes[i]!, args[i], new WeakSet());
       if (v === FAIL) {
@@ -551,40 +673,22 @@ export function boundary<const Shapes extends readonly Shape<any>[], R>(
       }
       validated[i] = v;
     }
-    const result = (fn as (...a: unknown[]) => R)(...validated);
-    return cloneAndFreezeValue(result, new WeakSet()) as R;
-  }) as (...args: { [K in keyof Shapes]: InferShape<Shapes[K]> }) => R;
+    for (let i = nodes.length; i < totalArity; i++) {
+      validated[i] = validateCapArg(args[i], `SoundTS boundary: argument ${i}`, new WeakSet());
+    }
+    const result = fn(...validated);
+    if (hasCapParams) {
+      getEffNode(result, "SoundTS boundary");
+      return result;
+    }
+    if (typeof result === "object" && result !== null && effVault.has(result)) {
+      return result;
+    }
+    return cloneAndFreezeValue(result, new WeakSet());
+  };
 }
 
 // --- Cold Algebraic Effect Descriptor Vault & V8 Runners ---
-
-interface ResNode {
-  readonly name: string;
-  readonly acquire: (arg: unknown) => unknown | Promise<unknown>;
-  readonly release: (handle: unknown) => void | Promise<void>;
-}
-
-type EffNode =
-  | { readonly kind: "pure"; readonly value: unknown }
-  | { readonly kind: "fail"; readonly reason: string }
-  | {
-      readonly kind: "ext";
-      readonly name: string;
-      readonly arg: unknown;
-      readonly handler: (arg: unknown) => unknown | Promise<unknown>;
-    }
-  | { readonly kind: "bind"; readonly m: Eff<string, unknown>; readonly k: (v: unknown) => Eff<string, unknown> }
-  | { readonly kind: "par"; readonly left: Eff<string, unknown>; readonly right: Eff<string, unknown> }
-  | {
-      readonly kind: "bracket";
-      readonly res: ResNode;
-      readonly arg: unknown;
-      readonly use: (handle: unknown) => Eff<string, unknown>;
-    }
-  | { readonly kind: "gen"; readonly factory: () => Generator<Eff<string, unknown>, unknown, any> };
-
-const effVault = new WeakMap<object, EffNode>();
-const resVault = new WeakMap<object, ResNode>();
 
 function makeEff<Cap extends string, A>(node: EffNode): Eff<Cap, A> {
   const eff = Object.freeze({
@@ -636,16 +740,28 @@ async function execEff(
     case "fail":
       return { kind: "err", reason: node.reason };
     case "ext": {
-      let resp: unknown;
+      let rawResp: unknown;
       try {
-        resp = await node.handler(node.arg);
+        rawResp = await node.handler(node.arg);
       } catch (err) {
         return { kind: "err", reason: errorReason(err) };
       }
-      if (trace) {
-        trace.push(Object.freeze({ kind: "ext", name: node.name, arg: node.arg, resp }));
+      let validated: unknown;
+      try {
+        validated = validateAndFreeze(node.resNode, rawResp, new WeakSet());
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
       }
-      return { kind: "ok", value: resp };
+      if (validated === FAIL) {
+        return {
+          kind: "err",
+          reason: `SoundTS runtime: capability '${node.name}' returned invalid value.`,
+        };
+      }
+      if (trace) {
+        trace.push(Object.freeze({ kind: "ext", name: node.name, arg: node.arg, resp: validated }));
+      }
+      return { kind: "ok", value: validated };
     }
     case "bind": {
       const first = await execEff(node.m, trace, mode);
@@ -676,24 +792,40 @@ async function execEff(
       return r1.kind === "err" ? r1 : r2;
     }
     case "bracket": {
-      let handle: unknown;
+      let rawHandle: unknown;
       try {
-        handle = await node.res.acquire(node.arg);
+        rawHandle = await node.res.acquire(node.arg);
       } catch (err) {
         return { kind: "err", reason: errorReason(err) };
       }
+      let validatedHandle: unknown;
+      try {
+        validatedHandle = validateAndFreeze(node.res.handleNode, rawHandle, new WeakSet());
+      } catch (err) {
+        return { kind: "err", reason: errorReason(err) };
+      }
+      if (validatedHandle === FAIL) {
+        return {
+          kind: "err",
+          reason: `SoundTS runtime: resource '${node.res.name}' acquired invalid handle.`,
+        };
+      }
       if (trace) {
-        trace.push(Object.freeze({ kind: "acquire", resource: node.res.name, handle }));
+        trace.push(
+          Object.freeze({ kind: "acquire", resource: node.res.name, handle: validatedHandle }),
+        );
       }
       try {
-        const innerEff = node.use(handle);
+        const innerEff = node.use(validatedHandle);
         return await execEff(innerEff, trace, mode);
       } catch (err) {
         return { kind: "err", reason: errorReason(err) };
       } finally {
-        await node.res.release(handle);
+        await node.res.release(validatedHandle);
         if (trace) {
-          trace.push(Object.freeze({ kind: "release", resource: node.res.name, handle }));
+          trace.push(
+            Object.freeze({ kind: "release", resource: node.res.name, handle: validatedHandle }),
+          );
         }
       }
     }
@@ -721,6 +853,18 @@ async function execEff(
       }
       return { kind: "ok", value: step.value };
     }
+  }
+}
+
+function finalizeEffOutcome<A>(res: EffRunResult<unknown>): EffRunResult<A> {
+  if (res.kind === "err") {
+    return Object.freeze({ kind: "err", reason: res.reason });
+  }
+  try {
+    const frozen = cloneAndFreezeValue(res.value, new WeakSet()) as A;
+    return Object.freeze({ kind: "ok", value: frozen });
+  } catch (err) {
+    return Object.freeze({ kind: "err", reason: errorReason(err) });
   }
 }
 
@@ -796,37 +940,45 @@ export const Eff = Object.freeze({
   // Outer-TS capability & resource builders (forbidden inside *.sound.ts)
   capability<const Cap extends string, Arg, Res>(
     name: Cap,
+    resShape: Shape<Res>,
     handler: (arg: Arg) => Res | Promise<Res>,
   ): Capability<Cap, Arg, Res> {
     if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
       throw new TypeError("Eff.capability: name must be a non-empty well-formed string.");
     }
+    const resNode = getShapeNode(resShape, `Eff.capability(${name})`);
     if (typeof handler !== "function") {
       throw new TypeError(`Eff.capability(${name}): handler must be a function.`);
     }
-    return (arg: Arg): Eff<Cap, Res> =>
+    const capFn: Capability<Cap, Arg, Res> = (arg: Arg): Eff<Cap, Res> =>
       makeEff<Cap, Res>({
         kind: "ext",
         name,
         arg,
+        resNode,
         handler: handler as (a: unknown) => unknown | Promise<unknown>,
       });
+    capVault.set(capFn, { name, resNode });
+    return Object.freeze(capFn);
   },
 
   resource<const R extends string, Arg, H>(
     name: R,
+    handleShape: Shape<H>,
     acquire: (arg: Arg) => H | Promise<H>,
     release: (handle: H) => void | Promise<void>,
   ): Resource<R, Arg, H> {
     if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
       throw new TypeError("Eff.resource: name must be a non-empty well-formed string.");
     }
+    const handleNode = getShapeNode(handleShape, `Eff.resource(${name})`);
     if (typeof acquire !== "function" || typeof release !== "function") {
       throw new TypeError(`Eff.resource(${name}): acquire and release must be functions.`);
     }
     const handle = Object.freeze({}) as Resource<R, Arg, H>;
     resVault.set(handle, {
       name,
+      handleNode,
       acquire: acquire as (a: unknown) => unknown | Promise<unknown>,
       release: release as (h: unknown) => void | Promise<void>,
     });
@@ -835,7 +987,7 @@ export const Eff = Object.freeze({
 
   // Outer-TS runners (forbidden inside *.sound.ts)
   async run<Cap extends string, A>(eff: Eff<Cap, A>): Promise<EffRunResult<A>> {
-    return (await execEff(eff as Eff<string, unknown>, undefined, "concurrent")) as EffRunResult<A>;
+    return finalizeEffOutcome<A>(await execEff(eff as Eff<string, unknown>, undefined, "concurrent"));
   },
 
   async runTraced<Cap extends string, A>(
@@ -844,7 +996,7 @@ export const Eff = Object.freeze({
   ): Promise<{ readonly outcome: EffRunResult<A>; readonly trace: readonly EffTraceEvent[] }> {
     const trace: EffTraceEvent[] = [];
     const mode = options?.mode ?? "sequential";
-    const outcome = (await execEff(eff as Eff<string, unknown>, trace, mode)) as EffRunResult<A>;
+    const outcome = finalizeEffOutcome<A>(await execEff(eff as Eff<string, unknown>, trace, mode));
     return Object.freeze({ outcome, trace: Object.freeze(trace) });
   },
 });

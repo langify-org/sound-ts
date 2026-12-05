@@ -106,6 +106,7 @@ structure ContractManifestJson where
 
 structure EffFnManifestJson where
   fnName        : String
+  isBoundary    : Bool := false
   params        : List (String × String)
   retTy         : String
   allowedCaps   : List String
@@ -276,8 +277,9 @@ private def renderModuleText (mm : ModuleManifestJson) : String :=
       else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
     let capsStr := "[" ++ String.intercalate ", " e.allowedCaps ++ "]"
     let resStr := "[" ++ String.intercalate ", " e.allowedRes ++ "]"
+    let bTag := if e.isBoundary then "[boundary] " else "[internal] "
     let niTag := if e.allPurePublic then ", secret-noninterfering" else ""
-    s!"  effect {e.fnName}({pStr}): Eff<{rowStr}, {e.retTy}> [PROVED {e.stratum}: caps={capsStr}, res={resStr}, bracket-balanced{niTag}]"
+    s!"  effect {e.fnName}: {bTag}({pStr}) => Eff<{rowStr}, {e.retTy}> [PROVED {e.stratum}: caps={capsStr}, res={resStr}, bracket-balanced{niTag}]"
   let contractLines := mm.contracts.map fun c =>
     s!"  contract {c.fnName}: requires({c.reqExpr}) ensures({c.ensExpr})"
   let oblLines :=
@@ -313,6 +315,7 @@ def buildCheckReport (p : VerifiedProject) : CheckReportJson :=
     let secretTags := dedupStrings (collectUnownedTags p cm.base.expTy ++ effSecretTags)
     let effJsons : List EffFnManifestJson := cm.effFns.map fun fn => {
       fnName        := fn.fnName
+      isBoundary    := fn.isBoundary
       params        := (fn.paramNames.zip fn.paramTys).map fun (n, d) => (n, d.pretty)
       retTy         := fn.retTy.pretty
       allowedCaps   := fn.allowedCaps

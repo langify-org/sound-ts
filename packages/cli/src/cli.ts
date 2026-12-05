@@ -55,6 +55,7 @@ export interface ContractManifest {
 
 export interface EffFnManifest {
   readonly fnName: string;
+  readonly isBoundary: boolean;
   readonly params: readonly (readonly [string, string])[];
   readonly retTy: string;
   readonly allowedCaps: readonly string[];

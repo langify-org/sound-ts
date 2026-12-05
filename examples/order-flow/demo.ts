@@ -8,7 +8,15 @@ import {
   type CheckoutInput,
   type OrderSnapshot,
 } from "./checkout.sound.ts";
-import { processOrder, type OrderCaps } from "./service.sound.ts";
+import {
+  DbTxShape,
+  FraudResShape,
+  GatewayResShape,
+  LogResShape,
+  StockResShape,
+  processOrder,
+  type OrderCaps,
+} from "./service.sound.ts";
 
 // 1. Secret concealment (only available in outer JS/TS, never inside *.sound.ts)
 const keyA = PaymentApiKey.conceal("sk_live_alpha_9999");
@@ -160,28 +168,29 @@ assert.throws(() => {
 }, TypeError);
 console.log("[5] Boundary Shape.refined / Shape.enum TypeError checks & deep-freeze verified!");
 
-// 8. Algebraic Effects (Step 2b): Cold Eff.do + Eff.par + Eff.bracket + Secret Non-Interference
+// 8. Algebraic Effects (Step 2.5): Cold Eff.do + Eff.par + Eff.bracket + Inbound Shape Quarantine + Eff boundary
 const makeOrderCaps = (opts: {
   readonly gatewayMode: "charge" | "decline";
   readonly releasedTxs: string[];
   readonly logEvents: string[];
 }): OrderCaps => ({
-  fraud: Eff.capability("fraud", async (req) => ({
+  fraud: Eff.capability("fraud", FraudResShape, async (req) => ({
     allowed: req.totalCents <= 10000n,
     score: 12n,
   })),
-  stock: Eff.capability("stock", async (_req) => ({
+  stock: Eff.capability("stock", StockResShape, async (_req) => ({
     available: true,
     warehouse: "us-east-1",
   })),
   db: Eff.resource(
     "db",
+    DbTxShape,
     async (orderId) => ({ txId: `tx-${orderId}` }),
     async (tx) => {
       opts.releasedTxs.push(tx.txId);
     },
   ),
-  gateway: Eff.capability("gateway", async (req) => {
+  gateway: Eff.capability("gateway", GatewayResShape, async (req) => {
     // Only the outer JS gateway handler can reveal PaymentApiKey!
     const rawKey = PaymentApiKey.reveal(req.apiKey);
     assert.ok(rawKey.startsWith("sk_live_"));
@@ -190,7 +199,7 @@ const makeOrderCaps = (opts: {
     }
     return { kind: "charged", chargeId: `ch-${req.orderId}` } as const;
   }),
-  log: Eff.capability("log", (entry) => {
+  log: Eff.capability("log", LogResShape, (entry) => {
     const line = `${entry.orderId}:${entry.status}:${entry.detail}`;
     opts.logEvents.push(line);
     return line;
@@ -265,4 +274,42 @@ const obsOnly = (trace: typeof tracedA.trace) =>
   trace.filter((ev) => ev.kind !== "ext" || ev.name !== "gateway");
 assert.deepEqual(tracedA.outcome, tracedB.outcome);
 assert.deepEqual(obsOnly(tracedA.trace), obsOnly(tracedB.trace));
+assert.equal(Object.isFrozen(effHappy.value), true);
 console.log("[8] Effectful Secret non-interference verified: observable trace events =", obsOnly(tracedA.trace).length);
+
+// 8d. Effectful boundary & inbound Shape quarantine hardening:
+// 1. processOrder rejects negative NonNeg balanceCents at entry with TypeError!
+const validCaps = makeOrderCaps({ gatewayMode: "charge", releasedTxs: [], logEvents: [] });
+assert.throws(
+  () =>
+    processOrder(
+      { ...effInputA, balanceCents: -10n },
+      validCaps,
+    ),
+  TypeError,
+);
+
+// 2. processOrder rejects a forged raw capability function in caps with TypeError!
+assert.throws(
+  () =>
+    processOrder(effInputA, {
+      ...validCaps,
+      fraud: (() => Eff.pure({ allowed: true, score: 0n })) as OrderCaps["fraud"],
+    }),
+  TypeError,
+);
+
+// 3. Ill-typed response from an outer JS capability handler is quarantined into { kind: "err" }
+//    and NEVER leaks into service.sound.ts!
+const badRespCaps: OrderCaps = {
+  ...validCaps,
+  fraud: Eff.capability("fraud", FraudResShape, (async () => ({
+    allowed: "not-a-boolean",
+    score: 12,
+  })) as unknown as (req: Parameters<OrderCaps["fraud"]>[0]) => Promise<{ readonly allowed: boolean; readonly score: bigint }>),
+};
+const quarantined = await Eff.runTraced(processOrder(effInputA, badRespCaps));
+assert.equal(quarantined.outcome.kind, "err");
+assert.match(quarantined.outcome.reason, /capability 'fraud' returned invalid value/);
+assert.equal(quarantined.trace.some((ev) => ev.kind === "ext" && ev.name === "fraud"), false);
+console.log("[9] Effectful boundary & inbound Shape quarantine verified:", quarantined.outcome.reason);

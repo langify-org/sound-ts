@@ -469,6 +469,7 @@ def evalEffSlots : (slots : List EffSlot) → SemEnv tsEffTypeEnv (slots.map Eff
     `hSlotsAllowed`, capability/resource metadata, and any pure `callObls` emitted inside `Eff.do`. -/
 structure EffFnDecl (pol : BoundaryPolicy) (m : Mod) (impTys : List (RTy tsPrimSig)) where
   fnName        : String
+  isBoundary    : Bool := false
   paramNames    : List String
   paramTys      : List DataTy
   paramRefs     : RefParams pol paramTys := RefParams.plain paramTys

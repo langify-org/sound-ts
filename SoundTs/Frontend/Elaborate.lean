@@ -804,12 +804,15 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             if fnEnv.inPredFn then
               elabFail fnEnv.fp "E_EFF_IN_PRED"
                 s!"Refinement predicate '{name}' cannot return 'Eff<...>'." sp
-            if isBoundary then
-              elabFail fnEnv.fp "E_EFF_UNSUPPORTED_STMT"
-                s!"boundary(...) function '{name}' must be pure; cannot return 'Eff<...>'." sp
             if fnRef?.isSome then
               elabFail fnEnv.fp "E_EFF_IN_PRED"
                 s!"Refined function contract cannot wrap effectful function '{name}'." sp
+            for p in rawParams do
+              if let some sh := p.shape? then
+                checkNoEffPredRefs fnEnv.fp fnEnv.effFnNames (collectRawShapePreds sh) sp
+              if let some t := p.ty? then
+                checkNoEffPredRefs fnEnv.fp fnEnv.effFnNames (collectRawTypePreds t) sp
+            checkNoEffPredRefs fnEnv.fp fnEnv.effFnNames (collectRawTypePreds rawRet) sp
             let some (rowNames, retRef) ← resolveEffReturn fnEnv.fp fnEnv.typeResCtx sp rawRet
               | elabFail fnEnv.fp "E_TYPE_MISMATCH"
                   s!"Expected 'Eff<CapRow, Ret>' return type on '{name}'." sp
@@ -834,7 +837,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               elabFail fnEnv.fp "E_SHADOWING" s!"Duplicate parameter name in effectful function '{name}'." sp
             for p in rawParams do
               checkFreshBind fnEnv ctx p.name sp
-            let (dataParams, capParams) ← resolveEffParams fnEnv sp rawParams
+            let (dataParams, capParams) ← resolveEffParams fnEnv isBoundary sp rawParams
             let (capSpecs, resSpecs) ← collectValidatedCapSpecs fnEnv.fp sp capParams
             let resNames := resSpecs.map (·.resName)
             let allowedRes := rowNames.filter (fun n => resNames.contains n)
@@ -852,9 +855,9 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             let fnCtx0 : Ctx (projectPol brands) (([] ++ fnOctx.paramTys.map DataTy.toRTy) ++ Γ) :=
               (by simp [fnOctx, paramTys] : (dataParams.map (fun p => p.2.erased)).map DataTy.toRTy ++ Γ =
                 ([] ++ fnOctx.paramTys.map DataTy.toRTy) ++ Γ) ▸ fnCtx
-            let effRes ← elabEffFnBlock (loc := []) (effΓ := [])
+            let effRes ← elabEffStmts (loc := []) (effΓ := [])
               (allowedCaps := allowedCaps) (allowedRes := allowedRes)
-              fnEnv capParams fnOctx initPf fnCtx0 .nil (some retRef) body sp
+              false fnEnv capParams fnOctx initPf fnCtx0 .nil (some retRef) body sp
             let pRTys := paramTys.map DataTy.toRTy
             let sRTys := effRes.slots.map EffSlot.toRTy
             have hAssoc : ([] ++ pRTys) ++ ([] ++ (sRTys ++ Γ)) = (pRTys ++ sRTys) ++ Γ := by
@@ -865,6 +868,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               closedPS.rename (memSwapToEffBody pRTys sRTys)
             let effDecl : EffFnDecl (projectPol brands) env.modName impTys := {
               fnName        := name
+              isBoundary    := isBoundary
               paramNames    := paramNames
               paramTys      := paramTys
               paramRefs     := paramRefs

@@ -1,6 +1,14 @@
-import { Eff, type Capability, type Data, type Resource } from "sound-ts";
+import {
+  Eff,
+  Shape,
+  boundary,
+  type Capability,
+  type Data,
+  type InferShape,
+  type Resource,
+} from "sound-ts";
 import { approvePayment, type ApprovedPayment, type PaymentApiKey } from "./auth.sound.ts";
-import type { CheckoutInput } from "./checkout.sound.ts";
+import { CheckoutInputShape, type CheckoutInput } from "./checkout.sound.ts";
 import {
   addMoney,
   formatCents,
@@ -17,24 +25,27 @@ export type FraudReq = Data<{
   currency: Currency;
 }>;
 
-export type FraudRes = Data<{
-  allowed: boolean;
-  score: bigint;
-}>;
+export const FraudResShape = Shape.record({
+  allowed: Shape.bool,
+  score: Shape.big,
+});
+export type FraudRes = InferShape<typeof FraudResShape>;
 
 export type StockReq = Data<{
   orderId: string;
   currency: Currency;
 }>;
 
-export type StockRes = Data<{
-  available: boolean;
-  warehouse: string;
-}>;
+export const StockResShape = Shape.record({
+  available: Shape.bool,
+  warehouse: Shape.str,
+});
+export type StockRes = InferShape<typeof StockResShape>;
 
-export type DbTx = Data<{
-  txId: string;
-}>;
+export const DbTxShape = Shape.record({
+  txId: Shape.str,
+});
+export type DbTx = InferShape<typeof DbTxShape>;
 
 export type GatewayReq = Data<{
   txId: string;
@@ -44,10 +55,13 @@ export type GatewayReq = Data<{
   apiKey: PaymentApiKey;
 }>;
 
-export type GatewayRes = Data<
-  | { kind: "charged"; chargeId: string }
-  | { kind: "declined"; reason: string }
->;
+export const GatewayResShape = Shape.union("kind", {
+  charged: Shape.record({ chargeId: Shape.str }),
+  declined: Shape.record({ reason: Shape.str }),
+});
+export type GatewayRes = InferShape<typeof GatewayResShape>;
+
+export const LogResShape = Shape.str;
 
 export type LogEntry = Data<{
   orderId: string;
@@ -82,11 +96,13 @@ export type OrderServiceResult = Data<
     }
 >;
 
-export const processOrder = (
-  input: CheckoutInput,
-  caps: OrderCaps,
-): Eff<"fraud" | "stock" | "db" | "gateway" | "log", OrderServiceResult> =>
-  Eff.do(function* () {
+export const processOrder = boundary(
+  [CheckoutInputShape],
+  (
+    input: CheckoutInput,
+    caps: OrderCaps,
+  ): Eff<"fraud" | "stock" | "db" | "gateway" | "log", OrderServiceResult> =>
+    Eff.do(function* () {
     const balance = mkMoney(input.balanceCents, input.currency);
     const total = addMoney(
       mkMoney(input.priceCents, input.currency),
@@ -175,4 +191,5 @@ export const processOrder = (
           }),
         );
     }
-  });
+  }),
+);
