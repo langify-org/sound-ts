@@ -4,6 +4,7 @@ import SoundTs.Model.Contract
 import SoundTs.Model.Project
 import SoundTs.Model.Cert
 import SoundTs.Verify.Discharge
+import SoundTs.Verify.Arith
 import SoundTs.Verify.Witness
 import SoundTs.Ts.Cst
 import SoundTs.Frontend.Ir

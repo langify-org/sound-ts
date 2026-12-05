@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Std.Data.HashSet
 import SoundTs.Model.Cert
 import SoundTs.Verify.Discharge
+import SoundTs.Verify.Arith
 import SoundTs.Verify.Witness
 
 /-!
@@ -21,6 +22,10 @@ import SoundTs.Verify.Witness
      - Trusted `Verify.Discharge.{dischargeEnsures, dischargeCall}` first (`[P]` exact
        syntactic & exhaustive finite-domain `PROVED` / `REFUTED`, instant `[E]` `VACUOUS`
        on `ensures`, or `[P]` `PROVED` on dead/unreachable `callRequires`).
+     - Trusted `Verify.Arith.{arithDischargeEnsuresWithTable, arithCertifyEnsuresWithTable,
+       arithDischargeCallWithTable}` second (certified linear-arithmetic & string-equality
+       `[P]` proof with machine-checked concrete non-vacuity witness for `ensures`, plus
+       modular Abstract Mode check whenever upstream dependencies have non-trivial `ensures`).
      - Concrete PBT (16 distinct boundary + ≥16 distinct random valid samples) + trusted
        `Verify.Witness.{checkProjectWitness, checkCallWitness}` (`REFUTED` at `[P]` because
        it is a machine-checked mathematical disproof; or `VACUOUS` at `[E]` if fewer than
@@ -1343,29 +1348,145 @@ private def checkOblPipeline (p : VerifiedProject) (i : Fin p.numMods) (oblIdx :
         paramNames paramTys paramRefs calleeHint? (oblPools ()) (projectPools ())
         evalReach checkConcrete checkScoped maxRandTrials minValid
 
+private def hasNonTrivDepContracts (p : VerifiedProject) (i : Fin p.numMods) : Bool :=
+  (p.dag.deps i).any fun depIdx =>
+    (p.dag.impl depIdx).contracts.exportContracts.any fun entry => !entry.2.2.ens.isLitTrue
+
+private def collectValidSamplesPhase {tys : List DataTy}
+    (evalReach : SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
+    (sampleCap : Nat)
+    (trials valid : Nat)
+    (seen : Std.HashSet String)
+    (samplesRev : List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))) :
+    List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)) →
+    Nat × Nat × Std.HashSet String × List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))
+  | [] => (trials, valid, seen, samplesRev)
+  | γ :: rest =>
+      let trials' := trials + 1
+      if !evalReach γ then
+        collectValidSamplesPhase evalReach sampleCap trials' valid seen samplesRev rest
+      else
+        let key := paramEnvKey tys γ
+        let isNew := !seen.contains key
+        let seen' := if isNew then seen.insert key else seen
+        let valid' := if isNew then valid + 1 else valid
+        let samplesRev' :=
+          if isNew && samplesRev.length < sampleCap then γ :: samplesRev else samplesRev
+        collectValidSamplesPhase evalReach sampleCap trials' valid' seen' samplesRev' rest
+
+private def findReachWitnessAndAbstract {tys : List DataTy} (p : VerifiedProject) (i : Fin p.numMods)
+    (oblIdx : Nat) (fnName : String) (paramNames : List String)
+    (paramRefs : RefParams p.pol tys) (calleeHint? : Option (Nat × String))
+    (oblPools projectPools : ScrapedPools)
+    (evalReach : SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
+    (checkScoped : SemEnv (fun _ => Unit) (p.dag.impl i).impTys →
+      SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
+    (maxRandTrials : Nat) (needWitness : Bool) :
+    Option (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)) × Option (Nat × Nat × String × String) :=
+  let needAbstract := hasNonTrivDepContracts p i
+  if !needWitness && !needAbstract then
+    (none, none)
+  else
+    let resolveEnv := p.resolvePredEnv i
+    let genPools := buildGenPools oblPools projectPools
+    let rng := seedOf (p.dag.impl i).surface.modName fnName oblIdx
+    if !needAbstract then
+      -- Fast path: only need ONE concrete reaching witness for non-vacuity certification
+      let (boundaryCands, randCandsThunk) :
+          List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy)) ×
+            (Unit → List (SemEnv (fun _ => Unit) (tys.map DataTy.toRTy))) :=
+        if !paramRefs.hasRefs then
+          (boundaryParamEnvs genPools 64 tys, fun () => genRandParamEnvs genPools tys maxRandTrials rng)
+        else
+          let perParam := match tys.length with
+            | 0 | 1 => min 16 64
+            | 2     => 8
+            | 3     => 5
+            | _     => 4
+          let (pp, r1) := buildAllParamPools resolveEnv genPools perParam paramRefs rng
+          (boundaryEnvsFromPools 64 pp, fun () => genRandEnvsFromPools genPools pp maxRandTrials r1)
+      let witness? :=
+        match boundaryCands.find? evalReach with
+        | some w => some w
+        | none   => (randCandsThunk ()).find? evalReach
+      (witness?, none)
+    else
+      let (boundaryCands, randCands) :=
+        buildRefParamCands resolveEnv genPools 64 maxRandTrials paramRefs rng
+      let (t1, v1, seen1, bSamplesRev) :=
+        collectValidSamplesPhase evalReach 16 0 0 {} [] boundaryCands
+      let randCap := 32 - bSamplesRev.length
+      let (t2, v2, _, rSamplesRev) :=
+        collectValidSamplesPhase evalReach randCap t1 v1 seen1 [] randCands
+      let validSamples := bSamplesRev.reverse ++ rSamplesRev.reverse
+      let witness? := validSamples.head?
+      let absFail? :=
+        if validSamples.isEmpty then none
+        else
+          (runAbstractMode p i paramNames tys calleeHint? checkScoped (oblPools.append projectPools) validSamples).map
+            fun (cex, detail) => (t2, v2, cex, detail)
+      (witness?, absFail?)
+
 def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (projectPools : ScrapedPools := {})
-    (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
+    (maxRandTrials : Nat := 256) (minValid : Nat := 16)
+    (symTbl? : Option (ProjectSymTable p) := none) : OblCheckResult :=
   let depEnv := p.evalDepEnv i
   let resolveEnv := p.resolvePredEnv i
-  checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
-    mobl.paramNames mobl.paramTys mobl.paramRefs none
-    (dischargeEnsures p i mobl)
-    (fun () => ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
-      (scrapeRefParams mobl.paramRefs))
-    (fun () => projectPools)
-    (fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
+  let oblPoolsThunk : Unit → ScrapedPools := fun () =>
+    ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
+      (scrapeRefParams mobl.paramRefs)
+  let evalReach : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
+    fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
       (evalPath (ρ := fun _ => Unit) mobl.obl.path
-        (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome)
-    (checkProjectWitness p i mobl)
-    (fun mutDepEnv γ => checkScopedWitness p i mobl (p.resolvePredEnvWithSelf i mutDepEnv) mutDepEnv γ)
-    maxRandTrials minValid
+        (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
+  let checkScoped := fun mutDepEnv γ =>
+    checkScopedWitness p i mobl (p.resolvePredEnvWithSelf i mutDepEnv) mutDepEnv γ
+  let outcome0 := dischargeEnsures p i mobl
+  match outcome0 with
+  | .proved | .refuted _ | .vacuous =>
+      checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+        mobl.paramNames mobl.paramTys mobl.paramRefs none
+        outcome0 oblPoolsThunk (fun () => projectPools)
+        evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+  | .unknown =>
+      let symTbl := match symTbl? with
+        | some tbl => tbl
+        | none     => buildProjectSymTable p
+      if arithDischargeEnsuresWithTable p symTbl i mobl then
+        let oblPools := oblPoolsThunk ()
+        let (reachWitness?, absFail?) :=
+          findReachWitnessAndAbstract p i oblIdx mobl.fnName mobl.paramNames mobl.paramRefs none
+            oblPools projectPools evalReach checkScoped maxRandTrials true
+        let certOutcome := arithCertifyEnsuresWithTable p symTbl i mobl reachWitness?
+        match certOutcome, absFail? with
+        | .proved, some (trials, valid, cex, detail) =>
+            { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
+              verdict := .abstractFail, stratum := .testing,
+              trials := trials, valid := valid,
+              counterexample := some cex, abstractDetail := some detail }
+        | .proved, none =>
+            checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+              mobl.paramNames mobl.paramTys mobl.paramRefs none
+              .proved (fun () => oblPools) (fun () => projectPools)
+              evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+        | _, _ =>
+            checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+              mobl.paramNames mobl.paramTys mobl.paramRefs none
+              .unknown (fun () => oblPools) (fun () => projectPools)
+              evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
+      else
+        checkOblPipeline p i oblIdx "ensures" mobl.fnName none none
+          mobl.paramNames mobl.paramTys mobl.paramRefs none
+          .unknown oblPoolsThunk (fun () => projectPools)
+          evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
 
 def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (projectPools : ScrapedPools := {})
-    (maxRandTrials : Nat := 256) (minValid : Nat := 1) : OblCheckResult :=
+    (maxRandTrials : Nat := 256) (minValid : Nat := 1)
+    (symTbl? : Option (ProjectSymTable p) := none) : OblCheckResult :=
   match p.resolveCalleeDepEnv? i cobl with
   | none =>
       { kind := cobl.kind, fnName := cobl.fnName,
@@ -1376,6 +1497,12 @@ def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
       let depEnv := p.evalDepEnv i
       let resolveEnv := p.resolvePredEnv i
       let calleeHint? := cobl.calleeDepIdx?.map (fun idx => (idx, cobl.calleeName))
+      let oblPoolsThunk : Unit → ScrapedPools := fun () =>
+        (((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append
+          (scrapeTerm cobl.calleeReq)).append (scrapeRefParams cobl.paramRefs)
+      let evalReach : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy) → Bool :=
+        fun γ => cobl.paramRefs.allValidAt resolveEnv γ &&
+          (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome
       let checkScoped mutDepEnv γ :=
         let mutResolve := p.resolvePredEnvWithSelf i mutDepEnv
         match cobl.calleeDepIdx? with
@@ -1386,33 +1513,56 @@ def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
               checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
         | some _ =>
             checkScopedCallWitness cobl mutResolve mutDepEnv calleeDepEnv γ
-      checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
-        cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
-        (dischargeCall p i cobl)
-        (fun () => (((scrapePath cobl.path).append (scrapeTerm cobl.argsTerm)).append
-          (scrapeTerm cobl.calleeReq)).append (scrapeRefParams cobl.paramRefs))
-        (fun () => projectPools)
-        (fun γ => cobl.paramRefs.allValidAt resolveEnv γ &&
-          (evalPath (ρ := fun _ => Unit) cobl.path (appendEnv γ depEnv)).isSome)
-        (checkCallWitness p i cobl)
-        checkScoped
-        maxRandTrials minValid
+      let outcome0 := dischargeCall p i cobl
+      match outcome0 with
+      | .proved | .refuted _ | .vacuous =>
+          checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+            cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
+            outcome0 oblPoolsThunk (fun () => projectPools)
+            evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
+      | .unknown =>
+          let symTbl := match symTbl? with
+            | some tbl => tbl
+            | none     => buildProjectSymTable p
+          if arithDischargeCallWithTable p symTbl i cobl then
+            let oblPools := if hasNonTrivDepContracts p i then oblPoolsThunk () else {}
+            let (_, absFail?) :=
+              findReachWitnessAndAbstract p i oblIdx cobl.fnName cobl.paramNames cobl.paramRefs calleeHint?
+                oblPools projectPools evalReach checkScoped maxRandTrials false
+            match absFail? with
+            | some (trials, valid, cex, detail) =>
+                { kind := cobl.kind, fnName := cobl.fnName,
+                  calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
+                  verdict := .abstractFail, stratum := .testing,
+                  trials := trials, valid := valid,
+                  counterexample := some cex, abstractDetail := some detail }
+            | none =>
+                checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+                  cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
+                  .proved (fun () => oblPools) (fun () => projectPools)
+                  evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
+          else
+            checkOblPipeline p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
+              cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint?
+              .unknown oblPoolsThunk (fun () => projectPools)
+              evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
 
 /-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
     across `p.dag` in topological order and propagate weakest-link graded trust strata across BOTH
     runtime `deps` AND type-only `specDepNames` directly via `Residual.checklistStratum` and
     `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata). -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
+  let symTbl := buildProjectSymTable p
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
   for hIdx : idx in [0:p.numMods] do
     let i : Fin p.numMods := ⟨idx, hIdx.upper⟩
     let cm := p.dag.impl i
     let projectPools := scrapeTransitiveMods p i
     let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
-      checkModObl p i oIdx mobl projectPools
+      checkModObl p i oIdx mobl projectPools (symTbl? := some symTbl)
     let callOffset := cm.contracts.localObls.length
     let callOblResults := (cm.contracts.callObls.zipIdx).map fun (cobl, cIdx) =>
-      checkCallObl p i (callOffset + cIdx) cobl projectPools
+      checkCallObl p i (callOffset + cIdx) cobl projectPools (symTbl? := some symTbl)
     let oblResults := localOblResults ++ callOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
     let localStratum := Residual.checklistStratum (·.stratum) oblResults

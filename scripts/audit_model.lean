@@ -4,11 +4,11 @@ import Lean
   scripts/audit_model.lean
   =========================
   Machine-checked `.olean` layer-isolation, axiom, and computability audit run by `pnpm run test:formal`:
-  1. Verifies all 8 strict one-way architectural layer rule groups (14 module closures) over transitive
+  1. Verifies all 8 strict one-way architectural layer rule groups (15 module closures) over transitive
      `.olean` closures loaded with `trustLevel := 0`:
      - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `SoundTs.Model` only)
      - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract`
-     - Rule 2a/2b: `SoundTs.Verify.Discharge` & `SoundTs.Verify.Witness` isolated
+     - Rule 2a/2b/2c: `SoundTs.Verify.Discharge`, `SoundTs.Verify.Witness`, & `SoundTs.Verify.Arith` isolated
        (`Init` + `Residual` + `SoundTs.Model` + `SoundTs.Verify` only)
      - Rule 3: `SoundTs.Ts.Cst` SoundTS-agnostic
      - Rule 4: `SoundTs.Frontend.Ir` Init-only
@@ -167,6 +167,25 @@ private def auditedWitnessDecls : List Name := [
   `SoundTs.projectWitnessTool_sound_refute
 ]
 
+private def auditedArithDecls : List Name := [
+  `SoundTs.eval_leLin,
+  `SoundTs.eval_eqSymStr,
+  `SoundTs.tsSymPrimSig,
+  `SoundTs.buildProjectSymTable,
+  `SoundTs.buildProjectSymTable_sound,
+  `SoundTs.symValidParams_sound,
+  `SoundTs.arithCheckGuardedBool,
+  `SoundTs.arithCheckGuardedBool_sound,
+  `SoundTs.symTupleToEnv_rel,
+  `SoundTs.arithDischargeEnsuresWithTable_sound,
+  `SoundTs.arithDischargeEnsures_sound,
+  `SoundTs.arithCertifyEnsuresWithTable_proved,
+  `SoundTs.arithCertifyEnsures_proved,
+  `SoundTs.arithDischargeCallWithTable_sound,
+  `SoundTs.arithDischargeCall_sound,
+  `SoundTs.arithAllEnsuresDischarged_contracts_hold
+]
+
 def main : IO Unit := do
   initSearchPath (← findSysroot)
 
@@ -179,10 +198,12 @@ def main : IO Unit := do
     (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
     !inPrefix s "SoundTs.Model.Contract"
 
-  -- Rule 2a & 2b: SoundTs.Verify.{Discharge,Witness} — trusted Layer 2 verifiers
+  -- Rule 2a, 2b & 2c: SoundTs.Verify.{Discharge,Witness,Arith} — trusted Layer 2 verifiers
   let dischargeEnv ← checkRule "Rule 2a (Verify.Discharge isolation)" `SoundTs.Verify.Discharge fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
   let witnessEnv ← checkRule "Rule 2b (Verify.Witness isolation)" `SoundTs.Verify.Witness fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+  let arithEnv ← checkRule "Rule 2c (Verify.Arith isolation)" `SoundTs.Verify.Arith fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
 
   -- Rule 3: SoundTs.Ts.Cst — SoundTS-agnostic TS CST SDK
@@ -254,7 +275,16 @@ def main : IO Unit := do
     (witnessEnv,   `SoundTs.checkScopedWitness),
     (witnessEnv,   `SoundTs.checkScopedCallWitness),
     (witnessEnv,   `SoundTs.checkCallWitness),
-    (witnessEnv,   `SoundTs.projectWitnessTool)
+    (witnessEnv,   `SoundTs.projectWitnessTool),
+    (arithEnv,     `SoundTs.tsSymPrimSig),
+    (arithEnv,     `SoundTs.buildProjectSymTable),
+    (arithEnv,     `SoundTs.arithCheckGuardedBool),
+    (arithEnv,     `SoundTs.arithDischargeEnsuresWithTable),
+    (arithEnv,     `SoundTs.arithDischargeEnsures),
+    (arithEnv,     `SoundTs.arithCertifyEnsuresWithTable),
+    (arithEnv,     `SoundTs.arithCertifyEnsures),
+    (arithEnv,     `SoundTs.arithDischargeCallWithTable),
+    (arithEnv,     `SoundTs.arithDischargeCall)
   ]
   for (env, decl) in compTargets do
     checkComputable env decl
@@ -264,6 +294,7 @@ def main : IO Unit := do
   let nModel     ← checkAxioms modelEnv     "SoundTs.Model.Cert"       auditedModelDecls
   let nDischarge ← checkAxioms dischargeEnv "SoundTs.Verify.Discharge" auditedDischargeDecls
   let nWitness   ← checkAxioms witnessEnv   "SoundTs.Verify.Witness"   auditedWitnessDecls
-  let nTotal := nModel + nDischarge + nWitness
+  let nArith     ← checkAxioms arithEnv     "SoundTs.Verify.Arith"     auditedArithDecls
+  let nTotal := nModel + nDischarge + nWitness + nArith
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (14 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (15 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

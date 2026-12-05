@@ -47,7 +47,7 @@ describe("SoundTS Unified Refinements & Behavioral Contracts (Refined<T, _Ens, _
     fs.rmSync(CLI_TMP_DIR, { recursive: true, force: true });
   });
 
-  it("1. promoteAdmin: 2-bit Brand provenance [P] x Refined postcondition [T] passes with short-circuit narrowing", () => {
+  it("1. promoteAdmin: 2-bit Brand provenance [P] x Refined postcondition PROVED [P] via string-eq discharge", () => {
     const res = checkSources({
       "auth.sound.ts": `
 import { Brand, Shape, type Infer, type Refined } from "sound-ts";
@@ -92,8 +92,8 @@ export function greetAdmin(u: AdminUser): string {
     const authMod = res.modules.find((m) => m.modName === "auth")!;
     const consumerMod = res.modules.find((m) => m.modName === "consumer")!;
 
-    assert.equal(authMod.grade, "TESTED");
-    assert.equal(authMod.stratum, "[T]");
+    assert.equal(authMod.grade, "PROVED");
+    assert.equal(authMod.stratum, "[P]");
     assert.equal(authMod.wrapGates.length, 1);
     assert.equal(authMod.contracts.length, 1);
     assert.equal(authMod.contracts[0]?.fnName, "promoteAdmin");
@@ -101,9 +101,8 @@ export function greetAdmin(u: AdminUser): string {
     assert.equal(authMod.contracts[0]?.hasEns, true);
     assert.equal(authMod.obligations.length, 1);
     assert.equal(authMod.obligations[0]?.kind, "ensures");
-    assert.equal(authMod.obligations[0]?.verdict, "TESTED");
-    assert.equal(authMod.obligations[0]?.stratum, "[T]");
-    assert.ok((authMod.obligations[0]?.valid ?? 0) >= 16);
+    assert.equal(authMod.obligations[0]?.verdict, "PROVED");
+    assert.equal(authMod.obligations[0]?.stratum, "[P]");
 
     // Unrefined type-only consumer has zero runtime deps, zero specDeps, zero wrap gates, and stays PROVED [P]
     assert.deepEqual(consumerMod.wrapGates, []);
@@ -111,7 +110,7 @@ export function greetAdmin(u: AdminUser): string {
     assert.equal(consumerMod.stratum, "[P]");
   });
 
-  it("2. clamp + pickBounded: Concrete + Abstract PBT [T] passes with block & explicitly annotated predicates", () => {
+  it("2. clamp + pickBounded: linear arithmetic ensures & callRequires PROVED [P] with block & annotated predicates", () => {
     const res = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "caller.sound.ts": `
@@ -151,19 +150,19 @@ export const pickBounded: Refined<
     const mathMod = res.modules.find((m) => m.modName === "math")!;
     const callerMod = res.modules.find((m) => m.modName === "caller")!;
 
-    assert.equal(mathMod.grade, "TESTED");
-    assert.equal(mathMod.stratum, "[T]");
+    assert.equal(mathMod.grade, "PROVED");
+    assert.equal(mathMod.stratum, "[P]");
     assert.equal(mathMod.obligations.length, 1);
-    assert.equal(mathMod.obligations[0]?.verdict, "TESTED");
+    assert.equal(mathMod.obligations[0]?.verdict, "PROVED");
+    assert.equal(mathMod.obligations[0]?.stratum, "[P]");
 
-    assert.equal(callerMod.grade, "TESTED");
-    assert.equal(callerMod.stratum, "[T]");
+    assert.equal(callerMod.grade, "PROVED");
+    assert.equal(callerMod.stratum, "[P]");
     // requireMax ensures + pickBounded ensures + callRequires(clamp) + callRequires(requireMax)
     assert.equal(callerMod.obligations.length, 4);
     for (const obl of callerMod.obligations) {
-      assert.equal(obl.verdict, "TESTED", JSON.stringify(obl));
-      assert.equal(obl.stratum, "[T]");
-      assert.ok(obl.valid >= 16);
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
     }
     assert.ok(
       callerMod.obligations.some(
@@ -176,7 +175,7 @@ export const pickBounded: Refined<
       ),
     );
     assert.match(res.manifest, /contract clamp: requires\(/);
-    assert.match(res.manifest, /\[TESTED \[T\]\]/);
+    assert.match(res.manifest, /\[PROVED \[P\]\]/);
   });
 
   it("3. Buggy clamp: REFUTED by Verify.Witness with concrete counterexample and CONTRACT_REFUTED diagnostic", () => {
@@ -275,7 +274,7 @@ export function swappedClamp(x: bigint, lo: bigint, hi: bigint): bigint {
 
     const mathMod = res.modules?.find((m) => m.modName === "math")!;
     const badMod = res.modules?.find((m) => m.modName === "bad_caller")!;
-    assert.equal(mathMod.grade, "TESTED");
+    assert.equal(mathMod.grade, "PROVED");
     assert.equal(badMod.grade, "REFUTED");
   });
 
@@ -336,7 +335,7 @@ export const pickBounded: Refined<
 
     const mathMod = res.modules?.find((m) => m.modName === "math")!;
     const callerMod = res.modules?.find((m) => m.modName === "caller")!;
-    assert.equal(mathMod.grade, "TESTED");
+    assert.equal(mathMod.grade, "PROVED");
     assert.equal(callerMod.grade, "ABSTRACT_FAIL");
 
     const absObl = callerMod.obligations.find((o) => o.verdict === "ABSTRACT_FAIL");
@@ -386,14 +385,27 @@ export function useImpossible(x: bigint): bigint {
     assert.match(res.manifest, /\[VACUOUS \[E\]\].*WARNING: vacuous\/sparse precondition/);
   });
 
-  it("7. Evidence non-laundering: module depending on [T] stays TESTED [T], independent uncontracted stays PROVED [P]", () => {
+  it("7. Evidence non-laundering: module depending on nonlinear [T] stays TESTED [T], linear & uncontracted PROVED [P]", () => {
     const res = checkSources({
-      "math.sound.ts": MATH_CLAMP_OK,
-      "wrapper.sound.ts": `
-import { clamp } from "./math.sound.ts";
+      "nonlin.sound.ts": `
+import type { Refined } from "sound-ts";
 
-export function clampToUnit(x: bigint): bigint {
-  return clamp(x, 0n, 1n);
+const mulPosReq = (a: bigint, b: bigint): boolean => a > 0n && b > 0n;
+const mulPosEns = (_a: bigint, _b: bigint, res: bigint): boolean => res > 0n;
+
+export const mulPos: Refined<(a: bigint, b: bigint) => bigint, typeof mulPosEns, typeof mulPosReq> = (
+  a,
+  b,
+) => a * b;
+`,
+      "wrapper.sound.ts": `
+import { mulPos } from "./nonlin.sound.ts";
+
+export function squareTwo(x: bigint): bigint {
+  if (x > 0n) {
+    return mulPos(x, x);
+  }
+  return 1n;
 }
 `,
       "pure.sound.ts": `
@@ -409,14 +421,14 @@ export const alwaysTrue: Refined<(x: bigint) => bigint, typeof trivEns> = (x) =>
     });
 
     assert.equal(res.ok, true, JSON.stringify(res));
-    const mathMod = res.modules.find((m) => m.modName === "math")!;
+    const nonlinMod = res.modules.find((m) => m.modName === "nonlin")!;
     const wrapperMod = res.modules.find((m) => m.modName === "wrapper")!;
     const pureMod = res.modules.find((m) => m.modName === "pure")!;
 
-    assert.equal(mathMod.grade, "TESTED");
-    assert.equal(mathMod.stratum, "[T]");
+    assert.equal(nonlinMod.grade, "TESTED");
+    assert.equal(nonlinMod.stratum, "[T]");
 
-    // wrapper depends on [T] math.clamp -> MUST NOT be laundered into PROVED [P]!
+    // wrapper depends on [T] nonlin.mulPos -> MUST NOT be laundered into PROVED [P]!
     assert.equal(wrapperMod.grade, "TESTED");
     assert.equal(wrapperMod.stratum, "[T]");
     assert.notEqual(wrapperMod.grade, "PROVED");
@@ -581,15 +593,16 @@ export function safeWithdraw(balCents: bigint, amtCents: bigint): Money | undefi
     assert.equal(guarded.ok, true, JSON.stringify(guarded));
     assert.deepEqual(guarded.refuted, []);
     const walletMod = guarded.modules.find((m) => m.modName === "wallet")!;
-    assert.equal(walletMod.grade, "TESTED");
-    assert.equal(walletMod.stratum, "[T]");
+    assert.equal(walletMod.grade, "PROVED");
+    assert.equal(walletMod.stratum, "[P]");
     assert.ok(
       walletMod.obligations.some(
         (o) =>
           o.kind === "callRequires" &&
           o.calleeMod === "money" &&
           o.calleeName === "withdraw" &&
-          o.verdict === "TESTED",
+          o.verdict === "PROVED" &&
+          o.stratum === "[P]",
       ),
       JSON.stringify(walletMod.obligations),
     );
@@ -642,10 +655,15 @@ export function useBounded(x: bigint): bigint {
     });
     assert.equal(constOk.ok, true, JSON.stringify(constOk));
     const appMod = constOk.modules.find((m) => m.modName === "app")!;
-    assert.equal(appMod.grade, "TESTED");
+    assert.equal(appMod.grade, "PROVED");
+    assert.equal(appMod.stratum, "[P]");
     assert.ok(
       appMod.obligations.some(
-        (o) => o.kind === "callRequires" && o.calleeMod === "lib" && o.calleeName === "bounded",
+        (o) =>
+          o.kind === "callRequires" &&
+          o.calleeMod === "lib" &&
+          o.calleeName === "bounded" &&
+          o.verdict === "PROVED",
       ),
     );
 
@@ -711,8 +729,8 @@ export const mirrorClamp: Refined<
     assert.deepEqual(goodEns.refuted, []);
   });
 
-  it("11. Distinct-input vacuity check: singleton requires (x === 42n) stays VACUOUS [E], never TESTED", () => {
-    const res = checkSources({
+  it("11. Distinct-input vacuity check: linear singleton PROVED [P] via witness 42n, nonlinear singleton stays VACUOUS [E]", () => {
+    const linRes = checkSources({
       "singleton.sound.ts": `
 import type { Refined } from "sound-ts";
 
@@ -722,14 +740,33 @@ const out42 = (_x: bigint, res: bigint): boolean => res === 42n;
 export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> = (x) => x;
 `,
     });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    const mod = res.modules.find((m) => m.modName === "singleton")!;
-    assert.equal(mod.grade, "VACUOUS");
-    assert.equal(mod.stratum, "[E]");
-    assert.equal(mod.obligations.length, 1);
-    assert.equal(mod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(mod.obligations[0]?.stratum, "[E]");
-    assert.equal(mod.obligations[0]?.valid, 1);
+    assert.equal(linRes.ok, true, JSON.stringify(linRes));
+    const linMod = linRes.modules.find((m) => m.modName === "singleton")!;
+    assert.equal(linMod.grade, "PROVED");
+    assert.equal(linMod.stratum, "[P]");
+    assert.equal(linMod.obligations.length, 1);
+    assert.equal(linMod.obligations[0]?.verdict, "PROVED");
+    assert.equal(linMod.obligations[0]?.stratum, "[P]");
+
+    // Nonlinear singleton cannot be discharged by linear arith -> PBT requires >= 16 distinct inputs -> VACUOUS [E]
+    const nonlinRes = checkSources({
+      "singleton_nl.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const is42 = (x: bigint): boolean => x === 42n;
+const sqPos = (_x: bigint, res: bigint): boolean => res > 0n;
+
+export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42> = (x) => x * x;
+`,
+    });
+    assert.equal(nonlinRes.ok, true, JSON.stringify(nonlinRes));
+    const nlMod = nonlinRes.modules.find((m) => m.modName === "singleton_nl")!;
+    assert.equal(nlMod.grade, "VACUOUS");
+    assert.equal(nlMod.stratum, "[E]");
+    assert.equal(nlMod.obligations.length, 1);
+    assert.equal(nlMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(nlMod.obligations[0]?.stratum, "[E]");
+    assert.equal(nlMod.obligations[0]?.valid, 1);
   });
 
   it("12. Multi-arg scraped literal refutation and non-starved Abstract Mode branch coverage", () => {
@@ -803,7 +840,7 @@ export const guardedPick: Refined<
     assert.ok((branchAbs.abstractFailures?.length ?? 0) >= 1);
   });
 
-  it("13. Abstract Mode respects [P] brand parametricity: non-owner Brand pass-through stays TESTED", () => {
+  it("13. Abstract Mode respects [P] brand parametricity: non-owner Brand pass-through PROVED [P], swap caught by ABSTRACT_FAIL", () => {
     const TOK_OWNER = `
 import { Brand, Shape, type Infer } from "sound-ts";
 
@@ -845,8 +882,8 @@ export const keepSame: Refined<(tok: Token) => Token, typeof sameTok, typeof tok
     assert.deepEqual(okRes.refuted, []);
     assert.deepEqual(okRes.abstractFailures, []);
     const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
-    assert.equal(callerMod.grade, "TESTED");
-    assert.equal(callerMod.stratum, "[T]");
+    assert.equal(callerMod.grade, "PROVED");
+    assert.equal(callerMod.stratum, "[P]");
 
     // With two distinct Token inputs, non-owner chooseToken CAN return b instead of a -> ABSTRACT_FAIL
     const badRes = checkSources({
@@ -1055,7 +1092,7 @@ export function badLocal(b: boolean): boolean {
     assert.equal(localRef.counterexample, "b = true");
   });
 
-  it("16. Point-branch callRequires reports TESTED [T] (valid >= 1), while singleton-requires ensures stays VACUOUS [E]", () => {
+  it("16. Point-branch callRequires: linear PROVED [P], nonlinear reports TESTED [T] (valid >= 1) while nonlinear singleton ensures stays VACUOUS [E]", () => {
     const res = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "point_branch.sound.ts": `
@@ -1068,13 +1105,30 @@ export function clampSpecial(x: bigint): bigint {
   return x;
 }
 `,
+      "nonlin_point.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const prodPosReq = (a: bigint, b: bigint): boolean => a * b > 0n;
+const prodPosEns = (_a: bigint, _b: bigint, res: bigint): boolean => res > 0n;
+const needProdPos: Refined<(a: bigint, b: bigint) => bigint, typeof prodPosEns, typeof prodPosReq> = (
+  a,
+  b,
+) => a * b;
+
+export function callOn42(x: bigint): bigint {
+  if (x === 42n) {
+    return needProdPos(x, x);
+  }
+  return x;
+}
+`,
       "singleton_ens.sound.ts": `
 import type { Refined } from "sound-ts";
 
 const is42 = (x: bigint): boolean => x === 42n;
-const out42 = (_x: bigint, res: bigint): boolean => res === 42n;
+const sqPos = (_x: bigint, res: bigint): boolean => res > 0n;
 
-export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> = (x) => x;
+export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42> = (x) => x * x;
 `,
     });
 
@@ -1083,15 +1137,25 @@ export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> =
     assert.deepEqual(res.abstractFailures, []);
 
     const pointMod = res.modules.find((m) => m.modName === "point_branch")!;
-    assert.equal(pointMod.grade, "TESTED", JSON.stringify(pointMod));
-    assert.equal(pointMod.stratum, "[T]");
+    assert.equal(pointMod.grade, "PROVED", JSON.stringify(pointMod));
+    assert.equal(pointMod.stratum, "[P]");
     const callObl = pointMod.obligations.find(
       (o) => o.kind === "callRequires" && o.fnName === "clampSpecial" && o.calleeName === "clamp",
     );
     assert.ok(callObl, JSON.stringify(pointMod.obligations));
-    assert.equal(callObl.verdict, "TESTED");
-    assert.equal(callObl.stratum, "[T]");
-    assert.equal(callObl.valid, 1);
+    assert.equal(callObl.verdict, "PROVED");
+    assert.equal(callObl.stratum, "[P]");
+
+    const nlPointMod = res.modules.find((m) => m.modName === "nonlin_point")!;
+    assert.equal(nlPointMod.grade, "TESTED", JSON.stringify(nlPointMod));
+    assert.equal(nlPointMod.stratum, "[T]");
+    const nlCallObl = nlPointMod.obligations.find(
+      (o) => o.kind === "callRequires" && o.fnName === "callOn42" && o.calleeName === "needProdPos",
+    );
+    assert.ok(nlCallObl, JSON.stringify(nlPointMod.obligations));
+    assert.equal(nlCallObl.verdict, "TESTED");
+    assert.equal(nlCallObl.stratum, "[T]");
+    assert.equal(nlCallObl.valid, 1);
 
     const singleMod = res.modules.find((m) => m.modName === "singleton_ens")!;
     assert.equal(singleMod.grade, "VACUOUS");
@@ -1163,7 +1227,7 @@ export function narrowTernary(x: bigint): NonNeg | undefined {
       `Expected 0 obligations on passThrough/narrowPos/narrowTernary, got: ${JSON.stringify(mod.obligations)}`,
     );
 
-    // 17b. Arithmetic refinement Intro (`a + b` of two `NonNeg` -> `NonNeg`) passes `[T]`
+    // 17b. Arithmetic refinement Intro (`a + b` of two `NonNeg` -> `NonNeg`) PROVED `[P]`
     const arithOk = checkSources({
       "arith.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -1178,10 +1242,16 @@ export function addNonNeg(a: NonNeg, b: NonNeg): NonNeg {
     });
     assert.equal(arithOk.ok, true, JSON.stringify(arithOk));
     const arithMod = arithOk.modules.find((m) => m.modName === "arith")!;
-    assert.equal(arithMod.grade, "TESTED");
+    assert.equal(arithMod.grade, "PROVED");
+    assert.equal(arithMod.stratum, "[P]");
     assert.ok(
       arithMod.obligations.some(
-        (o) => o.kind === "refinement" && o.fnName === "addNonNeg" && o.calleeName === "isNonNeg",
+        (o) =>
+          o.kind === "refinement" &&
+          o.fnName === "addNonNeg" &&
+          o.calleeName === "isNonNeg" &&
+          o.verdict === "PROVED" &&
+          o.stratum === "[P]",
       ),
       JSON.stringify(arithMod.obligations),
     );
@@ -1253,21 +1323,26 @@ export function widenRange(r: Range): Range {
 
     const rangeMod = res.modules.find((m) => m.modName === "range")!;
     const consMod = res.modules.find((m) => m.modName === "consumer")!;
-    assert.equal(rangeMod.grade, "TESTED");
-    assert.equal(rangeMod.stratum, "[T]");
-    assert.ok((rangeMod.obligations[0]?.valid ?? 0) >= 16);
+    assert.equal(rangeMod.grade, "PROVED");
+    assert.equal(rangeMod.stratum, "[P]");
 
     assert.deepEqual(consMod.deps, []); // 0 runtime V8 deps!
-    assert.equal(consMod.grade, "TESTED"); // inherited via specDepNames + local refinement!
-    assert.equal(consMod.stratum, "[T]");
+    assert.equal(consMod.grade, "PROVED");
+    assert.equal(consMod.stratum, "[P]");
     assert.ok(
       consMod.obligations.some(
-        (o) => o.kind === "refinement" && o.fnName === "widenRange" && o.calleeMod === "range" && o.calleeName === "isRange",
+        (o) =>
+          o.kind === "refinement" &&
+          o.fnName === "widenRange" &&
+          o.calleeMod === "range" &&
+          o.calleeName === "isRange" &&
+          o.verdict === "PROVED",
       ),
       JSON.stringify(consMod.obligations),
     );
 
-    // Even a consumer with ZERO local obligations inherits [T] from `import type { Range }` via specDepNames!
+    // Pure type-only consumer (`import type { Range }`) with ZERO local obligations inherits [T]
+    // from a nonlinear [T] module via specDepNames!
     const pureSpecConsumer = checkSources({
       "range.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -1276,8 +1351,8 @@ export type Range = Refined<{ readonly min: bigint; readonly max: bigint }, type
 export function mkUnitRange(): Range {
   return { min: 0n, max: 1n };
 }
-export function mkRangeFrom(lo: bigint): Range {
-  return { min: lo, max: lo + 1n };
+export function mkSquaredRange(a: bigint): Range {
+  return { min: 0n, max: a * a };
 }
 `,
       "reader.sound.ts": `
@@ -1387,7 +1462,8 @@ export const incNonNeg: Refined<(x: NonNeg) => NonNeg, typeof incEns> = boundary
     });
     assert.equal(okBoundary.ok, true, JSON.stringify(okBoundary));
     const apiMod = okBoundary.modules.find((m) => m.modName === "api")!;
-    assert.equal(apiMod.grade, "TESTED");
+    assert.equal(apiMod.grade, "PROVED");
+    assert.equal(apiMod.stratum, "[P]");
     assert.ok(apiMod.exports.some(([n, s]) => n === "incNonNeg" && s.startsWith("[boundary]")));
 
     // 20b. Unrefined Shape.big paired with NonNeg param -> E_BOUNDARY_UNREFINED_SHAPE
@@ -1516,9 +1592,11 @@ export const fromOnly42: Refined<(x: Only42) => bigint, typeof only42Ens> = (x) 
     const impObl = vacMod.obligations.find((o) => o.fnName === "fromImpossible")!;
     const s42Obl = vacMod.obligations.find((o) => o.fnName === "fromOnly42")!;
     assert.equal(impObl.verdict, "VACUOUS");
+    assert.equal(impObl.stratum, "[E]");
     assert.equal(impObl.valid, 0);
-    assert.equal(s42Obl.verdict, "VACUOUS");
-    assert.equal(s42Obl.valid, 1);
+    // Linear singleton Only42 has concrete witness 42n and is universally proved -> PROVED [P]
+    assert.equal(s42Obl.verdict, "PROVED");
+    assert.equal(s42Obl.stratum, "[P]");
 
     // 22b. Abstract Mode filters callee return mutations by BOTH retRef.validAt AND ensures:
     // callee returns NonNeg with ensures `res <= x`, caller relies on `res >= 0n` (from NonNeg) -> PASSES [T]!
@@ -1619,11 +1697,15 @@ export function addLocal(a: LocalNonNeg, b: LocalNonNeg): LocalNonNeg {
 
     const readerMod = okRes.modules.find((m) => m.modName === "type_only_reader")!;
     assert.deepEqual(readerMod.deps, []);
-    assert.equal(readerMod.grade, "TESTED");
-    assert.equal(readerMod.stratum, "[T]");
+    assert.equal(readerMod.grade, "PROVED");
+    assert.equal(readerMod.stratum, "[P]");
     assert.ok(
       readerMod.obligations.some(
-        (o) => o.kind === "refinement" && o.fnName === "addLocal" && o.calleeName === "isNonNeg",
+        (o) =>
+          o.kind === "refinement" &&
+          o.fnName === "addLocal" &&
+          o.calleeName === "isNonNeg" &&
+          o.verdict === "PROVED",
       ),
     );
 
@@ -1810,10 +1892,15 @@ export const absDiff: Refined<(x: bigint, y: bigint) => NonNeg, typeof diffEns> 
     );
 
     const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
-    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.grade, "PROVED");
+    assert.equal(callerMod.stratum, "[P]");
     assert.ok(
       callerMod.obligations.some(
-        (o) => o.kind === "callRequires" && o.fnName === "absDiff" && o.calleeName === "safeSub",
+        (o) =>
+          o.kind === "callRequires" &&
+          o.fnName === "absDiff" &&
+          o.calleeName === "safeSub" &&
+          o.verdict === "PROVED",
       ),
     );
 
@@ -1879,6 +1966,106 @@ export const f: Refined<(x: bigint) => bigint, undefined, typeof isPos> = bounda
 `,
       },
       "E_BOUNDARY_REQUIRES",
+    );
+  });
+
+  it("25. Verify.Arith certified linear-arith prover: Over10+Over10 PROVED [P], nonlinear mul TESTED [T], contradictory VACUOUS [E], buggy REFUTED [P]", () => {
+    // 25a. Over10 + Over10 : Over20 (a > 10n && b > 10n => a + b > 20n) -> PROVED [P]
+    const overRes = checkSources({
+      "over.sound.ts": `
+import type { Refined } from "sound-ts";
+
+export const isOver10 = (n: bigint): boolean => n > 10n;
+export const isOver20 = (n: bigint): boolean => n > 20n;
+export type Over10 = Refined<bigint, typeof isOver10>;
+export type Over20 = Refined<bigint, typeof isOver20>;
+
+const sumEns = (a: Over10, b: Over10, res: Over20): boolean => res === a + b && res > 20n;
+
+export const addOver10: Refined<(a: Over10, b: Over10) => Over20, typeof sumEns> = (a, b) => a + b;
+`,
+    });
+    assert.equal(overRes.ok, true, JSON.stringify(overRes));
+    assert.deepEqual(overRes.refuted, []);
+    const overMod = overRes.modules.find((m) => m.modName === "over")!;
+    assert.equal(overMod.grade, "PROVED");
+    assert.equal(overMod.stratum, "[P]");
+    assert.equal(overMod.obligations.length, 2);
+    for (const obl of overMod.obligations) {
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
+    }
+
+    // 25b. Nonlinear multiplication (a > 0n && b > 0n => a * b > 0n) cleanly falls back to TESTED [T]
+    const mulRes = checkSources({
+      "nonlin.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const posPairReq = (a: bigint, b: bigint): boolean => a > 0n && b > 0n;
+const posProdEns = (_a: bigint, _b: bigint, res: bigint): boolean => res > 0n;
+
+export const mulPositive: Refined<
+  (a: bigint, b: bigint) => bigint,
+  typeof posProdEns,
+  typeof posPairReq
+> = (a, b) => a * b;
+`,
+    });
+    assert.equal(mulRes.ok, true, JSON.stringify(mulRes));
+    assert.deepEqual(mulRes.refuted, []);
+    const mulMod = mulRes.modules.find((m) => m.modName === "nonlin")!;
+    assert.equal(mulMod.grade, "TESTED");
+    assert.equal(mulMod.stratum, "[T]");
+    assert.equal(mulMod.obligations.length, 1);
+    assert.equal(mulMod.obligations[0]?.verdict, "TESTED");
+    assert.equal(mulMod.obligations[0]?.stratum, "[T]");
+    assert.ok((mulMod.obligations[0]?.valid ?? 0) >= 16);
+
+    // 25c. Contradictory linear precondition (x > 10n && x < 5n) on ensures MUST stay VACUOUS [E] (NEVER PROVED [P])
+    const contraRes = checkSources({
+      "contra.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const contraReq = (x: bigint): boolean => x > 10n && x < 5n;
+const bogusEns = (_x: bigint, res: bigint): boolean => res === 999n;
+
+export const neverRuns: Refined<(x: bigint) => bigint, typeof bogusEns, typeof contraReq> = (x) =>
+  x + 1n;
+`,
+    });
+    assert.equal(contraRes.ok, true, JSON.stringify(contraRes));
+    assert.deepEqual(contraRes.refuted, []);
+    const contraMod = contraRes.modules.find((m) => m.modName === "contra")!;
+    assert.equal(contraMod.grade, "VACUOUS");
+    assert.equal(contraMod.stratum, "[E]");
+    assert.equal(contraMod.obligations.length, 1);
+    assert.equal(contraMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(contraMod.obligations[0]?.stratum, "[E]");
+    assert.equal(contraMod.obligations[0]?.valid, 0);
+
+    // 25d. Buggy linear arithmetic postcondition (off-by-one conservation law) -> CONTRACT_REFUTED [P]
+    const buggyArith = checkSources({
+      "offbyone.sound.ts": `
+import type { Refined } from "sound-ts";
+
+const debitReq = (bal: bigint, amt: bigint): boolean => amt >= 0n && bal >= amt;
+const debitEns = (bal: bigint, amt: bigint, after: bigint): boolean => after + amt === bal;
+
+export const buggyDebit: Refined<
+  (bal: bigint, amt: bigint) => bigint,
+  typeof debitEns,
+  typeof debitReq
+> = (bal, amt) => bal - amt - 1n;
+`,
+    });
+    assert.equal(buggyArith.ok, false);
+    assert.ok(buggyArith.diagnostics?.some((d) => d.code === "CONTRACT_REFUTED"));
+    assert.equal(buggyArith.refuted?.length, 1);
+    assert.equal(buggyArith.refuted?.[0]?.verdict, "REFUTED");
+    assert.equal(buggyArith.refuted?.[0]?.stratum, "[P]");
+    assert.ok(
+      buggyArith.refuted?.[0]?.counterexample &&
+        buggyArith.refuted[0].counterexample.includes("bal ="),
     );
   });
 });

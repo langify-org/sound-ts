@@ -13,7 +13,7 @@ function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCod
 }
 
 describe("SoundTS Milestone 2 Discriminated Tagged Unions (Result, Finite State Machines, Bi-Sealed ADTs, Secret-in-Union)", () => {
-  it("1. Result<T, E> (ok | err) + Refined: valid parsePositive passes [T], buggy is REFUTED [P], weak ensures triggers ABSTRACT_FAIL", () => {
+  it("1. Result<T, E> (ok | err) + Refined: valid parsePositive PROVED [P], buggy is REFUTED [P], weak ensures triggers ABSTRACT_FAIL", () => {
     const valid = checkSources({
       "result.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -54,11 +54,11 @@ export function describeResult(r: ParseResult): string {
     assert.deepEqual(valid.refuted, []);
     assert.deepEqual(valid.abstractFailures, []);
     const mod = valid.modules.find((m) => m.modName === "result")!;
-    assert.equal(mod.grade, "TESTED");
-    assert.equal(mod.stratum, "[T]");
+    assert.equal(mod.grade, "PROVED");
+    assert.equal(mod.stratum, "[P]");
     assert.equal(mod.obligations.length, 1);
-    assert.equal(mod.obligations[0]?.verdict, "TESTED");
-    assert.ok((mod.obligations[0]?.valid ?? 0) >= 16);
+    assert.equal(mod.obligations[0]?.verdict, "PROVED");
+    assert.equal(mod.obligations[0]?.stratum, "[P]");
 
     // Buggy parsePositive (allows 0n as ok!) -> CONTRACT_REFUTED [P] with concrete witness
     const buggy = checkSources({
@@ -465,7 +465,8 @@ export const checkAuthKind: Refined<(ctx: AuthCtx) => boolean, typeof checkAuthK
     const authMod = ok.modules.find((m) => m.modName === "auth")!;
     assert.ok(authMod.secrets.includes("ApiKey"), JSON.stringify(authMod));
     const callerMod = ok.modules.find((m) => m.modName === "caller")!;
-    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.grade, "PROVED");
+    assert.equal(callerMod.stratum, "[P]");
 
     // Attempting to leak or inspect ctx.key inside the narrowed `authed` branch is rejected!
     assertRejectedCode(
@@ -1416,13 +1417,13 @@ export function chainedEnumAndUndef(c: Currency | undefined): string {
     assert.deepEqual(valid.refuted, []);
     assert.deepEqual(valid.abstractFailures, []);
     const mod = valid.modules.find((m) => m.modName === "and_narrow")!;
-    assert.equal(mod.grade, "TESTED");
-    assert.equal(mod.stratum, "[T]");
-    // parseBounded ensures + readPosOk ensures + readPosOk->needPos callRequires (+ needPos ensures PROVED)
-    const testedObls = mod.obligations.filter((o) => o.verdict === "TESTED");
-    assert.equal(testedObls.length, 3, JSON.stringify(mod.obligations));
-    for (const obl of testedObls) {
-      assert.equal(obl.stratum, "[T]");
+    assert.equal(mod.grade, "PROVED");
+    assert.equal(mod.stratum, "[P]");
+    // parseBounded ensures + readPosOk ensures + readPosOk->needPos callRequires ALL PROVED [P]
+    assert.equal(mod.obligations.length, 3, JSON.stringify(mod.obligations));
+    for (const obl of mod.obligations) {
+      assert.equal(obl.verdict, "PROVED", JSON.stringify(obl));
+      assert.equal(obl.stratum, "[P]");
     }
 
     // Off-by-one guard `r.kind === "ok" && r.value >= 0n` calling `needPos(r.value)` MUST be REFUTED [P] at 0n!
