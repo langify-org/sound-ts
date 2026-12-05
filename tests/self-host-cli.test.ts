@@ -14,7 +14,6 @@ import {
   CliCheckOutcomeShape,
   IoAckShape,
   TargetFilesShape,
-  countCollectedFiles,
   exitCodeFor,
   firstTarget,
   formatDiagnostic,
@@ -192,11 +191,6 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       { fn: "firstTarget", args: [["a.sound.ts", "b.sound.ts"]], v8: firstTarget(["a.sound.ts", "b.sound.ts"]) },
       { fn: "firstTarget", args: [["", "b.sound.ts"]], v8: firstTarget(["", "b.sound.ts"]) },
       { fn: "firstTarget", args: [[]], v8: firstTarget([]) },
-      {
-        fn: "countCollectedFiles",
-        args: [[["a.sound.ts"], ["b1.sound.ts", "b2.sound.ts"], []]],
-        v8: countCollectedFiles([["a.sound.ts"], ["b1.sound.ts", "b2.sound.ts"], []]),
-      },
       { fn: "formatErrorLine", args: ["bad flag"], v8: formatErrorLine("bad flag") },
       { fn: "formatErrorLine", args: ["ERROR: already prefixed"], v8: formatErrorLine("ERROR: already prefixed") },
       { fn: "formatDiagnostic", args: [diagProj], v8: formatDiagnostic(diagProj) },
@@ -283,7 +277,6 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     const expectedMultiReq: KernelReq = {
       rootTarget: "a.sound.ts",
       fileGroups: [["/abs/a.sound.ts"], ["/abs/b1.sound.ts", "/abs/b2.sound.ts"]],
-      totalFiles: 3n,
     };
 
     const scenarios: ReadonlyArray<{

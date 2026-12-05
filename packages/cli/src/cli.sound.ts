@@ -1,5 +1,5 @@
 // SoundTS Self-Hosted CLI Core & Effect Shell
-// Dogfoods Step 3a (List<T>, .map/.reduce, BigInt(xs.length), s.startsWith, Eff.forEach)
+// Dogfoods Step 3a (List<T>, .map/.reduce, xs.length, s.startsWith, Eff.forEach)
 // alongside Shape.union / Shape.enum / Shape.refined / Refined / boundary / Eff.do.
 
 import {
@@ -99,10 +99,6 @@ export function firstTarget(targets: List<string>): string {
   return "";
 }
 
-export function countCollectedFiles(groups: List<TargetFiles>): bigint {
-  return groups.reduce((acc, g) => acc + BigInt(g.length), 0n);
-}
-
 export function formatErrorLine(err: string): string {
   return err.startsWith("ERROR:") ? err : "ERROR: " + err;
 }
@@ -126,7 +122,6 @@ export type IoMsg = Data<{
 export type KernelReq = Data<{
   rootTarget: string;
   fileGroups: List<TargetFiles>;
-  totalFiles: bigint;
 }>;
 
 export type CliCaps = Data<{
@@ -149,9 +144,8 @@ export const runCli = boundary(
           return exitCodeFor("usageError");
         case "check": {
           const fileGroups = yield* Eff.forEach(command.targets, (t) => caps.fs(t));
-          const totalFiles = countCollectedFiles(fileGroups);
           const rootTarget = firstTarget(command.targets);
-          const outcome = yield* caps.kernel({ rootTarget, fileGroups, totalFiles });
+          const outcome = yield* caps.kernel({ rootTarget, fileGroups });
           switch (command.format) {
             case "json":
               switch (outcome.kind) {
