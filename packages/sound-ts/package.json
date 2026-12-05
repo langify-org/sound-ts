@@ -1,7 +1,21 @@
 {
   "name": "sound-ts",
   "version": "0.1.0",
+  "description": "Zero-dependency Direct-Exec runtime and erasable refinement/effect types for SoundTS",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/langify-org/sound-ts.git",
+    "directory": "packages/sound-ts"
+  },
+  "homepage": "https://github.com/langify-org/sound-ts#readme",
+  "bugs": {
+    "url": "https://github.com/langify-org/sound-ts/issues"
+  },
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.12.0"
   },

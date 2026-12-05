@@ -1567,7 +1567,8 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
                 evalReach (checkProjectWitness p i mobl) checkScoped maxRandTrials minValid
         else
           -- Stage 2 (conditional Assume–Guarantee over upstream `[T]` contracts, NEVER `[E]`/`REFUTED`):
-          -- marks `frameCertified := false` so claim-level grading can NEVER launder into `[P]`!
+          -- marks `verdict := .tested, stratum := .testing, frameCertified := false` so NEITHER the
+          -- obligation line NOR the claim grade can ever appear as `[P]`!
           let agCert? : Option OblCheckResult :=
             match agTbl? with
             | none => none
@@ -1581,7 +1582,7 @@ def checkModObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
                   match arithCertifyEnsuresWithTable p agTbl i mobl reachWitness? with
                   | .proved =>
                       some { kind := "ensures", fnName := mobl.fnName, calleeMod := none, calleeName := none,
-                             verdict := .proved, stratum := .platform, frameCertified := false,
+                             verdict := .tested, stratum := .testing, frameCertified := false,
                              trials := 0, valid := 0 }
                   | _ => none
                 else none
@@ -1649,7 +1650,7 @@ def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
               if agProved then
                 { kind := cobl.kind, fnName := cobl.fnName,
                   calleeMod := some cobl.calleeMod, calleeName := some cobl.calleeName,
-                  verdict := .proved, stratum := .platform, frameCertified := false, trials := 0, valid := 0 }
+                  verdict := .tested, stratum := .testing, frameCertified := false, trials := 0, valid := 0 }
               else
                 runConcreteAndAbstract p i oblIdx cobl.kind cobl.fnName (some cobl.calleeMod) (some cobl.calleeName)
                   cobl.paramNames cobl.paramTys cobl.paramRefs calleeHint? (oblPoolsThunk ()) projectPools

@@ -210,6 +210,35 @@ jobs:
           node packages/cli/dist/cli.js check packages/cli/src --check-outer-imports
           node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports
 
+      - name: Inject exact-version kernel optionalDependencies & verify npm provenance metadata
+        shell: bash
+        run: |
+          node scripts/package-kernel.mjs --inject-cli-optional-deps packages/cli/package.json
+          node --input-type=module << 'EOF'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          const rtPkg = JSON.parse(fs.readFileSync("packages/sound-ts/package.json", "utf8"));
+          const cliPkg = JSON.parse(fs.readFileSync("packages/cli/package.json", "utf8"));
+          for (const [label, pkg] of [["sound-ts", rtPkg], ["@sound-ts/cli", cliPkg]]) {
+            assert.equal(pkg.license, "MIT", `${label} missing license`);
+            assert.equal(
+              pkg.repository?.url,
+              "https://github.com/langify-org/sound-ts.git",
+              `${label} missing repository.url required for --provenance`,
+            );
+          }
+          assert.equal(rtPkg.version, cliPkg.version, "sound-ts and @sound-ts/cli versions must match");
+          for (const target of ["linux-x64", "linux-arm64", "darwin-arm64", "win32-x64"]) {
+            const name = `@sound-ts/kernel-${target}`;
+            assert.equal(
+              cliPkg.optionalDependencies?.[name],
+              cliPkg.version,
+              `@sound-ts/cli missing exact optionalDependency ${name}@${cliPkg.version}`,
+            );
+          }
+          console.log(`Verified npm metadata & 4 kernel optionalDependencies @ ${cliPkg.version}`);
+          EOF
+
       - name: Publish sound-ts then @sound-ts/cli (or pack dry-run)
         shell: bash
         env:

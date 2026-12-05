@@ -2106,7 +2106,7 @@ export const buggyDebit: Refined<
     );
   });
 
-  it("26. Symbolic Contract Cut Modularity: cuts upstream bodies so weak ensures hits CONTRACT_ABSTRACT_FAIL and nonlinear [T] callee proves caller locally [P] while module inherits [T]", () => {
+  it("26. Symbolic Contract Cut Modularity: cuts upstream bodies so weak ensures hits CONTRACT_ABSTRACT_FAIL and nonlinear [T] callee discharges caller symbolically at TESTED [T] (trials=0, never laundering [P])", () => {
     // 26a. Upstream pricing.calcFee has weak ensures (res >= 0n) with body >= 10n:
     // under Symbolic Contract Cut, checkout.run (ensures: res >= 10n) is NOT falsely proved by
     // unfolding calcFee's body, and cleanly reports CONTRACT_ABSTRACT_FAIL!
@@ -2139,9 +2139,9 @@ export const run: Refined<(x: bigint) => bigint, typeof runEns> = (x) => calcFee
     assert.equal(checkoutMod.grade, "ABSTRACT_FAIL");
 
     // 26b. Upstream nl.sq has nonlinear body (x * x) with linear ensures (res >= 0n) -> TESTED [T].
-    // Under Symbolic Contract Cut, caller.addTen (`sq(x) + 10n`, ensures `res >= 10n`) discharges
-    // its local obligation to PROVED [P] purely from nl.sq's linear ensures (without unfolding x * x!),
-    // while caller's overall module grade/stratum cleanly inherits TESTED [T] via Stratum.join!
+    // Under Stage-2 conditional Symbolic Contract Cut, caller.addTen (`sq(x) + 10n`, ensures `res >= 10n`)
+    // discharges symbolically (trials=0, valid=0) purely from nl.sq's linear ensures (without unfolding x * x!),
+    // while honestly reporting TESTED [T] & frameCertified=false on the obligation, claim, and module (never [P])!
     const nlCut = checkSources({
       "nl.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -2171,11 +2171,15 @@ export const addTen: Refined<(x: bigint) => bigint, typeof addTenEns> = (x) => s
     assert.equal(nlMod.obligations[0]?.verdict, "TESTED");
     assert.equal(nlMod.obligations[0]?.stratum, "[T]");
 
-    // Local obligation PROVED [P] purely from nl.sq's linear ensures, module inherits TESTED [T]!
+    // Discharged symbolically via Stage-2 conditional A-G (trials=0, valid=0) from nl.sq's linear ensures,
+    // honestly labelled TESTED [T] (frameCertified=false) so NO obligation line ever launders [T] into [P]!
     assert.equal(callerMod.obligations.length, 1);
     assert.equal(callerMod.obligations[0]?.fnName, "addTen");
-    assert.equal(callerMod.obligations[0]?.verdict, "PROVED");
-    assert.equal(callerMod.obligations[0]?.stratum, "[P]");
+    assert.equal(callerMod.obligations[0]?.verdict, "TESTED");
+    assert.equal(callerMod.obligations[0]?.stratum, "[T]");
+    assert.equal(callerMod.obligations[0]?.frameCertified, false);
+    assert.equal(callerMod.obligations[0]?.trials, 0);
+    assert.equal(callerMod.obligations[0]?.valid, 0);
     assert.equal(callerMod.grade, "TESTED");
     assert.equal(callerMod.stratum, "[T]");
   });

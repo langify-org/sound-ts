@@ -85,7 +85,7 @@ Update all four version declarations to the exact same semver (e.g. `0.2.0`):
 1. `SoundTs/Cli/Manifest.lean` (`soundTsKernelVersion`)
 2. `packages/cli/src/cli.sound.ts` (`CLI_VERSION_JSON`)
 3. `packages/sound-ts/package.json` (`version`)
-4. `packages/cli/package.json` (`version`, plus exact version-locked `optionalDependencies` for `@sound-ts/kernel-linux-x64`, `@sound-ts/kernel-linux-arm64`, `@sound-ts/kernel-darwin-arm64`, `@sound-ts/kernel-darwin-x64`, and `@sound-ts/kernel-win32-x64`)
+4. `packages/cli/package.json` (`version` — note that exact-version `optionalDependencies` for the 4 native-runner release targets `@sound-ts/kernel-{linux-x64,linux-arm64,darwin-arm64,win32-x64}` are injected automatically at release time by `scripts/package-kernel.mjs --inject-cli-optional-deps` so local `pnpm install --frozen-lockfile` never attempts to fetch unpublished kernel versions; `darwin-x64` remains supported for manual packaging via `scripts/package-kernel.mjs`)
 
 ### Step 2: Local Verification & Packaging Dry-Run
 
@@ -105,4 +105,4 @@ Push an annotated tag matching the bumped version (`git tag -a v0.2.0 -m "v0.2.0
 
 1. **`@sound-ts/kernel-*` platform packages first** (`linux-x64`, `linux-arm64`, `darwin-arm64`, `win32-x64`): built on native runners, audited by `scripts/audit_model.lean`, assembled and verified via `scripts/package-kernel.mjs --verify`, smoke-tested in an isolated temp directory with `npx sound-ts check examples/order-flow --check-outer-imports`, and published with `--access public --provenance`.
 2. **`sound-ts`** runtime package second.
-3. **`@sound-ts/cli`** last, after every exact-version `@sound-ts/kernel-*` optional dependency and `sound-ts` are live on npm.
+3. **`@sound-ts/cli`** last, after `scripts/package-kernel.mjs --inject-cli-optional-deps` writes the exact-version `@sound-ts/kernel-{linux-x64,linux-arm64,darwin-arm64,win32-x64}` `optionalDependencies` and every kernel package plus `sound-ts` are live on npm.

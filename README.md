@@ -174,7 +174,7 @@ sound-ts/
 │   └── order-flow/        # End-to-end Direct-Exec mini-app (`state`/`money`/`auth`/`checkout`/`service` — all 16/16 PROVED [P], `demo.ts`)
 ├── TRUST.md               # 1-page Trust Model, TCB, threat model, and outer-caller obligations
 ├── CONTRIBUTING.md        # Contributor setup, formal audit rules, fuzzing, and version-locked release guide
-└── tests/                 # 122 tests across 17 suites: kernel soundness/CST, refinements & contracts, unions/enums, lists, algebraic effects, runtime hardening, OSS packaging, kernel binary packaging (`kernel-packaging.test.ts`), outer-import enforcement, per-claim grading & baseline ratchet (`claims-baseline.test.ts`), Wave 4 ergonomics & ESLint preset (`wave4-ergonomics.test.ts`), order-flow, self-hosted CLI, Lean≡V8 differential oracle, and seeded program-level differential fuzzer (`fuzz-differential.test.ts`)
+└── tests/                 # 123 tests across 17 suites: kernel soundness/CST, refinements & contracts, unions/enums, lists, algebraic effects, runtime hardening, OSS packaging, kernel binary packaging (`kernel-packaging.test.ts`), outer-import enforcement, per-claim grading & baseline ratchet (`claims-baseline.test.ts`), Wave 4 ergonomics & ESLint preset (`wave4-ergonomics.test.ts`), order-flow, self-hosted CLI, Lean≡V8 differential oracle, and seeded program-level differential fuzzer (`fuzz-differential.test.ts`)
 ```
 
 ## Core Design Principles
@@ -192,7 +192,7 @@ sound-ts/
 # Build pure Lean verification model (`SoundTs.Model.Cert`), full kernel binary, and run 8-rule (17-closure) + 46-computability + 149-axiom audit
 nix develop --command pnpm run test:formal
 
-# Typecheck all 4 TS packages/examples and run all 122 tests across 17 suites
+# Typecheck all 4 TS packages/examples and run all 123 tests across 17 suites
 nix develop --command pnpm run test:ts
 
 # Run seeded program-level Lean ≡ V8 differential fuzzer (tune via SOUND_TS_FUZZ_SEED / SOUND_TS_FUZZ_PURE / SOUND_TS_FUZZ_EFF)

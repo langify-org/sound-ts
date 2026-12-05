@@ -447,4 +447,81 @@ describe("Step B2: Kernel Packaging Script & End-to-End Packaged Kernel Resoluti
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("verifies npm provenance metadata on JS packages and injects exact-version kernel optionalDependencies", () => {
+    const cliVersion = readCliVersion();
+    const rtPkg = JSON.parse(
+      fs.readFileSync(path.join(RUNTIME_PKG_DIR, "package.json"), "utf8"),
+    ) as {
+      readonly version: string;
+      readonly license?: string;
+      readonly repository?: { readonly type?: string; readonly url?: string; readonly directory?: string };
+      readonly publishConfig?: { readonly access?: string };
+    };
+    const cliPkg = JSON.parse(
+      fs.readFileSync(path.join(CLI_PKG_DIR, "package.json"), "utf8"),
+    ) as {
+      readonly version: string;
+      readonly license?: string;
+      readonly repository?: { readonly type?: string; readonly url?: string; readonly directory?: string };
+      readonly publishConfig?: { readonly access?: string };
+      readonly optionalDependencies?: Record<string, string>;
+    };
+
+    assert.equal(rtPkg.version, cliVersion);
+    assert.equal(rtPkg.license, "MIT");
+    assert.equal(rtPkg.repository?.type, "git");
+    assert.equal(rtPkg.repository?.url, "https://github.com/langify-org/sound-ts.git");
+    assert.equal(rtPkg.repository?.directory, "packages/sound-ts");
+    assert.equal(rtPkg.publishConfig?.access, "public");
+
+    assert.equal(cliPkg.license, "MIT");
+    assert.equal(cliPkg.repository?.type, "git");
+    assert.equal(cliPkg.repository?.url, "https://github.com/langify-org/sound-ts.git");
+    assert.equal(cliPkg.repository?.directory, "packages/cli");
+    assert.equal(cliPkg.publishConfig?.access, "public");
+    // Local dev manifest stays free of unpublished external kernel optionalDependencies
+    assert.equal(cliPkg.optionalDependencies, undefined);
+
+    const tmp = makeTempDir("sound-ts-cli-optdeps-");
+    try {
+      const tmpCliPkgPath = path.join(tmp, "package.json");
+      fs.copyFileSync(path.join(CLI_PKG_DIR, "package.json"), tmpCliPkgPath);
+
+      const injectRun = spawnSync(
+        process.execPath,
+        [PACKAGE_KERNEL_SCRIPT, "--inject-cli-optional-deps", tmpCliPkgPath],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(injectRun.status, 0, injectRun.stderr);
+      assert.match(injectRun.stdout, /Injected 4 optionalDependencies/);
+
+      const injected = JSON.parse(fs.readFileSync(tmpCliPkgPath, "utf8")) as {
+        readonly optionalDependencies?: Record<string, string>;
+      };
+      assert.deepEqual(injected.optionalDependencies, {
+        "@sound-ts/kernel-linux-x64": cliVersion,
+        "@sound-ts/kernel-linux-arm64": cliVersion,
+        "@sound-ts/kernel-darwin-arm64": cliVersion,
+        "@sound-ts/kernel-win32-x64": cliVersion,
+      });
+
+      // Missing repository metadata must fail fast before provenance publish
+      const brokenPkgPath = path.join(tmp, "broken-package.json");
+      fs.writeFileSync(
+        brokenPkgPath,
+        JSON.stringify({ name: "@sound-ts/cli", version: cliVersion, license: "MIT" }),
+        "utf8",
+      );
+      const failRun = spawnSync(
+        process.execPath,
+        [PACKAGE_KERNEL_SCRIPT, "--inject-cli-optional-deps", brokenPkgPath],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.notEqual(failRun.status, 0);
+      assert.match(failRun.stderr, /Missing 'repository\.url'/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

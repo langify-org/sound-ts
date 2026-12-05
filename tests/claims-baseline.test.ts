@@ -691,24 +691,32 @@ export const tryLaunderVac: Refined<
       JSON.stringify(useGoodObls),
     );
 
-    // tryLaunderEns: slowHelper is UNCUT in the selective [P]-only table -> frameCertified=false & claim stays TESTED [T]!
+    // tryLaunderEns: slowHelper is UNCUT in the selective [P]-only table -> Stage-2 conditional A-G
+    // reports TESTED [T] & frameCertified=false on BOTH the obligation AND the claim (zero [P] leakage)!
     const launderEnsClaim = bMod.claims.find((c) => c.fnName === "tryLaunderEns")!;
+    assert.equal(launderEnsClaim.localVerdict, "TESTED");
+    assert.equal(launderEnsClaim.localStratum, "[T]");
     assert.equal(launderEnsClaim.verdict, "TESTED");
     assert.equal(launderEnsClaim.stratum, "[T]");
     assert.equal(launderEnsClaim.frameCertified, false);
     const launderEnsObls = bMod.obligations.filter((o) => o.fnName === "tryLaunderEns");
     assert.equal(launderEnsObls.length, 1);
+    assert.equal(launderEnsObls[0]?.verdict, "TESTED");
+    assert.equal(launderEnsObls[0]?.stratum, "[T]");
     assert.equal(launderEnsObls[0]?.frameCertified, false);
 
-    // tryLaunderCallReq: slowHelper is UNCUT in selective table -> NEITHER callRequires NOR ensures is frameCertified, claim stays TESTED [T]!
+    // tryLaunderCallReq: slowHelper is UNCUT in selective table -> NEITHER callRequires NOR ensures
+    // may read as PROVED [P]; both report TESTED [T] & frameCertified=false, and claim stays TESTED [T]!
     const launderCallClaim = bMod.claims.find((c) => c.fnName === "tryLaunderCallReq")!;
+    assert.equal(launderCallClaim.localVerdict, "TESTED");
+    assert.equal(launderCallClaim.localStratum, "[T]");
     assert.equal(launderCallClaim.verdict, "TESTED");
     assert.equal(launderCallClaim.stratum, "[T]");
     assert.equal(launderCallClaim.frameCertified, false);
     const launderCallObls = bMod.obligations.filter((o) => o.fnName === "tryLaunderCallReq");
     assert.equal(launderCallObls.length, 2);
     assert.ok(
-      launderCallObls.every((o) => o.frameCertified === false),
+      launderCallObls.every((o) => o.verdict === "TESTED" && o.stratum === "[T]" && o.frameCertified === false),
       JSON.stringify(launderCallObls),
     );
 

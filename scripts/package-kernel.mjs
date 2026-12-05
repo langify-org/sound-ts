@@ -16,6 +16,14 @@ const LICENSE_PATH = path.join(REPO_ROOT, "LICENSE");
 
 export const EXPECTED_SCHEMA_VERSION = 1;
 
+/** Targets built and published on native GitHub Actions runners by `.github/workflows/release-kernels.yml`. */
+export const RELEASE_TARGETS = Object.freeze([
+  "linux-x64",
+  "linux-arm64",
+  "darwin-arm64",
+  "win32-x64",
+]);
+
 export const SUPPORTED_TARGETS = Object.freeze({
   "linux-x64": Object.freeze({
     target: "linux-x64",
@@ -64,6 +72,11 @@ const USAGE = [
   "    --out-dir <dir> \\",
   "    [--version <semver>] \\",
   "    [--verify]",
+  "",
+  "  node scripts/package-kernel.mjs \\",
+  "    --inject-cli-optional-deps <path-to-cli-package.json> \\",
+  "    [--version <semver>] \\",
+  `    [--targets <csv of targets, default: ${RELEASE_TARGETS.join(",")}>]`,
 ].join("\n");
 
 export function readDefaultCliVersion() {
@@ -246,6 +259,57 @@ export function packageKernel({ binary, target, outDir, version, verify = false 
   };
 }
 
+export function buildCliOptionalDependencies(version, targets = RELEASE_TARGETS) {
+  if (!SEMVER_RE.test(version)) {
+    throw new Error(`Invalid version '${version}'. Expected valid semver (e.g. 0.1.0).`);
+  }
+  const optionalDeps = {};
+  for (const target of targets) {
+    const spec = resolveTargetSpec(target);
+    optionalDeps[spec.pkgName] = version;
+  }
+  return optionalDeps;
+}
+
+export function injectCliOptionalDeps({
+  cliPkgJsonPath,
+  version,
+  targets = RELEASE_TARGETS,
+}) {
+  const resolvedPath = path.resolve(cliPkgJsonPath);
+  const raw = fs.readFileSync(resolvedPath, "utf8");
+  const pkg = JSON.parse(raw);
+  const resolvedVersion = version ?? pkg.version;
+  if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
+    throw new Error(`Invalid or missing version in '${resolvedPath}'.`);
+  }
+  if (typeof pkg.license !== "string" || pkg.license.length === 0) {
+    throw new Error(`Missing 'license' field in '${resolvedPath}' (required for OSS npm release).`);
+  }
+  const repoUrl =
+    typeof pkg.repository === "string"
+      ? pkg.repository
+      : pkg.repository && typeof pkg.repository.url === "string"
+        ? pkg.repository.url
+        : "";
+  if (!repoUrl) {
+    throw new Error(
+      `Missing 'repository.url' field in '${resolvedPath}' (required for npm OIDC --provenance).`,
+    );
+  }
+  const optionalDependencies = buildCliOptionalDependencies(resolvedVersion, targets);
+  const updated = {
+    ...pkg,
+    optionalDependencies,
+  };
+  fs.writeFileSync(resolvedPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+  return {
+    cliPkgJsonPath: resolvedPath,
+    version: resolvedVersion,
+    optionalDependencies,
+  };
+}
+
 function main(argv) {
   let parsed;
   try {
@@ -257,6 +321,8 @@ function main(argv) {
         "out-dir": { type: "string" },
         version: { type: "string" },
         verify: { type: "boolean", default: false },
+        "inject-cli-optional-deps": { type: "string" },
+        targets: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
       allowPositionals: false,
@@ -272,6 +338,33 @@ function main(argv) {
   if (values.help) {
     console.log(USAGE);
     return 0;
+  }
+
+  if (values["inject-cli-optional-deps"]) {
+    try {
+      const targetList = values.targets
+        ? values.targets
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : RELEASE_TARGETS;
+      if (targetList.length === 0) {
+        throw new Error("--targets must specify at least one target.");
+      }
+      const res = injectCliOptionalDeps({
+        cliPkgJsonPath: values["inject-cli-optional-deps"],
+        version: values.version,
+        targets: targetList,
+      });
+      console.log(
+        `Injected ${Object.keys(res.optionalDependencies).length} optionalDependencies (@${res.version}) into ${res.cliPkgJsonPath}`,
+      );
+      return 0;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Error: ${msg}`);
+      return 1;
+    }
   }
 
   const missing = [];
