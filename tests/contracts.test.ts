@@ -380,7 +380,7 @@ export const pickBounded: Refined<
     assert.match(absObl.abstractDetail ?? "", /allowed by its ensures/);
   });
 
-  it("6. Vacuous precondition: honestly reported VACUOUS [E] (never TESTED [T], never PROVED [P], propagates [E])", () => {
+  it("6. Vacuous precondition: honestly reported VACUOUS [S] spec defect (never TESTED [T], never PROVED [P], propagates VACUOUS [S])", () => {
     const res = checkSources({
       "vac.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -409,15 +409,21 @@ export function useImpossible(x: bigint): bigint {
     const vacMod = res.modules.find((m) => m.modName === "vac")!;
     const downMod = res.modules.find((m) => m.modName === "down")!;
     assert.equal(vacMod.grade, "VACUOUS");
-    assert.equal(vacMod.stratum, "[E]");
+    assert.equal(vacMod.stratum, "[S]");
     assert.notEqual(vacMod.grade, "TESTED");
     assert.notEqual(vacMod.grade, "PROVED");
     assert.equal(vacMod.obligations.length, 1);
     assert.equal(vacMod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(vacMod.obligations[0]?.stratum, "[E]");
+    assert.equal(vacMod.obligations[0]?.stratum, "[S]");
     assert.equal(vacMod.obligations[0]?.valid, 0);
-    assert.equal(downMod.stratum, "[E]");
-    assert.match(res.manifest, /\[VACUOUS \[E\]\].*WARNING: vacuous\/sparse precondition/);
+    assert.equal(downMod.grade, "VACUOUS");
+    assert.equal(downMod.stratum, "[S]");
+    assert.match(res.manifest, /\[VACUOUS \[S\]\].*WARNING: vacuous\/sparse precondition/);
+    assert.equal(res.residual.counts.specVacuous, 1);
+    assert.ok(
+      res.residual.spec.some((s) => s.kind === "vacuous" && s.defect === "vacuous" && s.fnName === "impossible"),
+      JSON.stringify(res.residual.spec),
+    );
   });
 
   it("7. Evidence non-laundering: module depending on nonlinear [T] stays TESTED [T], linear & uncontracted PROVED [P]", () => {
@@ -764,7 +770,7 @@ export const mirrorClamp: Refined<
     assert.deepEqual(goodEns.refuted, []);
   });
 
-  it("11. Distinct-input vacuity check: linear singleton PROVED [P] via witness 42n, nonlinear singleton stays VACUOUS [E]", () => {
+  it("11. Distinct-input vacuity check: linear singleton PROVED [P] via witness 42n, nonlinear singleton stays VACUOUS [S]", () => {
     const linRes = checkSources({
       "singleton.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -783,7 +789,7 @@ export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> =
     assert.equal(linMod.obligations[0]?.verdict, "PROVED");
     assert.equal(linMod.obligations[0]?.stratum, "[P]");
 
-    // Nonlinear singleton cannot be discharged by linear arith -> PBT requires >= 16 distinct inputs -> VACUOUS [E]
+    // Nonlinear singleton cannot be discharged by linear arith -> PBT requires >= 16 distinct inputs -> VACUOUS [S]
     const nonlinRes = checkSources({
       "singleton_nl.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -797,10 +803,10 @@ export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42>
     assert.equal(nonlinRes.ok, true, JSON.stringify(nonlinRes));
     const nlMod = nonlinRes.modules.find((m) => m.modName === "singleton_nl")!;
     assert.equal(nlMod.grade, "VACUOUS");
-    assert.equal(nlMod.stratum, "[E]");
+    assert.equal(nlMod.stratum, "[S]");
     assert.equal(nlMod.obligations.length, 1);
     assert.equal(nlMod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(nlMod.obligations[0]?.stratum, "[E]");
+    assert.equal(nlMod.obligations[0]?.stratum, "[S]");
     assert.equal(nlMod.obligations[0]?.valid, 1);
   });
 
@@ -995,10 +1001,10 @@ export const contraBool: Refined<(b: boolean) => boolean, typeof outTrue, typeof
     assert.deepEqual(vacFin.refuted, []);
     const vacMod = vacFin.modules.find((m) => m.modName === "vac_bool")!;
     assert.equal(vacMod.grade, "VACUOUS");
-    assert.equal(vacMod.stratum, "[E]");
+    assert.equal(vacMod.stratum, "[S]");
     assert.equal(vacMod.obligations.length, 1);
     assert.equal(vacMod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(vacMod.obligations[0]?.stratum, "[E]");
+    assert.equal(vacMod.obligations[0]?.stratum, "[S]");
     assert.equal(vacMod.obligations[0]?.trials, 0);
     assert.equal(vacMod.obligations[0]?.valid, 0);
 
@@ -1196,7 +1202,7 @@ export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42>
 
     const singleMod = res.modules.find((m) => m.modName === "singleton_ens")!;
     assert.equal(singleMod.grade, "VACUOUS");
-    assert.equal(singleMod.stratum, "[E]");
+    assert.equal(singleMod.stratum, "[S]");
     assert.equal(singleMod.obligations[0]?.kind, "ensures");
     assert.equal(singleMod.obligations[0]?.verdict, "VACUOUS");
     assert.equal(singleMod.obligations[0]?.valid, 1);
@@ -1603,8 +1609,8 @@ export type Pos = Refined<bigint, typeof isPosFromNonNeg>;
     );
   });
 
-  it("22. Wave 2 Per-Param-Pool Vacuity & Abstract Mode retRef Filtering: Impossible/Only42 VACUOUS [E] and callee retRef respected", () => {
-    // 22a. Unsatisfiable and singleton value refinements stay VACUOUS [E]
+  it("22. Wave 2 Per-Param-Pool Vacuity & Abstract Mode retRef Filtering: Impossible/Only42 VACUOUS [S] and callee retRef respected", () => {
+    // 22a. Unsatisfiable and singleton value refinements stay VACUOUS [S]
     const vacRef = checkSources({
       "vac_ref.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -1625,11 +1631,11 @@ export const fromOnly42: Refined<(x: Only42) => bigint, typeof only42Ens> = (x) 
     assert.equal(vacRef.ok, true, JSON.stringify(vacRef));
     const vacMod = vacRef.modules.find((m) => m.modName === "vac_ref")!;
     assert.equal(vacMod.grade, "VACUOUS");
-    assert.equal(vacMod.stratum, "[E]");
+    assert.equal(vacMod.stratum, "[S]");
     const impObl = vacMod.obligations.find((o) => o.fnName === "fromImpossible")!;
     const s42Obl = vacMod.obligations.find((o) => o.fnName === "fromOnly42")!;
     assert.equal(impObl.verdict, "VACUOUS");
-    assert.equal(impObl.stratum, "[E]");
+    assert.equal(impObl.stratum, "[S]");
     assert.equal(impObl.valid, 0);
     // Linear singleton Only42 has concrete witness 42n and is universally proved -> PROVED [P]
     assert.equal(s42Obl.verdict, "PROVED");
@@ -2058,7 +2064,7 @@ export const mulPositive: Refined<
     assert.equal(mulMod.obligations[0]?.stratum, "[T]");
     assert.ok((mulMod.obligations[0]?.valid ?? 0) >= 16);
 
-    // 25c. Contradictory linear precondition (x > 10n && x < 5n) on ensures MUST stay VACUOUS [E] (NEVER PROVED [P])
+    // 25c. Contradictory linear precondition (x > 10n && x < 5n) on ensures MUST stay VACUOUS [S] (NEVER PROVED [P])
     const contraRes = checkSources({
       "contra.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -2074,10 +2080,10 @@ export const neverRuns: Refined<(x: bigint) => bigint, typeof bogusEns, typeof c
     assert.deepEqual(contraRes.refuted, []);
     const contraMod = contraRes.modules.find((m) => m.modName === "contra")!;
     assert.equal(contraMod.grade, "VACUOUS");
-    assert.equal(contraMod.stratum, "[E]");
+    assert.equal(contraMod.stratum, "[S]");
     assert.equal(contraMod.obligations.length, 1);
     assert.equal(contraMod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(contraMod.obligations[0]?.stratum, "[E]");
+    assert.equal(contraMod.obligations[0]?.stratum, "[S]");
     assert.equal(contraMod.obligations[0]?.valid, 0);
 
     // 25d. Buggy linear arithmetic postcondition (off-by-one conservation law) -> CONTRACT_REFUTED [P]

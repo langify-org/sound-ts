@@ -44,6 +44,7 @@ import {
   parseGradeBaseline,
   readGradeBaseline,
   stratumRank,
+  verdictRank,
   writeGradeBaseline,
   type GradeBaseline,
 } from "./baseline.ts";
@@ -79,6 +80,7 @@ export {
   readGradeBaseline,
   runCli,
   stratumRank,
+  verdictRank,
   writeGradeBaseline,
 };
 export type {
@@ -223,6 +225,51 @@ export interface KernelCheckOptions {
   readonly dumpIr?: boolean;
 }
 
+export interface SpecResidual {
+  readonly kind: "contract" | "effect" | "vacuous";
+  readonly modName: string;
+  readonly fnName: string;
+  readonly detail: string;
+  readonly defect?: "vacuous";
+  readonly span?: { readonly line: number; readonly col: number };
+}
+
+export interface TestingResidual {
+  readonly modName: string;
+  readonly kind: "ensures" | "callRequires" | "refinement";
+  readonly fnName: string;
+  readonly calleeMod?: string;
+  readonly calleeName?: string;
+  readonly verdict: "TESTED" | "ABSTRACT_FAIL";
+  readonly trials: number;
+  readonly valid: number;
+  readonly span: { readonly line: number; readonly col: number };
+  readonly abstractDetail?: string;
+}
+
+export interface ExternalResidual {
+  readonly kind: "capability" | "resource" | "outerBoundary";
+  readonly name: string;
+  readonly modules: readonly string[];
+  readonly status: "external" | "unchecked" | "discharged" | "violated";
+  readonly detail: string;
+}
+
+export interface ResidualCounts {
+  readonly spec: number;
+  readonly specVacuous: number;
+  readonly testing: number;
+  readonly external: number;
+  readonly externalActive: number;
+}
+
+export interface ResidualChecklist {
+  readonly counts: ResidualCounts;
+  readonly spec: readonly SpecResidual[];
+  readonly testing: readonly TestingResidual[];
+  readonly external: readonly ExternalResidual[];
+}
+
 export type KernelCheckResult =
   | {
       readonly schemaVersion: number;
@@ -233,6 +280,7 @@ export type KernelCheckResult =
       readonly manifest: string;
       readonly refuted: readonly OblReport[];
       readonly abstractFailures: readonly OblReport[];
+      readonly residual: ResidualChecklist;
     }
   | {
       readonly schemaVersion?: number;
@@ -245,6 +293,7 @@ export type KernelCheckResult =
       readonly manifest?: string;
       readonly refuted?: readonly OblReport[];
       readonly abstractFailures?: readonly OblReport[];
+      readonly residual?: ResidualChecklist;
     };
 
 export type KernelEvalResult =
@@ -675,6 +724,41 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   };
 }
 
+function applyOuterImportsStatus(
+  res: Extract<KernelCheckResult, { readonly ok: true }>,
+  outerDiags: readonly Diagnostic[],
+): Extract<KernelCheckResult, { readonly ok: true }> {
+  const passed = outerDiags.length === 0;
+  const newStatus: ExternalResidual["status"] = passed ? "discharged" : "violated";
+  const newDetail = passed
+    ? "Discharged by --check-outer-imports (0 outer non-boundary import violations)"
+    : `Violated (${outerDiags.length} outer non-boundary import diagnostic(s))`;
+  const external = res.residual.external.map((entry) =>
+    entry.kind === "outerBoundary" && entry.name === "outer-boundary-imports"
+      ? { ...entry, status: newStatus, detail: newDetail }
+      : entry,
+  );
+  const externalActive = external.filter((e) => e.status !== "discharged").length;
+  const residual: ResidualChecklist = {
+    ...res.residual,
+    counts: {
+      ...res.residual.counts,
+      externalActive,
+    },
+    external,
+  };
+  const manifest = res.manifest
+    .replace(
+      `//   [E] External & outer-caller obligations: ${res.residual.counts.externalActive} active / ${res.residual.counts.external} total`,
+      `//   [E] External & outer-caller obligations: ${externalActive} active / ${res.residual.counts.external} total`,
+    )
+    .replace(
+      /\/\/     - \[E outerBoundary:unchecked\] outer-boundary-imports: .*/,
+      `//     - [E outerBoundary:${newStatus}] outer-boundary-imports: ${newDetail}`,
+    );
+  return { ...res, residual, manifest };
+}
+
 export async function main(argv: readonly string[]): Promise<number> {
   const command = parseCliArgv(argv);
   const liveCaps: CliCaps = {
@@ -689,16 +773,19 @@ export async function main(argv: readonly string[]): Promise<number> {
         dumpIr: req.dumpIr,
       });
       if (res.ok) {
+        let finalRes = res;
         const postDiags: Diagnostic[] = [];
         if (req.checkOuterImports) {
-          postDiags.push(...checkOuterImports(rootDir, res.modules));
+          const outerDiags = checkOuterImports(rootDir, res.modules);
+          finalRes = applyOuterImportsStatus(finalRes, outerDiags);
+          postDiags.push(...outerDiags);
         }
         if (req.baselinePath !== undefined) {
           const baseline = readGradeBaseline(req.baselinePath);
-          postDiags.push(...compareGradeBaseline(baseline, res.modules));
+          postDiags.push(...compareGradeBaseline(baseline, finalRes.modules));
         }
         if (postDiags.length > 0) {
-          const failedReport = { ...res, ok: false as const, diagnostics: postDiags };
+          const failedReport = { ...finalRes, ok: false as const, diagnostics: postDiags };
           const diagnostics: CliDiagnostic[] = postDiags.map((d) => ({
             filePath: d.filePath,
             lineCol: `${d.span.line}:${d.span.col}`,
@@ -713,9 +800,13 @@ export async function main(argv: readonly string[]): Promise<number> {
           };
         }
         if (req.writeBaselinePath !== undefined) {
-          writeGradeBaseline(req.writeBaselinePath, res.modules);
+          writeGradeBaseline(req.writeBaselinePath, finalRes.modules);
         }
-        return { kind: "ok", manifest: res.manifest, jsonReport: JSON.stringify(res, null, 2) };
+        return {
+          kind: "ok",
+          manifest: finalRes.manifest,
+          jsonReport: JSON.stringify(finalRes, null, 2),
+        };
       }
       const diagnostics: CliDiagnostic[] = (res.diagnostics ?? []).map((d) => ({
         filePath: d.filePath,

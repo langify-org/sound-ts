@@ -1363,10 +1363,10 @@ private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (ob
         trials := trials, valid := valid, counterexample := some cex }
   | .ok (trials, valid, validSamples) =>
       if valid < minValid then
-        -- Vacuous/sparse precondition (< minValid distinct reaching inputs): never `[T]`/`[P]`
+        -- Vacuous/sparse precondition (< minValid distinct reaching inputs): spec defect `[S]` (never `[T]`/`[P]`)
         { kind := ometa.kind, fnName := ometa.fnName,
           calleeMod := ometa.calleeMod?, calleeName := ometa.calleeName?,
-          verdict := .vacuous, stratum := .external,
+          verdict := .vacuous, stratum := .spec,
           trials := trials, valid := valid }
       else
         -- Abstract Mode (undocumented implementation dependency detector)
@@ -1461,7 +1461,7 @@ private def finishFrameOutcome (p : VerifiedProject) (i : Fin p.numMods) (oblIdx
     | .vacuous =>
         { kind := ometa.kind, fnName := ometa.fnName,
           calleeMod := ometa.calleeMod?, calleeName := ometa.calleeName?,
-          verdict := .vacuous, stratum := .external, trials := 0, valid := 0 }
+          verdict := .vacuous, stratum := .spec, trials := 0, valid := 0 }
     | .residual =>
         if stage2Try () then
           -- Stage 2 (conditional Assume–Guarantee over upstream `[T]` contracts, NEVER `[E]`/`REFUTED`):
@@ -1731,10 +1731,13 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
             let rawStratum := baseStrat.join
               (Residual.checklistStratum (fun e => e.2.2) sortedDeps)
             -- Hard selective-frame non-laundering gate (ZERO trust in Frontend `fnDeps`!):
-            -- Any obligation that needed Stage-2 conditional A-G over a `[T]` callee (`!frameCertified`)
-            -- can NEVER yield a claim-level `[P]` verdict!
+            -- Any claim with a non-frame-certified obligation (`!allOblsFrameCert`) can NEVER
+            -- yield a claim-level `[P]` verdict, while preserving `[S]` vacuity defects honestly.
             let claimGrade := if allOblsFrameCert then rawGrade else rawGrade.join .tested
-            let claimStratum := if allOblsFrameCert then rawStratum else rawStratum.join .testing
+            let claimStratum :=
+              if allOblsFrameCert then rawStratum
+              else if rawStratum == .platform then .testing
+              else rawStratum
             let frameCert := allOblsFrameCert && claimGrade == .proved && claimStratum == .platform
             modClaims := modClaims ++ [{
               fnName         := fnName

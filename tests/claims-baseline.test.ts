@@ -13,8 +13,11 @@ import {
   formatGradeBaseline,
   parseGradeBaseline,
   stratumRank,
+  verdictRank,
   type GradeBaseline,
+  type KernelCheckResult,
   type ModuleManifest,
+  type OblVerdict,
 } from "@sound-ts/cli";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -27,8 +30,17 @@ function makeTempDir(prefix: string): string {
 
 function makeFakeModule(
   modName: string,
-  claims: ReadonlyArray<{ readonly fnName: string; readonly stratum: "[P]" | "[S]" | "[T]" | "[E]" }>,
+  claims: ReadonlyArray<{
+    readonly fnName: string;
+    readonly stratum: "[P]" | "[S]" | "[T]" | "[E]";
+    readonly verdict?: OblVerdict;
+  }>,
 ): ModuleManifest {
+  const resolveVerdict = (c: {
+    readonly stratum: "[P]" | "[S]" | "[T]" | "[E]";
+    readonly verdict?: OblVerdict;
+  }): OblVerdict =>
+    c.verdict ?? (c.stratum === "[P]" ? "PROVED" : c.stratum === "[T]" ? "TESTED" : "VACUOUS");
   return {
     modName,
     filePath: `${modName}.sound.ts`,
@@ -42,21 +54,24 @@ function makeFakeModule(
     grade: "PROVED",
     stratum: "[P]",
     claimCounts: {
-      proved: claims.filter((c) => c.stratum === "[P]").length,
-      tested: claims.filter((c) => c.stratum === "[T]").length,
-      vacuous: claims.filter((c) => c.stratum === "[E]").length,
+      proved: claims.filter((c) => resolveVerdict(c) === "PROVED").length,
+      tested: claims.filter((c) => resolveVerdict(c) === "TESTED").length,
+      vacuous: claims.filter((c) => resolveVerdict(c) === "VACUOUS").length,
       refuted: 0,
     },
-    claims: claims.map((c) => ({
-      fnName: c.fnName,
-      isEffect: false,
-      localVerdict: c.stratum === "[P]" ? "PROVED" : c.stratum === "[T]" ? "TESTED" : "VACUOUS",
-      localStratum: c.stratum,
-      verdict: c.stratum === "[P]" ? "PROVED" : c.stratum === "[T]" ? "TESTED" : "VACUOUS",
-      stratum: c.stratum,
-      oblCount: 1,
-      deps: [],
-    })),
+    claims: claims.map((c) => {
+      const v = resolveVerdict(c);
+      return {
+        fnName: c.fnName,
+        isEffect: false,
+        localVerdict: v,
+        localStratum: c.stratum,
+        verdict: v,
+        stratum: c.stratum,
+        oblCount: 1,
+        deps: [],
+      };
+    }),
     contracts: [],
     effects: [],
     obligations: [],
@@ -306,6 +321,11 @@ export const effTainted = boundary(
     assert.equal(stratumRank("[S]"), 2);
     assert.equal(stratumRank("[T]"), 1);
     assert.equal(stratumRank("[E]"), 0);
+    assert.equal(verdictRank("PROVED"), 4);
+    assert.equal(verdictRank("TESTED"), 3);
+    assert.equal(verdictRank("VACUOUS"), 2);
+    assert.equal(verdictRank("ABSTRACT_FAIL"), 1);
+    assert.equal(verdictRank("REFUTED"), 0);
 
     const mods: readonly ModuleManifest[] = [
       makeFakeModule("zmod", [
@@ -333,15 +353,21 @@ export const effTainted = boundary(
       "zmod.alpha": "[P]",
       "zmod.zeta": "[T]",
     });
+    assert.deepEqual(baseline.verdicts, {
+      "amod.beta": "VACUOUS",
+      "amod.gamma": "VACUOUS",
+      "zmod.alpha": "PROVED",
+      "zmod.zeta": "TESTED",
+    });
 
     // Roundtrip formatting + parsing preserves exact sorted JSON
     const formatted = formatGradeBaseline(baseline);
     assert.deepEqual(parseGradeBaseline(formatted), baseline);
 
-    // Equal strata -> PASS
+    // Equal (verdict, stratum) -> PASS
     assert.deepEqual(compareGradeBaseline(baseline, mods), []);
 
-    // Improvements ([E] -> [T], [S] -> [P], [T] -> [P]) + newly added claims -> PASS
+    // Improvements (VACUOUS [E]/[S] -> TESTED [T] -> PROVED [P]) + newly added claims -> PASS
     const improvedMods: readonly ModuleManifest[] = [
       makeFakeModule("zmod", [
         { fnName: "zeta", stratum: "[P]" },
@@ -350,19 +376,19 @@ export const effTainted = boundary(
       ]),
       makeFakeModule("amod", [
         { fnName: "beta", stratum: "[T]" },
-        { fnName: "gamma", stratum: "[P]" },
+        { fnName: "gamma", stratum: "[T]" }, // VACUOUS [S] -> TESTED [T] is an improvement!
       ]),
     ];
     assert.deepEqual(compareGradeBaseline(baseline, improvedMods), []);
 
-    // Regressions ([P] -> [T], [S] -> [E], [T] -> [E]) + deleted claim -> E_GRADE_REGRESSION
+    // Regressions (PROVED [P] -> TESTED [T], TESTED [T] -> VACUOUS [S], VACUOUS [S] -> VACUOUS [E], deleted claim) -> E_GRADE_REGRESSION
     const regressedMods: readonly ModuleManifest[] = [
       makeFakeModule("zmod", [
-        { fnName: "zeta", stratum: "[E]" }, // [T] -> [E]
-        { fnName: "alpha", stratum: "[T]" }, // [P] -> [T]
+        { fnName: "zeta", stratum: "[S]", verdict: "VACUOUS" }, // TESTED [T] -> VACUOUS [S] MUST regress!
+        { fnName: "alpha", stratum: "[T]" }, // PROVED [P] -> TESTED [T]
       ]),
       makeFakeModule("amod", [
-        { fnName: "gamma", stratum: "[E]" }, // [S] -> [E]
+        { fnName: "gamma", stratum: "[E]" }, // VACUOUS [S] -> VACUOUS [E]
         // amod.beta deleted!
       ]),
     ];
@@ -371,8 +397,23 @@ export const effTainted = boundary(
     assert.ok(diags.every((d) => d.code === "E_GRADE_REGRESSION"));
     assert.ok(diags.some((d) => d.message.includes("'amod.beta'") && d.message.includes("missing")));
     assert.ok(diags.some((d) => d.message.includes("'amod.gamma'") && d.message.includes("[S] to [E]")));
-    assert.ok(diags.some((d) => d.message.includes("'zmod.alpha'") && d.message.includes("[P] to [T]")));
-    assert.ok(diags.some((d) => d.message.includes("'zmod.zeta'") && d.message.includes("[T] to [E]")));
+    assert.ok(
+      diags.some((d) => d.message.includes("'zmod.alpha'") && d.message.includes("PROVED [P] to TESTED [T]")),
+    );
+    assert.ok(
+      diags.some((d) => d.message.includes("'zmod.zeta'") && d.message.includes("TESTED [T] to VACUOUS [S]")),
+    );
+
+    // Backward-compatible legacy v1 baseline (no `verdicts` field) MUST ALSO catch TESTED [T] -> VACUOUS [S]!
+    const legacyBaseline = parseGradeBaseline(
+      JSON.stringify({ schemaVersion: 1, claims: { "zmod.zeta": "[T]" } }),
+    );
+    const legacyDiags = compareGradeBaseline(legacyBaseline, [
+      makeFakeModule("zmod", [{ fnName: "zeta", stratum: "[S]", verdict: "VACUOUS" }]),
+    ]);
+    assert.equal(legacyDiags.length, 1, JSON.stringify(legacyDiags));
+    assert.equal(legacyDiags[0]?.code, "E_GRADE_REGRESSION");
+    assert.match(legacyDiags[0]?.message ?? "", /TESTED \[T\] to VACUOUS \[S\]/);
 
     // Invalid baseline JSON / schemaVersion rejected cleanly
     assert.throws(() => parseGradeBaseline("{not json"), /Invalid baseline JSON/);
@@ -476,7 +517,7 @@ export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns> = (x) =>
       );
       assert.equal(failTextRun.status, 1, `expected exit 1, got ${failTextRun.status}`);
       assert.match(failTextRun.stderr, /\[E_GRADE_REGRESSION\]/);
-      assert.match(failTextRun.stderr, /math\.linearFn.*\[P\] to \[T\]/);
+      assert.match(failTextRun.stderr, /math\.linearFn.*PROVED \[P\] to TESTED \[T\]/);
 
       const failJsonRun = spawnSync(
         process.execPath,
@@ -491,10 +532,10 @@ export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns> = (x) =>
       assert.equal(failJson.ok, false);
       assert.equal(failJson.diagnostics?.length, 1);
       assert.equal(failJson.diagnostics?.[0]?.code, "E_GRADE_REGRESSION");
-      assert.match(failJson.diagnostics?.[0]?.message ?? "", /math\.linearFn.*\[P\] to \[T\]/);
+      assert.match(failJson.diagnostics?.[0]?.message ?? "", /math\.linearFn.*PROVED \[P\] to TESTED \[T\]/);
 
-      // 4e. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when [T] regresses to [E] (vacuous precondition)
-      const regressedTtoESrc = `
+      // 4e. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when TESTED [T] regresses to VACUOUS [S] (spec defect!)
+      const regressedTtoVacSrc = `
 import type { Refined } from "sound-ts";
 
 const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
@@ -507,23 +548,23 @@ const nonlinEns = (x: bigint, res: bigint): boolean => res >= 0n;
 export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns, typeof impossibleReq> = (x) =>
   x * x;
 `;
-      fs.writeFileSync(modFile, regressedTtoESrc, "utf8");
-      const failTtoERun = spawnSync(
+      fs.writeFileSync(modFile, regressedTtoVacSrc, "utf8");
+      const failTtoVacRun = spawnSync(
         process.execPath,
         [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile, "--json"],
         { cwd: REPO_ROOT, encoding: "utf8" },
       );
-      assert.equal(failTtoERun.status, 1, `expected exit 1, got ${failTtoERun.status}`);
-      const failTtoEJson = JSON.parse(failTtoERun.stdout) as {
+      assert.equal(failTtoVacRun.status, 1, `expected exit 1, got ${failTtoVacRun.status}`);
+      const failTtoVacJson = JSON.parse(failTtoVacRun.stdout) as {
         readonly ok: boolean;
         readonly diagnostics?: readonly { readonly code: string; readonly message: string }[];
       };
-      assert.equal(failTtoEJson.ok, false);
+      assert.equal(failTtoVacJson.ok, false);
       assert.ok(
-        failTtoEJson.diagnostics?.some(
-          (d) => d.code === "E_GRADE_REGRESSION" && /math\.nonlinFn.*\[T\] to \[E\]/.test(d.message),
+        failTtoVacJson.diagnostics?.some(
+          (d) => d.code === "E_GRADE_REGRESSION" && /math\.nonlinFn.*TESTED \[T\] to VACUOUS \[S\]/.test(d.message),
         ),
-        JSON.stringify(failTtoEJson),
+        JSON.stringify(failTtoVacJson),
       );
 
       // 4f. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when a baselined claim is deleted
@@ -651,7 +692,7 @@ export const tryLaunderVac: Refined<
 
     const aMod = res.modules.find((m) => m.modName === "a")!;
     assert.equal(aMod.grade, "VACUOUS");
-    assert.equal(aMod.stratum, "[E]");
+    assert.equal(aMod.stratum, "[T]");
     assert.deepEqual(aMod.claimCounts, { proved: 1, tested: 2, vacuous: 1, refuted: 0 });
     const goodClaim = aMod.claims.find((c) => c.fnName === "goodHelper")!;
     assert.equal(goodClaim.verdict, "PROVED");
@@ -667,12 +708,12 @@ export const tryLaunderVac: Refined<
     assert.equal(listClaim.frameCertified, false);
     const vacClaim = aMod.claims.find((c) => c.fnName === "vacHelper")!;
     assert.equal(vacClaim.verdict, "VACUOUS");
-    assert.equal(vacClaim.stratum, "[E]");
+    assert.equal(vacClaim.stratum, "[S]");
     assert.equal(vacClaim.frameCertified, false);
 
     const bMod = res.modules.find((m) => m.modName === "b")!;
     assert.equal(bMod.grade, "VACUOUS");
-    assert.equal(bMod.stratum, "[E]");
+    assert.equal(bMod.stratum, "[T]");
     assert.deepEqual(bMod.claimCounts, { proved: 1, tested: 4, vacuous: 1, refuted: 0 });
 
     // useGood discharges BOTH callRequires and ensures at PROVED [P] with frameCertified=true
@@ -736,10 +777,10 @@ export const tryLaunderVac: Refined<
     assert.equal(launderTautClaim.stratum, "[T]");
     assert.equal(launderTautClaim.frameCertified, false);
 
-    // tryLaunderVac: vacuous [E] callee is NEVER cut and NEVER laundered!
+    // tryLaunderVac: vacuous [S] callee is NEVER cut and NEVER laundered!
     const launderVacClaim = bMod.claims.find((c) => c.fnName === "tryLaunderVac")!;
     assert.equal(launderVacClaim.verdict, "VACUOUS");
-    assert.equal(launderVacClaim.stratum, "[E]");
+    assert.equal(launderVacClaim.stratum, "[S]");
     assert.equal(launderVacClaim.frameCertified, false);
 
     // Weak [T] postcondition rejection: if `b` claims a stronger property than `slowHelper`'s [T] ensures,
@@ -759,5 +800,115 @@ export const reliesOnWeakBody: Refined<(x: bigint) => bigint, typeof strongEns> 
     });
     assert.equal(weakCheck.ok, false, JSON.stringify(weakCheck));
     assert.ok(weakCheck.diagnostics?.some((d) => d.code === "CONTRACT_ABSTRACT_FAIL"));
+  });
+
+  it("6. Stratified Residual Checklist Γ ([S]/[T]/[E]): emits contracts/effects/VACUOUS in [S], unproved obligations in [T], caps/resources + 4 outer rules in [E] with live --check-outer-imports status", () => {
+    const tmp = makeTempDir("soundts-residual-gamma-");
+    try {
+      const modSrc = `
+import {
+  Eff,
+  Shape,
+  boundary,
+  type Capability,
+  type Refined,
+  type Resource,
+} from "sound-ts";
+
+const posEns = (x: bigint, res: bigint): boolean => res > x;
+export const incProved: Refined<(x: bigint) => bigint, typeof posEns> = (x) => x + 1n;
+
+const sqEns = (_x: bigint, res: bigint): boolean => res >= 0n;
+export const sqTested: Refined<(x: bigint) => bigint, typeof sqEns> = (x) => x * x;
+
+const impReq = (x: bigint): boolean => x > 10n && x < 5n;
+const impEns = (_x: bigint, res: bigint): boolean => res === 42n;
+export const vacSpec: Refined<(x: bigint) => bigint, typeof impEns, typeof impReq> = (x) => x;
+
+export const runFlow = boundary(
+  [Shape.str, Shape.cap("auditLog", Shape.str), Shape.res("dbTx", Shape.str)],
+  (
+    msg: string,
+    auditLog: Capability<"auditLog", string, string>,
+    dbTx: Resource<"dbTx", string, string>,
+  ): Eff<"auditLog" | "dbTx", string> =>
+    Eff.do(function* () {
+      return yield* Eff.bracket(dbTx, msg, (h) => auditLog(h));
+    }),
+);
+`;
+      fs.writeFileSync(path.join(tmp, "flow.sound.ts"), modSrc, "utf8");
+      // Outer file importing ONLY [boundary] export -> clean under --check-outer-imports
+      fs.writeFileSync(
+        path.join(tmp, "main.ts"),
+        `import { runFlow } from "./flow.sound.ts";\nexport const entry = runFlow;\n`,
+        "utf8",
+      );
+
+      // 6a. Without --check-outer-imports: outer-boundary-imports is "unchecked"
+      const withoutOuter = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--json"],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(withoutOuter.status, 0, withoutOuter.stderr);
+      const report1 = JSON.parse(withoutOuter.stdout) as Extract<KernelCheckResult, { readonly ok: true }>;
+      assert.equal(report1.ok, true);
+      // [S]: 3 exported contracts + 1 exported effect + 1 VACUOUS defect = 5 items (1 vacuous)
+      assert.equal(report1.residual.counts.spec, 5, JSON.stringify(report1.residual.spec));
+      assert.equal(report1.residual.counts.specVacuous, 1);
+      assert.ok(report1.residual.spec.some((s) => s.kind === "contract" && s.fnName === "incProved"));
+      assert.ok(report1.residual.spec.some((s) => s.kind === "effect" && s.fnName === "runFlow"));
+      assert.ok(
+        report1.residual.spec.some((s) => s.kind === "vacuous" && s.defect === "vacuous" && s.fnName === "vacSpec"),
+      );
+      // [T]: ONLY sqTested remains residual (incProved discharged at [P] by frameTool, vacSpec is [S] defect)
+      assert.equal(report1.residual.counts.testing, 1, JSON.stringify(report1.residual.testing));
+      assert.equal(report1.residual.testing[0]?.fnName, "sqTested");
+      assert.equal(report1.residual.testing[0]?.verdict, "TESTED");
+      // [E]: 1 capability ("auditLog") + 1 resource ("dbTx") + 4 outer-caller boundary rules = 6 active
+      assert.equal(report1.residual.counts.external, 6, JSON.stringify(report1.residual.external));
+      assert.equal(report1.residual.counts.externalActive, 6);
+      assert.ok(report1.residual.external.some((e) => e.kind === "capability" && e.name === "auditLog"));
+      assert.ok(report1.residual.external.some((e) => e.kind === "resource" && e.name === "dbTx"));
+      const outerEntry1 = report1.residual.external.find((e) => e.name === "outer-boundary-imports")!;
+      assert.equal(outerEntry1.status, "unchecked");
+      assert.match(report1.manifest, /Residual Checklist Γ/);
+      assert.match(report1.manifest, /\[E outerBoundary:unchecked\] outer-boundary-imports:/);
+
+      // 6b. With --check-outer-imports: outer-boundary-imports becomes "discharged" (active drops 6 -> 5)
+      const withOuter = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--check-outer-imports", "--json"],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(withOuter.status, 0, withOuter.stderr);
+      const report2 = JSON.parse(withOuter.stdout) as Extract<KernelCheckResult, { readonly ok: true }>;
+      assert.equal(report2.ok, true);
+      assert.equal(report2.residual.counts.external, 6);
+      assert.equal(report2.residual.counts.externalActive, 5);
+      const outerEntry2 = report2.residual.external.find((e) => e.name === "outer-boundary-imports")!;
+      assert.equal(outerEntry2.status, "discharged");
+      assert.match(report2.manifest, /\[E outerBoundary:discharged\] outer-boundary-imports:/);
+
+      // 6c. Violating outer import marks outer-boundary-imports as "violated" and exits 1
+      fs.writeFileSync(
+        path.join(tmp, "bad.ts"),
+        `import { incProved } from "./flow.sound.ts";\nexport const bad = incProved(1n);\n`,
+        "utf8",
+      );
+      const badOuter = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--check-outer-imports", "--json"],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(badOuter.status, 1, badOuter.stdout);
+      const report3 = JSON.parse(badOuter.stdout) as KernelCheckResult;
+      assert.equal(report3.ok, false);
+      const outerEntry3 = report3.residual?.external.find((e) => e.name === "outer-boundary-imports");
+      assert.equal(outerEntry3?.status, "violated");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
