@@ -31,6 +31,8 @@ export const CliCommandShape = Shape.union("cmd", {
     targets: NonEmptyTargetsShape,
     dumpIr: Shape.bool,
     checkOuterImports: Shape.bool,
+    baselinePath: Shape.opt(Shape.str),
+    writeBaselinePath: Shape.opt(Shape.str),
   }),
 });
 export type CliCommand = InferShape<typeof CliCommandShape>;
@@ -64,7 +66,7 @@ export const IoAckShape = Shape.str;
 // --- Pure Functional Core ---
 
 export const CLI_USAGE_TEXT: string =
-  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] | --version";
+  "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>] | --version";
 
 export const CLI_VERSION_JSON: string = '{"version":"0.1.0","schemaVersion":1}';
 
@@ -132,6 +134,8 @@ export type KernelReq = Data<{
   fileGroups: List<TargetFiles>;
   dumpIr: boolean;
   checkOuterImports: boolean;
+  baselinePath: string | undefined;
+  writeBaselinePath: string | undefined;
 }>;
 
 export type CliCaps = Data<{
@@ -169,6 +173,8 @@ export const runCli = boundary(
             fileGroups,
             dumpIr: command.dumpIr,
             checkOuterImports: command.checkOuterImports,
+            baselinePath: command.baselinePath,
+            writeBaselinePath: command.writeBaselinePath,
           });
           switch (command.format) {
             case "json":

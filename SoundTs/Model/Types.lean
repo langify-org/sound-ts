@@ -262,8 +262,8 @@ def exportsToRTy : List (String × ExportSig) → RTy tsPrimSig
   | []            => .base .unit
   | (_, e) :: rest => .pair e.toRTy (exportsToRTy rest)
 
-/-- Module surface metadata (exports and declared sound dependencies; completely contract-free
-    and erasure-independent). -/
+/-- Module surface metadata (exports, declared sound dependencies, and per-function referenced
+    symbol upper bounds; completely contract-free and erasure-independent). -/
 structure ModSurfaceMeta where
   modName         : Mod
   filePath        : String
@@ -271,6 +271,7 @@ structure ModSurfaceMeta where
   depNames        : List Mod
   exportedShapes  : List String := []
   exportedSecrets : List String := []
+  fnDeps          : List (String × List (String × String)) := []
 
 /-- Project a named export's semantic value out of a module's evaluated export record. -/
 def projectExportSem (target : String) :

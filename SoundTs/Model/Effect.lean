@@ -594,6 +594,7 @@ def evalEffSlots : (slots : List EffSlot) → SemEnv tsEffTypeEnv (slots.map Eff
 structure EffFnDecl (pol : BoundaryPolicy) (m : Mod) (impTys : List (RTy tsPrimSig)) where
   fnName        : String
   isBoundary    : Bool := false
+  isExported    : Bool := true
   paramNames    : List String
   paramTys      : List DataTy
   paramRefs     : RefParams pol paramTys := RefParams.plain paramTys

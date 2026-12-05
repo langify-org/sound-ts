@@ -114,6 +114,15 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       JSON.stringify(exitObls),
     );
     assert.ok(mod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
+    assert.deepEqual(mod.claimCounts, { proved: 2, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(
+      mod.claims.map((c) => c.fnName),
+      ["exitCodeFor", "runCli"],
+    );
+    assert.ok(mod.claims.every((c) => c.verdict === "PROVED" && c.stratum === "[P]"));
+    const runCliClaim = mod.claims.find((c) => c.fnName === "runCli")!;
+    assert.equal(runCliClaim.isEffect, true);
+    assert.deepEqual(runCliClaim.deps, [{ modName: "cli", fnName: "exitCodeFor", stratum: "[P]" }]);
 
     const runCliEff = mod.effects.find((e) => e.fnName === "runCli");
     assert.ok(runCliEff, "expected effect manifest for 'runCli'");
@@ -145,7 +154,15 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     assert.throws(
       () =>
         runCli(
-          { cmd: "check", format: "text", targets: [], dumpIr: false, checkOuterImports: false },
+          {
+            cmd: "check",
+            format: "text",
+            targets: [],
+            dumpIr: false,
+            checkOuterImports: false,
+            baselinePath: undefined,
+            writeBaselinePath: undefined,
+          },
           dummyCaps,
         ),
       TypeError,
@@ -159,6 +176,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
             targets: ["a.sound.ts"],
             dumpIr: false,
             checkOuterImports: false,
+            baselinePath: undefined,
+            writeBaselinePath: undefined,
           },
           dummyCaps,
         ),
@@ -292,6 +311,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       fileGroups: [["/abs/a.sound.ts"], ["/abs/b1.sound.ts", "/abs/b2.sound.ts"]],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     };
 
     const scenarios: ReadonlyArray<{
@@ -353,6 +374,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts", "b.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: {
           fs: defaultFs,
@@ -382,6 +405,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: {
           fs: defaultFs,
@@ -410,6 +435,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: {
           fs: defaultFs,
@@ -437,6 +464,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: {
           fs: defaultFs,
@@ -463,6 +492,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "ok", value: 0n },
@@ -482,6 +513,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: failWithRawError }, io: okIo },
         expectOutcome: { kind: "ok", value: 1n },
@@ -501,6 +534,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["missing.sound.ts", "b.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "err", reason: "ENOENT: missing.sound.ts" },
@@ -516,6 +551,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
           targets: ["a.sound.ts", "missing.sound.ts", "b.sound.ts"],
           dumpIr: false,
           checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
         },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "err", reason: "ENOENT: missing.sound.ts" },
@@ -549,7 +586,15 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     };
     const quarantined = await Eff.runTraced(
       runCli(
-        { cmd: "check", format: "text", targets: ["a.sound.ts"], dumpIr: false, checkOuterImports: false },
+        {
+          cmd: "check",
+          format: "text",
+          targets: ["a.sound.ts"],
+          dumpIr: false,
+          checkOuterImports: false,
+          baselinePath: undefined,
+          writeBaselinePath: undefined,
+        },
         badKernelCaps,
       ),
     );
@@ -583,6 +628,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--dump-ir"]), {
       cmd: "check",
@@ -590,6 +637,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: true,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--check-outer-imports"]), {
       cmd: "check",
@@ -597,6 +646,17 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: false,
       checkOuterImports: true,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
+    });
+    assert.deepEqual(parseCliArgv(["check", "dir", "--baseline", "ci/base.json", "--write-baseline", "ci/next.json"]), {
+      cmd: "check",
+      format: "text",
+      targets: ["dir"],
+      dumpIr: false,
+      checkOuterImports: false,
+      baselinePath: "ci/base.json",
+      writeBaselinePath: "ci/next.json",
     });
     assert.deepEqual(parseCliArgv(["check", "a", "b", "--json"]), {
       cmd: "check",
@@ -604,6 +664,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["a", "b"],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--format", "json"]), {
       cmd: "check",
@@ -611,6 +673,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "-f", "text"]), {
       cmd: "check",
@@ -618,6 +682,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
     assert.deepEqual(parseCliArgv(["check", "dir", "--json", "--format", "json"]), {
       cmd: "check",
@@ -625,6 +691,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       targets: ["dir"],
       dumpIr: false,
       checkOuterImports: false,
+      baselinePath: undefined,
+      writeBaselinePath: undefined,
     });
 
     const conflict = parseCliArgv(["check", "dir", "--json", "--format", "text"]);

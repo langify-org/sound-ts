@@ -570,6 +570,223 @@ private def markUsedBrands (tagScope : List (String × TagInfo))
       | none    => false
     if (hitRet || wrapsFn bName) && !acc.contains bName then bName :: acc else acc) used
 
+private def dedupSymPairs (xs : List (String × String)) : List (String × String) :=
+  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
+
+mutual
+  private def refBasePredSyms {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → List (String × String)
+    | _, .str refs            => refs.map fun pr => (pr.predMod, pr.predName)
+    | _, .big refs            => refs.map fun pr => (pr.predMod, pr.predName)
+    | _, .bool refs           => refs.map fun pr => (pr.predMod, pr.predName)
+    | _, .strEnum _ refs      => refs.map fun pr => (pr.predMod, pr.predName)
+    | _, .list _ eb eo refs   =>
+        (refs.map fun pr => (pr.predMod, pr.predName)) ++
+        (eo.map fun pr => (pr.predMod, pr.predName)) ++
+        refBasePredSyms eb
+    | _, .record fs refs      =>
+        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refFieldsPredSyms fs
+    | _, .union _ vs refs     =>
+        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refVariantsPredSyms vs
+    | _, .brand _ inner refs  =>
+        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refBasePredSyms inner
+
+  private def refFieldsPredSyms {pol : BoundaryPolicy} :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → List (String × String)
+    | _, .nil => []
+    | _, .cons _ _ hb hOpt tl =>
+        (hOpt.map fun pr => (pr.predMod, pr.predName)) ++
+        refBasePredSyms hb ++
+        refFieldsPredSyms tl
+
+  private def refVariantsPredSyms {pol : BoundaryPolicy} :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → List (String × String)
+    | _, .nil => []
+    | _, .cons _ fs tl => refFieldsPredSyms fs ++ refVariantsPredSyms tl
+end
+
+private def refOfPredSyms {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : List (String × String) :=
+  (r.optRefs.map fun pr => (pr.predMod, pr.predName)) ++ refBasePredSyms r.base
+
+private def refDataPredSyms {pol : BoundaryPolicy} (τ : RefDataTy pol) : List (String × String) :=
+  refOfPredSyms τ.ref
+
+private def refParamsPredSyms {pol : BoundaryPolicy} :
+    ∀ {ds : List DataTy}, RefParams pol ds → List (String × String)
+  | _, .nil => []
+  | _, .cons h tl => refOfPredSyms h ++ refParamsPredSyms tl
+
+private def refVariantListPredSyms {pol : BoundaryPolicy}
+    (vfs : List (String × RefVariantFieldTy pol)) : List (String × String) :=
+  vfs.flatMap fun (_, vt) =>
+    match vt with
+    | .data τ    => refDataPredSyms τ
+    | .strLit _  => []
+
+mutual
+  private def capTypePredSyms {pol : BoundaryPolicy} : ResolvedCapType pol → List (String × String)
+    | .cap _ a r    => refDataPredSyms a ++ refDataPredSyms r
+    | .res _ a h    => refDataPredSyms a ++ refDataPredSyms h
+    | .capRecord fs => capTypeFieldsPredSyms fs
+
+  private def capTypeFieldsPredSyms {pol : BoundaryPolicy} :
+      List (String × ResolvedCapType pol) → List (String × String)
+    | []           => []
+    | (_, c) :: tl => capTypePredSyms c ++ capTypeFieldsPredSyms tl
+end
+
+mutual
+  private def capShapePredSyms {pol : BoundaryPolicy} : ResolvedCapShape pol → List (String × String)
+    | .cap _ r      => refDataPredSyms r
+    | .res _ h      => refDataPredSyms h
+    | .capRecord fs => capShapeFieldsPredSyms fs
+
+  private def capShapeFieldsPredSyms {pol : BoundaryPolicy} :
+      List (String × ResolvedCapShape pol) → List (String × String)
+    | []           => []
+    | (_, c) :: tl => capShapePredSyms c ++ capShapeFieldsPredSyms tl
+end
+
+mutual
+  private def collectRawTypeIdents : (t : RawType) → List String
+    | .ref name               => [name]
+    | .inferShape shapeName   => [shapeName]
+    | .refined base ens? req? =>
+        collectRawTypeIdents base ++ ens?.toList ++ req?.toList
+    | .data inner             => collectRawTypeIdents inner
+    | .list elem _            => collectRawTypeIdents elem
+    | .record fs              => collectRawTypeFieldsIdents fs
+    | .union ms               => collectRawTypeListIdents ms
+    | .fnType ps ret          => collectRawTypeFieldsIdents ps ++ collectRawTypeIdents ret
+    | .eff c r                => collectRawTypeIdents c ++ collectRawTypeIdents r
+    | .capability n a r       => collectRawTypeIdents n ++ collectRawTypeIdents a ++ collectRawTypeIdents r
+    | .resource n a h         => collectRawTypeIdents n ++ collectRawTypeIdents a ++ collectRawTypeIdents h
+    | _                       => []
+  termination_by t => sizeOf t
+
+  private def collectRawTypeFieldsIdents : (fs : List (String × RawType)) → List String
+    | [] => []
+    | (_, t) :: rest => collectRawTypeIdents t ++ collectRawTypeFieldsIdents rest
+  termination_by fs => sizeOf fs
+
+  private def collectRawTypeListIdents : (ms : List RawType) → List String
+    | [] => []
+    | t :: rest => collectRawTypeIdents t ++ collectRawTypeListIdents rest
+  termination_by ms => sizeOf ms
+end
+
+private def collectOptRawTypeIdents : Option RawType → List String
+  | some t => collectRawTypeIdents t
+  | none   => []
+
+mutual
+  private def collectRawShapeIdents : (s : RawShape) → List String
+    | .ref name             => [name]
+    | .secret secretName    => [secretName]
+    | .opt inner            => collectRawShapeIdents inner
+    | .list elem            => collectRawShapeIdents elem
+    | .record fs            => collectRawShapeFieldsIdents fs
+    | .union _ vs           => collectRawShapeFieldsIdents vs
+    | .refined inner pred   => pred :: collectRawShapeIdents inner
+    | .cap _ resShape       => collectRawShapeIdents resShape
+    | .res _ handleShape    => collectRawShapeIdents handleShape
+    | .capRecord fs         => collectRawShapeFieldsIdents fs
+    | _                     => []
+  termination_by s => sizeOf s
+
+  private def collectRawShapeFieldsIdents : (fs : List (String × RawShape)) → List String
+    | [] => []
+    | (_, s) :: rest => collectRawShapeIdents s ++ collectRawShapeFieldsIdents rest
+  termination_by fs => sizeOf fs
+end
+
+private def collectRawParamIdents (p : RawParam) : List String :=
+  collectOptRawTypeIdents p.ty? ++
+  collectOptRawTypeIdents p.rhsTy? ++
+  (p.shape?.map collectRawShapeIdents |>.getD [])
+
+mutual
+  private def collectRawExprIdents : (e : RawExpr) → List String
+    | .var name _                          => [name]
+    | .bin _ l r _                         => collectRawExprIdents l ++ collectRawExprIdents r
+    | .un _ a _                            => collectRawExprIdents a
+    | .obj fs _                            => collectRawFieldExprsIdents fs
+    | .arrLit els _                        => collectRawExprsIdents els
+    | .prop t _ _                          => collectRawExprIdents t
+    | .listLen t _                         => collectRawExprIdents t
+    | .listMap t _ pTy? rTy? body _        =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents pTy? ++
+        collectOptRawTypeIdents rTy? ++ collectRawStmtsIdents body
+    | .listFilter t _ pTy? rTy? body _     =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents pTy? ++
+        collectOptRawTypeIdents rTy? ++ collectRawStmtsIdents body
+    | .listReduce t _ aTy? _ iTy? rTy? body init _ =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents aTy? ++
+        collectOptRawTypeIdents iTy? ++ collectOptRawTypeIdents rTy? ++
+        collectRawStmtsIdents body ++ collectRawExprIdents init
+    | .strStartsWith t p _                 => collectRawExprIdents t ++ collectRawExprIdents p
+    | .ite c t e _                         => collectRawExprIdents c ++ collectRawExprIdents t ++ collectRawExprIdents e
+    | .call fnName args _                  => fnName :: collectRawExprsIdents args
+    | .methodCall objName _ args _         => objName :: collectRawExprsIdents args
+    | .wrap brandName arg _                => brandName :: collectRawExprIdents arg
+    | .unwrap brandName arg _              => brandName :: collectRawExprIdents arg
+    | .effPure a _                         => collectRawExprIdents a
+    | .effFail r _                         => collectRawExprIdents r
+    | .effBind m _ pTy? body _             =>
+        collectRawExprIdents m ++ collectOptRawTypeIdents pTy? ++ collectRawStmtsIdents body
+    | .effPar e1 e2 _                      => collectRawExprIdents e1 ++ collectRawExprIdents e2
+    | .effBracket res arg _ hTy? body _    =>
+        collectRawExprIdents res ++ collectRawExprIdents arg ++
+        collectOptRawTypeIdents hTy? ++ collectRawStmtsIdents body
+    | .effDo body _                        => collectRawStmtsIdents body
+    | .effForEach t _ iTy? body _          =>
+        collectRawExprIdents t ++ collectOptRawTypeIdents iTy? ++ collectRawStmtsIdents body
+    | _                                    => []
+  termination_by e => sizeOf e
+
+  private def collectRawExprsIdents : (es : List RawExpr) → List String
+    | [] => []
+    | e :: rest => collectRawExprIdents e ++ collectRawExprsIdents rest
+  termination_by es => sizeOf es
+
+  private def collectRawFieldExprsIdents : (fs : List (String × RawExpr)) → List String
+    | [] => []
+    | (_, e) :: rest => collectRawExprIdents e ++ collectRawFieldExprsIdents rest
+  termination_by fs => sizeOf fs
+
+  private def collectRawStmtsIdents : (ss : List RawStmt) → List String
+    | [] => []
+    | s :: rest => collectRawStmtIdents s ++ collectRawStmtsIdents rest
+  termination_by ss => sizeOf ss
+
+  private def collectRawSwitchCasesIdents : (cs : List RawSwitchCase) → List String
+    | [] => []
+    | ⟨_, stmts, _⟩ :: rest => collectRawStmtsIdents stmts ++ collectRawSwitchCasesIdents rest
+  termination_by cs => sizeOf cs
+
+  private def collectRawStmtIdents : (s : RawStmt) → List String
+    | .constDecl _ ty? init _  => collectOptRawTypeIdents ty? ++ collectRawExprIdents init
+    | .constYield _ ty? eff _  => collectOptRawTypeIdents ty? ++ collectRawExprIdents eff
+    | .yieldStmt eff _         => collectRawExprIdents eff
+    | .ifStmt c t e _          => collectRawExprIdents c ++ collectRawStmtsIdents t ++ collectRawStmtsIdents e
+    | .switchStmt scrut cs _   => collectRawExprIdents scrut ++ collectRawSwitchCasesIdents cs
+    | .ret e _                 => collectRawExprIdents e
+    | .retYield eff _          => collectRawExprIdents eff
+  termination_by s => sizeOf s
+end
+
+private def resolveSymDeps {brands : List BrandMeta} (env : ElabEnv brands)
+    (symOrigin : List (String × (String × String))) (selfName : String)
+    (rawIdents : List String) (extraSyms : List (String × String)) : List (String × String) :=
+  let fromIdents := rawIdents.flatMap fun id =>
+    let direct := (lookupAssoc symOrigin id).toList
+    let fromType := (lookupAssoc env.refTypeEnv id).map refDataPredSyms |>.getD []
+    let fromVar := (lookupAssoc env.refVarEnv id).map refVariantListPredSyms |>.getD []
+    let fromShape := (lookupAssoc env.shapeScope id).map (fun si => refDataPredSyms si.ty) |>.getD []
+    let fromCapShape := (lookupAssoc env.capShapeScope id).map (fun csi => capShapePredSyms csi.shape) |>.getD []
+    let fromCapType := (lookupAssoc env.capTypeEnv id).map capTypePredSyms |>.getD []
+    direct ++ fromType ++ fromVar ++ fromShape ++ fromCapShape ++ fromCapType
+  dedupSymPairs ((fromIdents ++ extraSyms).filter fun p => !(p.1 == env.modName && p.2 == selfName))
+
 private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
     (impTys Γ : List (RTy tsPrimSig)) (lc : LetChain pol m impTys Γ) where
   exports          : List (String × ExportSig)
@@ -578,6 +795,7 @@ private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
   localObls        : List (ModObl pol impTys)
   callObls         : List (CallObl pol impTys)
   effFns            : List (EffFnDecl pol m impTys) := []
+  fnDeps            : List (String × List (String × String)) := []
   exportedRefTypes  : List (String × RefDataTy pol)
   exportedRefVars   : List (String × List (String × RefVariantFieldTy pol))
   exportedShapes    : List (String × ShapeInfo pol)
@@ -656,6 +874,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
     (lc : LetChain (projectPol brands) env.modName impTys Γ)
     (contractScope : List (String × ContractInScope (projectPol brands)))
     (fnScope : List (String × FnScopeEntry (projectPol brands) env.modName impTys))
+    (symOrigin : List (String × (String × String)))
     (pendingCompanions : List String)
     (usedBrands : List String)
     (referencedPreds : List String) :
@@ -668,6 +887,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       localObls        := []
       callObls         := []
       effFns           := []
+      fnDeps           := []
       exportedRefTypes := []
       exportedRefVars  := []
       exportedShapes   := []
@@ -681,11 +901,12 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
       match decl with
       | .shapeDecl exported name shape sp => do
           checkNoEffPredRefs env.fp env.effFnNames (collectRawShapePreds shape) sp
+          let symOrigin' := (name, (env.modName, name)) :: symOrigin
           if isCapRawShape (env.capShapeScope.map (·.1)) shape then
             let csi ← resolveRawCapShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
               (.attachRefined env.predResolver) sp shape
             let env' := { env with capShapeScope := (name, csi) :: env.capShapeScope }
-            let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
             let expCapShapes :=
               if exported then (name, csi) :: tailRes.exportedCapShapes
               else tailRes.exportedCapShapes
@@ -694,7 +915,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             let si ← resolveRawShape env.fp env.tagScope env.shapeScope env.capShapeScope env.pass1ShapeNames
               (.attachRefined env.predResolver) sp shape
             let env' := { env with shapeScope := (name, si) :: env.shapeScope }
-            let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
             let expShapes :=
               if exported then (name, si) :: tailRes.exportedShapes
               else tailRes.exportedShapes
@@ -709,7 +930,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           let brandRef : RefDataTy (projectPol brands) :=
             ⟨.plain (.brand tag carrierInfo.ty.erased.base), ⟨.brand tag carrierInfo.ty.base [], []⟩⟩
           let env' := { env with refTypeEnv := (name, brandRef) :: env.refTypeEnv }
-          let tailRes ← elabDecls env' ctx lc contractScope fnScope
+          let symOrigin' := (name, (env.modName, name)) :: symOrigin
+          let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin'
             (name :: pendingCompanions) usedBrands referencedPreds rest
           let expTypes :=
             if exported then
@@ -723,7 +945,8 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           let secretRef : RefDataTy (projectPol brands) :=
             RefDataTy.plain (.plain (.brand tag carrierInfo.ty.erased.base))
           let env' := { env with refTypeEnv := (name, secretRef) :: env.refTypeEnv }
-          let tailRes ← elabDecls env' ctx lc contractScope fnScope
+          let symOrigin' := (name, (env.modName, name)) :: symOrigin
+          let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin'
             (name :: pendingCompanions) usedBrands referencedPreds rest
           let expTypes :=
             if exported then (name, secretRef) :: tailRes.exportedRefTypes
@@ -734,6 +957,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           pure { tailRes with exportedRefTypes := expTypes, exportedSecrets := expSecrets }
       | .typeAlias exported name rawTy sp => do
           checkNoEffPredRefs env.fp env.effFnNames (collectRawTypePreds rawTy) sp
+          let symOrigin' := (name, (env.modName, name)) :: symOrigin
           let isCompanion := match unwrapRefinedBase rawTy with
             | .ref r => r == name && pendingCompanions.contains name
             | _ => false
@@ -749,7 +973,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                     s!"Secret '{name}' cannot have a value refinement predicate inside '*.sound.ts'." sp
               | _ => pure ()
             let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
-            let tailRes ← elabDecls env' ctx lc contractScope fnScope
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin'
               (pendingCompanions.filter (· != name)) usedBrands referencedPreds rest
             let expTypes :=
               if exported then (name, resolved) :: tailRes.exportedRefTypes
@@ -758,7 +982,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           else if isCapRawType (env.capTypeEnv.map (·.1)) rawTy then
             let resolvedCap ← resolveCapType env.fp env.typeResCtx sp rawTy
             let env' := { env with capTypeEnv := (name, resolvedCap) :: env.capTypeEnv }
-            let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
             let expCaps :=
               if exported then (name, resolvedCap) :: tailRes.exportedCapTypes
               else tailRes.exportedCapTypes
@@ -773,7 +997,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                     elabFail env.fp "E_DUPLICATE_FIELD" "Duplicate field name in record type." sp
                   let vfs ← resolveRawVariantFields env.fp env.typeResCtx sp fs
                   let env' := { env with refVarEnv := (name, vfs) :: env.refVarEnv }
-                  let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+                  let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
                   let expVars :=
                     if exported then (name, vfs) :: tailRes.exportedRefVars
                     else tailRes.exportedRefVars
@@ -781,7 +1005,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                 else
                   let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
                   let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
-                  let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+                  let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
                   let expTypes :=
                     if exported then (name, resolved) :: tailRes.exportedRefTypes
                     else tailRes.exportedRefTypes
@@ -789,7 +1013,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             | _ =>
                 let resolved ← resolveRawType env.fp env.typeResCtx sp rawTy
                 let env' := { env with refTypeEnv := (name, resolved) :: env.refTypeEnv }
-                let tailRes ← elabDecls env' ctx lc contractScope fnScope pendingCompanions usedBrands referencedPreds rest
+                let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin' pendingCompanions usedBrands referencedPreds rest
                 let expTypes :=
                   if exported then (name, resolved) :: tailRes.exportedRefTypes
                   else tailRes.exportedRefTypes
@@ -808,11 +1032,18 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
           let rhsRt ← checkExpr (extra := []) env valOctx .nil ctx dRef init
           let rhs := rhsRt.term
           let initObs := rhsRt.obls
+          let valDeps := resolveSymDeps env symOrigin name
+            (collectRawTypeIdents rawTy ++ collectRawExprIdents init)
+            (refDataPredSyms dRef ++ initObs.map fun c => (c.calleeMod, c.calleeName))
+          let symOrigin' := (name, (env.modName, name)) :: symOrigin
           let used' := markUsedBrands env.tagScope pendingCompanions usedBrands dRef.erased.base
             (fun b => exprWrapsBrand b init)
           let lc' : LetChain (projectPol brands) env.modName impTys (dRef.erased.toRTy :: Γ) := .bind lc rhs
-          let tailRes ← elabDecls env (.cons name (.val dRef) ctx) lc' contractScope fnScope
+          let tailRes ← elabDecls env (.cons name (.val dRef) ctx) lc' contractScope fnScope symOrigin'
             pendingCompanions used' referencedPreds rest
+          let nextFnDeps :=
+            if !valDeps.isEmpty || !initObs.isEmpty then (name, valDeps) :: tailRes.fnDeps
+            else tailRes.fnDeps
           if exported then
             pure {
               exports           := (name, .val dRef.erased) :: tailRes.exports
@@ -821,6 +1052,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               localObls         := tailRes.localObls
               callObls          := initObs ++ tailRes.callObls
               effFns            := tailRes.effFns
+              fnDeps            := nextFnDeps
               exportedRefTypes  := tailRes.exportedRefTypes
               exportedRefVars   := tailRes.exportedRefVars
               exportedShapes    := tailRes.exportedShapes
@@ -844,6 +1076,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               localObls         := tailRes.localObls
               callObls          := initObs ++ tailRes.callObls
               effFns            := tailRes.effFns
+              fnDeps            := nextFnDeps
               exportedRefTypes  := tailRes.exportedRefTypes
               exportedRefVars   := tailRes.exportedRefVars
               exportedShapes    := tailRes.exportedShapes
@@ -930,6 +1163,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             let effDecl : EffFnDecl (projectPol brands) env.modName impTys := {
               fnName        := name
               isBoundary    := isBoundary
+              isExported    := exported
               paramNames    := paramNames
               paramTys      := paramTys
               paramRefs     := paramRefs
@@ -943,14 +1177,27 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               body          := effBody
               callObls      := effRes.obls
             }
+            let effRawIds :=
+              rawParams.flatMap collectRawParamIdents ++
+              collectRawTypeIdents rawRet ++
+              collectOptRawTypeIdents rhsRetTy? ++
+              collectRawStmtsIdents body
+            let effExtraSyms :=
+              refParamsPredSyms paramRefs ++
+              refDataPredSyms retRef ++
+              capParams.flatMap (fun (_, ct) => capTypePredSyms ct) ++
+              effRes.obls.map fun c => (c.calleeMod, c.calleeName)
+            let effFnDepList := resolveSymDeps fnEnv symOrigin name effRawIds effExtraSyms
+            let symOrigin' := (name, (env.modName, name)) :: symOrigin
             let env' := { env with effFnNames := name :: env.effFnNames }
             let used' := markUsedBrands env.tagScope pendingCompanions usedBrands retRef.erased.base
               (fun b => stmtsWrapsBrand b body)
-            let tailRes ← elabDecls env' ctx lc contractScope fnScope
+            let tailRes ← elabDecls env' ctx lc contractScope fnScope symOrigin'
               pendingCompanions used' referencedPreds rest
             pure {
               tailRes with
               effFns         := effDecl :: tailRes.effFns
+              fnDeps         := (name, effFnDepList) :: tailRes.fnDeps
               callObls       := effRes.obls ++ tailRes.callObls
               exportedEffFns := if exported then name :: tailRes.exportedEffFns else tailRes.exportedEffFns
             }
@@ -1100,12 +1347,27 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               hasReq      := !reqClosed.isLitTrue
               bodyClosed? := some fnBodyClosed
             }
+            let fnRefIds := match fnRef? with
+              | some (e?, r?) => e?.toList ++ r?.toList
+              | none => []
+            let fnRawIds :=
+              rawParams.flatMap collectRawParamIdents ++
+              collectRawTypeIdents rawRet ++
+              collectOptRawTypeIdents rhsRetTy? ++
+              fnRefIds ++
+              collectRawStmtsIdents body
+            let fnExtraSyms :=
+              refParamsPredSyms paramRefs ++
+              refDataPredSyms retRefData ++
+              pack.callObls.map fun c => (c.calleeMod, c.calleeName)
+            let pureFnDepList := resolveSymDeps fnEnv symOrigin name fnRawIds fnExtraSyms
+            let symOrigin' := (name, (env.modName, name)) :: symOrigin
             let env' := { env with predScope := nextPredScope, invalidPredInfo := nextInvalidPred }
             let used' := markUsedBrands env.tagScope pendingCompanions usedBrands sig.ret.base
               (fun b => stmtsWrapsBrand b body)
             let lc' : LetChain (projectPol brands) env.modName impTys (sig.toRTy :: Γ) := .bind lc fnT
             let tailRes ← elabDecls env' (.cons name (.fn sig paramRefs retRefData.ref) ctx) lc'
-              pack.nextScope ((name, fnEntry) :: fnScope) pendingCompanions used' referencedPreds rest
+              pack.nextScope ((name, fnEntry) :: fnScope) symOrigin' pendingCompanions used' referencedPreds rest
             if exported then
               if hDup : (tailRes.exportContracts.map (·.1)).contains name = true then
                 elabFail env.fp "E_SHADOWING" s!"Duplicate exported declaration '{name}'." sp
@@ -1122,6 +1384,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   localObls         := pack.localObls ++ tailRes.localObls
                   callObls          := pack.callObls ++ tailRes.callObls
                   effFns            := tailRes.effFns
+                  fnDeps            := (name, pureFnDepList) :: tailRes.fnDeps
                   exportedRefTypes  := tailRes.exportedRefTypes
                   exportedRefVars   := tailRes.exportedRefVars
                   exportedShapes    := tailRes.exportedShapes
@@ -1179,6 +1442,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                 localObls         := pack.localObls ++ tailRes.localObls
                 callObls          := pack.callObls ++ tailRes.callObls
                 effFns            := tailRes.effFns
+                fnDeps            := (name, pureFnDepList) :: tailRes.fnDeps
                 exportedRefTypes  := tailRes.exportedRefTypes
                 exportedRefVars   := tailRes.exportedRefVars
                 exportedShapes    := tailRes.exportedShapes
@@ -1242,11 +1506,12 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
     (lc : LetChain (projectPol brands) env.modName impTys Γ)
     (contractScope : List (String × ContractInScope (projectPol brands)))
     (fnScope : List (String × FnScopeEntry (projectPol brands) env.modName impTys))
+    (symOrigin : List (String × (String × String)))
     (referencedPreds : List String)
     (remDecls : List RawDecl) :
     List (Mod × String × String × Span) →
     ElabM (DeclsElabRes (projectPol brands) env.modName impTys Γ lc)
-  | [] => elabDecls env ctx lc contractScope fnScope [] [] referencedPreds remDecls
+  | [] => elabDecls env ctx lc contractScope fnScope symOrigin [] [] referencedPreds remDecls
   | (depMod, imported, localName, sp) :: rest =>
       match ctx.lookup s!"<mod:{depMod}>" with
       | some ⟨.modRec depExps, mem⟩ =>
@@ -1267,7 +1532,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                   let valRef : RefDataTy (projectPol brands) := ⟨d, valRefOf⟩
                   let lc' : LetChain (projectPol brands) env.modName impTys (d.toRTy :: Γ) := .bind lc rhs
                   let tailRes ← bindImports env depInfos (.cons localName (.val valRef) ctx) lc'
-                    contractScope fnScope referencedPreds remDecls rest
+                    contractScope fnScope symOrigin referencedPreds remDecls rest
                   pure {
                     exports           := tailRes.exports
                     body              := termLetIn rhs tailRes.body
@@ -1275,6 +1540,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                     localObls         := tailRes.localObls
                     callObls          := tailRes.callObls
                     effFns            := tailRes.effFns
+                    fnDeps            := tailRes.fnDeps
                     exportedRefTypes  := tailRes.exportedRefTypes
                     exportedRefVars   := tailRes.exportedRefVars
                     exportedShapes    := tailRes.exportedShapes
@@ -1306,7 +1572,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                   let env' := { env with predScope := nextPredScope }
                   let lc' : LetChain (projectPol brands) env.modName impTys (f.toRTy :: Γ) := .bind lc rhs
                   let tailRes ← bindImports env' depInfos (.cons localName (.fn f paramRefs retRef) ctx)
-                    lc' nextScope ((localName, fnEntry) :: fnScope) referencedPreds remDecls rest
+                    lc' nextScope ((localName, fnEntry) :: fnScope) symOrigin referencedPreds remDecls rest
                   pure {
                     exports           := tailRes.exports
                     body              := termLetIn rhs tailRes.body
@@ -1314,6 +1580,7 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                     localObls         := tailRes.localObls
                     callObls          := tailRes.callObls
                     effFns            := tailRes.effFns
+                    fnDeps            := tailRes.fnDeps
                     exportedRefTypes  := tailRes.exportedRefTypes
                     exportedRefVars   := tailRes.exportedRefVars
                     exportedShapes    := tailRes.exportedShapes
@@ -1332,9 +1599,9 @@ private def bindImports {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimS
                 | none   => false
               if isEffExport then
                 let env' := { env with effFnNames := localName :: env.effFnNames }
-                bindImports env' depInfos ctx lc contractScope fnScope referencedPreds remDecls rest
+                bindImports env' depInfos ctx lc contractScope fnScope symOrigin referencedPreds remDecls rest
               else if env.isBoundDecl localName then
-                bindImports env depInfos ctx lc contractScope fnScope referencedPreds remDecls rest
+                bindImports env depInfos ctx lc contractScope fnScope symOrigin referencedPreds remDecls rest
               else
                 elabFail env.fp "E_UNKNOWN_IMPORT"
                   s!"Module '{depMod}' does not export value '{imported}' (types require 'import type')." sp
@@ -1447,8 +1714,13 @@ private def elabModule {brands : List BrandMeta}
       if imp.kind == "sound-file" && !imp.typeOnly then
         acc ++ imp.names.map (fun n => (imp.resolvedMod, n.imported, n.localName, imp.span))
       else acc) []
+  let initSymOrigin : List (String × (String × String)) :=
+    pm.file.imports.foldl (fun acc imp =>
+      if imp.kind == "sound-file" then
+        acc ++ imp.names.map (fun n => (n.localName, (imp.resolvedMod, n.imported)))
+      else acc) []
   let referencedPreds := collectReferencedPreds pm.file.decls
-  let res ← bindImports env depInfos depCtx .nil [] [] referencedPreds pm.file.decls valueImps
+  let res ← bindImports env depInfos depCtx .nil [] [] initSymOrigin referencedPreds pm.file.decls valueImps
   let surface : ModSurfaceMeta := {
     modName         := pm.file.modName
     filePath        := pm.file.filePath
@@ -1456,6 +1728,7 @@ private def elabModule {brands : List BrandMeta}
     depNames        := pm.depNames
     exportedShapes  := res.exportedShapes.map (·.1) ++ res.exportedCapShapes.map (·.1)
     exportedSecrets := res.exportedSecrets
+    fnDeps          := res.fnDeps
   }
   let impTys := depInfos.map (fun d => exportsToRTy d.cm.surface.exports)
   let contracts : ModContractInfo (projectPol brands) surface impTys := {

@@ -1,0 +1,558 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  BASELINE_SCHEMA_VERSION,
+  buildGradeBaseline,
+  checkSources,
+  compareGradeBaseline,
+  formatGradeBaseline,
+  parseGradeBaseline,
+  stratumRank,
+  type GradeBaseline,
+  type ModuleManifest,
+} from "@sound-ts/cli";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TESTS_DIR, "..");
+const CLI_DIST_ENTRY = path.resolve(REPO_ROOT, "packages/cli/dist/cli.js");
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeFakeModule(
+  modName: string,
+  claims: ReadonlyArray<{ readonly fnName: string; readonly stratum: "[P]" | "[S]" | "[T]" | "[E]" }>,
+): ModuleManifest {
+  return {
+    modName,
+    filePath: `${modName}.sound.ts`,
+    deps: [],
+    exports: [],
+    exportKinds: {},
+    shapes: [],
+    brands: [],
+    secrets: [],
+    wrapGates: [],
+    grade: "PROVED",
+    stratum: "[P]",
+    claimCounts: {
+      proved: claims.filter((c) => c.stratum === "[P]").length,
+      tested: claims.filter((c) => c.stratum === "[T]").length,
+      vacuous: claims.filter((c) => c.stratum === "[E]").length,
+      refuted: 0,
+    },
+    claims: claims.map((c) => ({
+      fnName: c.fnName,
+      isEffect: false,
+      localVerdict: c.stratum === "[P]" ? "PROVED" : c.stratum === "[T]" ? "TESTED" : "VACUOUS",
+      localStratum: c.stratum,
+      verdict: c.stratum === "[P]" ? "PROVED" : c.stratum === "[T]" ? "TESTED" : "VACUOUS",
+      stratum: c.stratum,
+      oblCount: 1,
+      deps: [],
+    })),
+    contracts: [],
+    effects: [],
+    obligations: [],
+  };
+}
+
+describe("Wave 3a: Per-Claim Grading Ledger (#12a) & CI Baseline Grade Ratchet", () => {
+  it("1. Non-contamination proof: [P] claim is NOT poisoned by unrelated [T] sibling, while caller of [T] inherits [T] (zero laundering)", () => {
+    const scopeSrc = `
+import type { List, Refined } from "sound-ts";
+
+export type ScopeName = "read" | "write" | "admin";
+
+const isScopeGrantableToEns = (
+  granted: ScopeName,
+  requested: ScopeName,
+  res: boolean,
+): boolean => (requested === granted ? res === true : true);
+
+export const isScopeGrantableTo: Refined<
+  (granted: ScopeName, requested: ScopeName) => boolean,
+  typeof isScopeGrantableToEns
+> = (granted, requested) => granted === "admin" || granted === requested;
+
+const scopesCoverEns = (
+  granted: List<ScopeName>,
+  requested: ScopeName,
+  res: boolean,
+): boolean => (res ? granted.length > 0 : true);
+
+export const scopesCover: Refined<
+  (granted: List<ScopeName>, requested: ScopeName) => boolean,
+  typeof scopesCoverEns
+> = (granted, requested) =>
+  granted.reduce((acc: boolean, g: ScopeName) => acc || g === requested || g === "admin", false);
+`;
+
+    const mcpSrc = `
+import type { Refined } from "sound-ts";
+import { isScopeGrantableTo, type ScopeName } from "./scope.sound.ts";
+
+const checkPolicyEns = (
+  granted: ScopeName,
+  requested: ScopeName,
+  res: boolean,
+): boolean => (requested === granted ? res === true : true);
+
+export const checkPolicy: Refined<
+  (granted: ScopeName, requested: ScopeName) => boolean,
+  typeof checkPolicyEns
+> = (granted, requested) => isScopeGrantableTo(granted, requested);
+`;
+
+    const callerSrc = `
+import type { Refined } from "sound-ts";
+import { scopesCover, type ScopeName } from "./scope.sound.ts";
+
+const useCoverEns = (
+  _requested: ScopeName,
+  res: boolean,
+): boolean => res === true || res === false;
+
+export const useCover: Refined<
+  (requested: ScopeName) => boolean,
+  typeof useCoverEns
+> = (requested) => scopesCover([requested], requested);
+`;
+
+    const res = checkSources({
+      "scope.sound.ts": scopeSrc,
+      "mcp.sound.ts": mcpSrc,
+      "caller.sound.ts": callerSrc,
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+
+    const byName = new Map(res.modules.map((m) => [m.modName, m]));
+
+    // scope module: conservative whole-module grade stays TESTED [T], per-claim ledger separates [P] & [T]
+    const scopeMod = byName.get("scope")!;
+    assert.equal(scopeMod.grade, "TESTED");
+    assert.equal(scopeMod.stratum, "[T]");
+    assert.deepEqual(scopeMod.claimCounts, { proved: 1, tested: 1, vacuous: 0, refuted: 0 });
+    assert.deepEqual(
+      scopeMod.claims.map((c) => c.fnName),
+      ["isScopeGrantableTo", "scopesCover"],
+    );
+
+    const grantableClaim = scopeMod.claims.find((c) => c.fnName === "isScopeGrantableTo")!;
+    assert.equal(grantableClaim.verdict, "PROVED");
+    assert.equal(grantableClaim.stratum, "[P]");
+    assert.equal(grantableClaim.localVerdict, "PROVED");
+    assert.equal(grantableClaim.localStratum, "[P]");
+    assert.equal(grantableClaim.isEffect, false);
+    assert.equal(grantableClaim.oblCount, 1);
+    assert.deepEqual(grantableClaim.deps, []);
+
+    const coverClaim = scopeMod.claims.find((c) => c.fnName === "scopesCover")!;
+    assert.equal(coverClaim.verdict, "TESTED");
+    assert.equal(coverClaim.stratum, "[T]");
+    assert.equal(coverClaim.localVerdict, "TESTED");
+    assert.equal(coverClaim.localStratum, "[T]");
+    assert.equal(coverClaim.oblCount, 1);
+    assert.deepEqual(coverClaim.deps, []);
+
+    // mcp module: imports ONLY isScopeGrantableTo -> checkPolicy claim stays PROVED [P]!
+    const mcpMod = byName.get("mcp")!;
+    // Conservative whole-module grade remains TESTED [T] (backed by verifiedProject_transitive_contracts_gradedCert)
+    assert.equal(mcpMod.grade, "TESTED");
+    assert.equal(mcpMod.stratum, "[T]");
+    assert.deepEqual(mcpMod.claimCounts, { proved: 1, tested: 0, vacuous: 0, refuted: 0 });
+    const policyClaim = mcpMod.claims.find((c) => c.fnName === "checkPolicy")!;
+    assert.equal(policyClaim.verdict, "PROVED");
+    assert.equal(policyClaim.stratum, "[P]");
+    assert.equal(policyClaim.localVerdict, "PROVED");
+    assert.equal(policyClaim.localStratum, "[P]");
+    assert.deepEqual(policyClaim.deps, [
+      { modName: "scope", fnName: "isScopeGrantableTo", stratum: "[P]" },
+    ]);
+
+    // caller module: calls scopesCover -> EVEN THOUGH local ensures is PROVED [P], claim inherits TESTED [T]!
+    const callerMod = byName.get("caller")!;
+    assert.equal(callerMod.grade, "TESTED");
+    assert.equal(callerMod.stratum, "[T]");
+    assert.deepEqual(callerMod.claimCounts, { proved: 0, tested: 1, vacuous: 0, refuted: 0 });
+    const useCoverClaim = callerMod.claims.find((c) => c.fnName === "useCover")!;
+    assert.equal(useCoverClaim.localVerdict, "PROVED");
+    assert.equal(useCoverClaim.localStratum, "[P]");
+    assert.equal(useCoverClaim.verdict, "TESTED");
+    assert.equal(useCoverClaim.stratum, "[T]");
+    assert.deepEqual(useCoverClaim.deps, [
+      { modName: "scope", fnName: "scopesCover", stratum: "[T]" },
+    ]);
+
+    // Text manifest renders mixed summary header + crisp claims section with honest given/independent notes
+    assert.match(
+      res.manifest,
+      /module scope \(scope\.sound\.ts\) \[grade=TESTED \[T\]; claims: 1 \[P\], 1 \[T\]\]/,
+    );
+    assert.match(
+      res.manifest,
+      /- \[PROVED \[P\]\] isScopeGrantableTo \(local \[P\]; independent of module \[T\]\)/,
+    );
+    assert.match(res.manifest, /- \[TESTED \[T\]\] scopesCover/);
+    assert.match(
+      res.manifest,
+      /module mcp \(mcp\.sound\.ts\) \[grade=TESTED \[T\]; claims: 1 \[P\]\]/,
+    );
+    assert.match(
+      res.manifest,
+      /- \[PROVED \[P\]\] checkPolicy \(given: scope\.isScopeGrantableTo \[P\]; local \[P\]; independent of module \[T\]\)/,
+    );
+    assert.match(res.manifest, /- \[TESTED \[T\]\] useCover \(given: scope\.scopesCover \[T\]\)/);
+  });
+
+  it("2. Transitive non-laundering across private helpers, aliased imports, and Eff functions", () => {
+    const libSrc = `
+import type { Refined } from "sound-ts";
+
+const linEns = (x: bigint, res: bigint): boolean => res === x + x;
+export const doubleLin: Refined<(x: bigint) => bigint, typeof linEns> = (x) => x + x;
+
+const sqEns = (x: bigint, res: bigint): boolean => res >= 0n;
+export const squareNonlin: Refined<(x: bigint) => bigint, typeof sqEns> = (x) => x * x;
+`;
+
+    const appSrc = `
+import { Eff, Shape, boundary, type Capability, type Data, type Refined } from "sound-ts";
+import { doubleLin as fastDouble, squareNonlin as slowSq } from "./lib.sound.ts";
+
+function privateRelay(x: bigint): bigint {
+  return slowSq(x);
+}
+
+const viaHelperEns = (_x: bigint, res: bigint): boolean => res === res;
+export const usesPrivateRelay: Refined<(x: bigint) => bigint, typeof viaHelperEns> = (x) =>
+  privateRelay(x);
+
+const cleanEns = (x: bigint, res: bigint): boolean => res === x + x;
+export const usesCleanAlias: Refined<(x: bigint) => bigint, typeof cleanEns> = (x) =>
+  fastDouble(x);
+
+export type LogCaps = Data<{ log: Capability<"log", bigint, string> }>;
+export const LogCapsShape = Shape.capRecord({ log: Shape.cap("log", Shape.str) });
+
+export const effClean = boundary(
+  [Shape.big, LogCapsShape],
+  (x: bigint, caps: LogCaps): Eff<"log", bigint> =>
+    Eff.do(function* () {
+      const y = fastDouble(x);
+      yield* caps.log(y);
+      return y;
+    }),
+);
+
+export const effTainted = boundary(
+  [Shape.big, LogCapsShape],
+  (x: bigint, caps: LogCaps): Eff<"log", bigint> =>
+    Eff.do(function* () {
+      const y = privateRelay(x);
+      yield* caps.log(y);
+      return y;
+    }),
+);
+`;
+
+    const res = checkSources({ "lib.sound.ts": libSrc, "app.sound.ts": appSrc });
+    assert.equal(res.ok, true, JSON.stringify(res));
+
+    const appMod = res.modules.find((m) => m.modName === "app")!;
+    assert.deepEqual(appMod.claimCounts, { proved: 2, tested: 2, vacuous: 0, refuted: 0 });
+    assert.deepEqual(
+      appMod.claims.map((c) => c.fnName),
+      ["usesPrivateRelay", "usesCleanAlias", "effClean", "effTainted"],
+    );
+
+    const viaRelay = appMod.claims.find((c) => c.fnName === "usesPrivateRelay")!;
+    assert.equal(viaRelay.localStratum, "[P]");
+    assert.equal(viaRelay.verdict, "TESTED");
+    assert.equal(viaRelay.stratum, "[T]");
+    assert.deepEqual(viaRelay.deps, [{ modName: "lib", fnName: "squareNonlin", stratum: "[T]" }]);
+
+    const cleanAlias = appMod.claims.find((c) => c.fnName === "usesCleanAlias")!;
+    assert.equal(cleanAlias.verdict, "PROVED");
+    assert.equal(cleanAlias.stratum, "[P]");
+    assert.deepEqual(cleanAlias.deps, [{ modName: "lib", fnName: "doubleLin", stratum: "[P]" }]);
+
+    const effClean = appMod.claims.find((c) => c.fnName === "effClean")!;
+    assert.equal(effClean.isEffect, true);
+    assert.equal(effClean.verdict, "PROVED");
+    assert.equal(effClean.stratum, "[P]");
+    assert.deepEqual(effClean.deps, [{ modName: "lib", fnName: "doubleLin", stratum: "[P]" }]);
+
+    const effTainted = appMod.claims.find((c) => c.fnName === "effTainted")!;
+    assert.equal(effTainted.isEffect, true);
+    assert.equal(effTainted.localStratum, "[P]");
+    assert.equal(effTainted.verdict, "TESTED");
+    assert.equal(effTainted.stratum, "[T]");
+    assert.deepEqual(effTainted.deps, [{ modName: "lib", fnName: "squareNonlin", stratum: "[T]" }]);
+  });
+
+  it("3. Unit tests for buildGradeBaseline, compareGradeBaseline, formatGradeBaseline, and parseGradeBaseline", () => {
+    assert.equal(stratumRank("[P]"), 3);
+    assert.equal(stratumRank("[S]"), 2);
+    assert.equal(stratumRank("[T]"), 1);
+    assert.equal(stratumRank("[E]"), 0);
+
+    const mods: readonly ModuleManifest[] = [
+      makeFakeModule("zmod", [
+        { fnName: "zeta", stratum: "[T]" },
+        { fnName: "alpha", stratum: "[P]" },
+      ]),
+      makeFakeModule("amod", [
+        { fnName: "beta", stratum: "[E]" },
+        { fnName: "gamma", stratum: "[S]" },
+      ]),
+    ];
+
+    const baseline = buildGradeBaseline(mods);
+    assert.equal(baseline.schemaVersion, BASELINE_SCHEMA_VERSION);
+    // Keys MUST be sorted lexicographically
+    assert.deepEqual(Object.keys(baseline.claims), [
+      "amod.beta",
+      "amod.gamma",
+      "zmod.alpha",
+      "zmod.zeta",
+    ]);
+    assert.deepEqual(baseline.claims, {
+      "amod.beta": "[E]",
+      "amod.gamma": "[S]",
+      "zmod.alpha": "[P]",
+      "zmod.zeta": "[T]",
+    });
+
+    // Roundtrip formatting + parsing preserves exact sorted JSON
+    const formatted = formatGradeBaseline(baseline);
+    assert.deepEqual(parseGradeBaseline(formatted), baseline);
+
+    // Equal strata -> PASS
+    assert.deepEqual(compareGradeBaseline(baseline, mods), []);
+
+    // Improvements ([E] -> [T], [S] -> [P], [T] -> [P]) + newly added claims -> PASS
+    const improvedMods: readonly ModuleManifest[] = [
+      makeFakeModule("zmod", [
+        { fnName: "zeta", stratum: "[P]" },
+        { fnName: "alpha", stratum: "[P]" },
+        { fnName: "brandNew", stratum: "[T]" },
+      ]),
+      makeFakeModule("amod", [
+        { fnName: "beta", stratum: "[T]" },
+        { fnName: "gamma", stratum: "[P]" },
+      ]),
+    ];
+    assert.deepEqual(compareGradeBaseline(baseline, improvedMods), []);
+
+    // Regressions ([P] -> [T], [S] -> [E], [T] -> [E]) + deleted claim -> E_GRADE_REGRESSION
+    const regressedMods: readonly ModuleManifest[] = [
+      makeFakeModule("zmod", [
+        { fnName: "zeta", stratum: "[E]" }, // [T] -> [E]
+        { fnName: "alpha", stratum: "[T]" }, // [P] -> [T]
+      ]),
+      makeFakeModule("amod", [
+        { fnName: "gamma", stratum: "[E]" }, // [S] -> [E]
+        // amod.beta deleted!
+      ]),
+    ];
+    const diags = compareGradeBaseline(baseline, regressedMods);
+    assert.equal(diags.length, 4, JSON.stringify(diags));
+    assert.ok(diags.every((d) => d.code === "E_GRADE_REGRESSION"));
+    assert.ok(diags.some((d) => d.message.includes("'amod.beta'") && d.message.includes("missing")));
+    assert.ok(diags.some((d) => d.message.includes("'amod.gamma'") && d.message.includes("[S] to [E]")));
+    assert.ok(diags.some((d) => d.message.includes("'zmod.alpha'") && d.message.includes("[P] to [T]")));
+    assert.ok(diags.some((d) => d.message.includes("'zmod.zeta'") && d.message.includes("[T] to [E]")));
+
+    // Invalid baseline JSON / schemaVersion rejected cleanly
+    assert.throws(() => parseGradeBaseline("{not json"), /Invalid baseline JSON/);
+    assert.throws(
+      () => parseGradeBaseline(JSON.stringify({ schemaVersion: 99, claims: {} })),
+      /Unsupported baseline schemaVersion/,
+    );
+    assert.throws(
+      () => parseGradeBaseline(JSON.stringify({ schemaVersion: 1, claims: { "a.f": "[X]" } })),
+      /Invalid stratum/,
+    );
+  });
+
+  it("4. Real CLI subprocess ratchet: --write-baseline, pass on equal/improvement/addition, fail (exit 1, E_GRADE_REGRESSION) on [P]->[T], [T]->[E], and deleted claim", () => {
+    const tmp = makeTempDir("soundts-baseline-cli-");
+    try {
+      const modFile = path.join(tmp, "math.sound.ts");
+      const baselineFile = path.join(tmp, "ci/grade-baseline.json");
+
+      const initialSrc = `
+import type { Refined } from "sound-ts";
+
+const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof nonNegReq> = (x) =>
+  x + x;
+
+const nonlinEns = (x: bigint, res: bigint): boolean => res >= 0n;
+export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns> = (x) => x * x;
+`;
+      fs.writeFileSync(modFile, initialSrc, "utf8");
+
+      // 4a. --write-baseline writes deterministic sorted JSON (schemaVersion: 1)
+      const writeRun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--write-baseline", baselineFile],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(writeRun.status, 0, `STDOUT:\n${writeRun.stdout}\nSTDERR:\n${writeRun.stderr}`);
+      assert.equal(fs.existsSync(baselineFile), true);
+
+      const rawBaseline = fs.readFileSync(baselineFile, "utf8");
+      const parsedBaseline = JSON.parse(rawBaseline) as GradeBaseline;
+      assert.equal(parsedBaseline.schemaVersion, 1);
+      assert.deepEqual(Object.keys(parsedBaseline.claims), ["math.linearFn", "math.nonlinFn"]);
+      assert.deepEqual(parsedBaseline.claims, {
+        "math.linearFn": "[P]",
+        "math.nonlinFn": "[T]",
+      });
+
+      // 4b. --baseline passes when claims remain identical
+      const sameRun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(sameRun.status, 0, sameRun.stderr);
+
+      // 4c. --baseline passes when [T] improves to [P] AND a new claim is added
+      const improvedSrc = `
+import type { Refined } from "sound-ts";
+
+const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof nonNegReq> = (x) =>
+  x + x;
+
+const nonlinEns = (x: bigint, res: bigint): boolean => res >= 0n;
+export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns, typeof nonNegReq> = (x) =>
+  x + x;
+
+const addedEns = (x: bigint, res: bigint): boolean => res === x + 1n;
+export const addedFn: Refined<(x: bigint) => bigint, typeof addedEns> = (x) => x + 1n;
+`;
+      fs.writeFileSync(modFile, improvedSrc, "utf8");
+      const improvedRun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(improvedRun.status, 0, improvedRun.stderr);
+
+      // 4d. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when [P] regresses to [T] (x + x -> x * x)
+      const regressedPtoTSrc = `
+import type { Refined } from "sound-ts";
+
+const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof nonNegReq> = (x) =>
+  x * x;
+
+const nonlinEns = (x: bigint, res: bigint): boolean => res >= 0n;
+export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns> = (x) => x * x;
+`;
+      fs.writeFileSync(modFile, regressedPtoTSrc, "utf8");
+
+      const failTextRun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(failTextRun.status, 1, `expected exit 1, got ${failTextRun.status}`);
+      assert.match(failTextRun.stderr, /\[E_GRADE_REGRESSION\]/);
+      assert.match(failTextRun.stderr, /math\.linearFn.*\[P\] to \[T\]/);
+
+      const failJsonRun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile, "--json"],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(failJsonRun.status, 1, `expected exit 1, got ${failJsonRun.status}`);
+      const failJson = JSON.parse(failJsonRun.stdout) as {
+        readonly ok: boolean;
+        readonly diagnostics?: readonly { readonly code: string; readonly message: string }[];
+      };
+      assert.equal(failJson.ok, false);
+      assert.equal(failJson.diagnostics?.length, 1);
+      assert.equal(failJson.diagnostics?.[0]?.code, "E_GRADE_REGRESSION");
+      assert.match(failJson.diagnostics?.[0]?.message ?? "", /math\.linearFn.*\[P\] to \[T\]/);
+
+      // 4e. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when [T] regresses to [E] (vacuous precondition)
+      const regressedTtoESrc = `
+import type { Refined } from "sound-ts";
+
+const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof nonNegReq> = (x) =>
+  x + x;
+
+const impossibleReq = (x: bigint): boolean => x > 10n && x < 5n;
+const nonlinEns = (x: bigint, res: bigint): boolean => res >= 0n;
+export const nonlinFn: Refined<(x: bigint) => bigint, typeof nonlinEns, typeof impossibleReq> = (x) =>
+  x * x;
+`;
+      fs.writeFileSync(modFile, regressedTtoESrc, "utf8");
+      const failTtoERun = spawnSync(
+        process.execPath,
+        [CLI_DIST_ENTRY, "check", tmp, "--baseline", baselineFile, "--json"],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(failTtoERun.status, 1, `expected exit 1, got ${failTtoERun.status}`);
+      const failTtoEJson = JSON.parse(failTtoERun.stdout) as {
+        readonly ok: boolean;
+        readonly diagnostics?: readonly { readonly code: string; readonly message: string }[];
+      };
+      assert.equal(failTtoEJson.ok, false);
+      assert.ok(
+        failTtoEJson.diagnostics?.some(
+          (d) => d.code === "E_GRADE_REGRESSION" && /math\.nonlinFn.*\[T\] to \[E\]/.test(d.message),
+        ),
+        JSON.stringify(failTtoEJson),
+      );
+
+      // 4f. --baseline FAILS (exit 1, E_GRADE_REGRESSION) when a baselined claim is deleted
+      const deletedClaimSrc = `
+import type { Refined } from "sound-ts";
+
+const linearEns = (x: bigint, res: bigint): boolean => res >= 0n;
+const nonNegReq = (x: bigint): boolean => x >= 0n;
+export const linearFn: Refined<(x: bigint) => bigint, typeof linearEns, typeof nonNegReq> = (x) =>
+  x + x;
+`;
+      fs.writeFileSync(modFile, deletedClaimSrc, "utf8");
+      const unwrittenPath = path.join(tmp, "should-not-write.json");
+      const failDeletedRun = spawnSync(
+        process.execPath,
+        [
+          CLI_DIST_ENTRY,
+          "check",
+          tmp,
+          "--baseline",
+          baselineFile,
+          "--write-baseline",
+          unwrittenPath,
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(failDeletedRun.status, 1, `expected exit 1, got ${failDeletedRun.status}`);
+      assert.match(failDeletedRun.stderr, /\[E_GRADE_REGRESSION\]/);
+      assert.match(failDeletedRun.stderr, /math\.nonlinFn.*missing/);
+      // Must NOT overwrite/create --write-baseline target when --baseline fails!
+      assert.equal(fs.existsSync(unwrittenPath), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

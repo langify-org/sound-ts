@@ -91,11 +91,41 @@ structure OblCheckResult where
   abstractDetail : Option String := none
   deriving Repr
 
+structure ClaimDepReport where
+  modName : String
+  fnName  : String
+  stratum : Stratum
+  deriving Repr
+
+structure ClaimCheckResult where
+  fnName       : String
+  isEffect     : Bool
+  localGrade   : OblVerdict
+  localStratum : Stratum
+  deps         : List ClaimDepReport
+  grade        : OblVerdict
+  stratum      : Stratum
+  oblCount     : Nat
+  provedCount  : Nat
+  testedCount  : Nat
+  vacuousCount : Nat
+  refutedCount : Nat
+  deriving Repr
+
+structure ClaimCounts where
+  proved  : Nat := 0
+  tested  : Nat := 0
+  vacuous : Nat := 0
+  refuted : Nat := 0
+  deriving Repr, DecidableEq
+
 structure ModPbtResult where
   modIdx      : Nat
   grade       : OblVerdict
   stratum     : Stratum
   obligations : List OblCheckResult
+  claims      : List ClaimCheckResult := []
+  claimCounts : ClaimCounts := {}
   deriving Repr
 
 structure Rng where
@@ -1587,16 +1617,75 @@ def checkCallObl (p : VerifiedProject) (i : Fin p.numMods) (oblIdx : Nat)
                 evalReach (checkCallWitness p i cobl) checkScoped maxRandTrials minValid
   { res with spanLine := cobl.spanLine, spanCol := cobl.spanCol }
 
+private def symKey (m s : String) : String :=
+  m ++ "\x00" ++ s
+
+private def pushUnvisitedSyms (xs : List (String × String))
+    (visited : Std.HashSet String) (work acc : List (String × String)) :
+    Std.HashSet String × List (String × String) × List (String × String) :=
+  xs.foldl (fun (vis, w, a) pair =>
+    let k := symKey pair.1 pair.2
+    if vis.contains k then (vis, w, a)
+    else (vis.insert k, pair :: w, pair :: a)) (visited, work, acc)
+
+private def reachSymsAux
+    (lookupEdges : String → String → List (String × String)) :
+    Nat → List (String × String) → Std.HashSet String → List (String × String) →
+    List (String × String)
+  | 0, _, _, acc => acc
+  | _ + 1, [], _, acc => acc
+  | fuel + 1, (m, s) :: rest, visited, acc =>
+      let (visited', work', acc') := pushUnvisitedSyms (lookupEdges m s) visited rest acc
+      reachSymsAux lookupEdges fuel work' visited' acc'
+
+private def reachSyms
+    (lookupEdges : String → String → List (String × String))
+    (fuel : Nat) (selfMod selfFn : String) : List (String × String) :=
+  let visited0 : Std.HashSet String := ({} : Std.HashSet String).insert (symKey selfMod selfFn)
+  let (visited1, work1, acc1) := pushUnvisitedSyms (lookupEdges selfMod selfFn) visited0 [] []
+  reachSymsAux lookupEdges fuel work1 visited1 acc1
+
+private def insertSortedClaimDep {α : Type} (item : (String × String) × α) :
+    List ((String × String) × α) → List ((String × String) × α)
+  | [] => [item]
+  | hd :: tl =>
+      let lt := item.1.1 < hd.1.1 || (item.1.1 == hd.1.1 && item.1.2 < hd.1.2)
+      if lt then item :: hd :: tl
+      else hd :: insertSortedClaimDep item tl
+
+private def sortClaimDepEntries {α : Type} :
+    List ((String × String) × α) → List ((String × String) × α)
+  | [] => []
+  | hd :: tl => insertSortedClaimDep hd (sortClaimDepEntries tl)
+
+private structure SymLocalInfo where
+  modName    : String
+  fnName     : String
+  isEffect   : Bool
+  isClaim    : Bool
+  hasRecord  : Bool
+  localGrade : OblVerdict
+  localStrat : Stratum
+
+private def lookupSymLocal (tbl : List SymLocalInfo) (m s : String) : Option SymLocalInfo :=
+  tbl.find? fun e => e.modName == m && e.fnName == s
+
 /-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
     across `p.dag` in topological order and propagate weakest-link graded trust strata across BOTH
     runtime `deps` AND type-only `specDepNames` directly via `Residual.checklistStratum` and
-    `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata). -/
+    `Residual.Stratum.join` (never laundering `[E]` or `[T]` into stronger strata), while also
+    computing the fine-grained per-claim grading ledger over `fnDeps`. -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
   let symTbl := buildModularSymTable p
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
+  let mut symLocals : List SymLocalInfo := []
+  let mut directEdges : List (String × List (String × List (String × String))) := []
+  let mut graphFuel : Nat := 1
   for hIdx : idx in [0:p.numMods] do
     let i : Fin p.numMods := ⟨idx, hIdx.upper⟩
     let cm := p.dag.impl i
+    let sm := cm.surface
+    let modName := sm.modName
     let projectPools := scrapeTransitiveMods p i
     let localOblResults := (cm.contracts.localObls.zipIdx).map fun (mobl, oIdx) =>
       checkModObl p i oIdx mobl projectPools (symTbl? := some symTbl)
@@ -1615,11 +1704,124 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
     let depResults := allDepIndices.filterMap fun dep => results[dep.val]?
     let modGrade := depResults.foldl (fun g d => g.join d.grade) localGrade
     let modStratum := localStratum.join (Residual.checklistStratum (·.stratum) depResults)
+
+    -- Collect direct per-symbol edges for this module (`fnDeps` + `callObls` fallback)
+    let exportedPureFns : List String := sm.exports.filterMap fun (n, s) =>
+      match s with | .fn _ => some n | .val _ => none
+    let effFnNames : List String := cm.effFns.map (·.fnName)
+    let exportedEffFnNames : List String := (cm.effFns.filter (·.isExported)).map (·.fnName)
+    let modSymOrder : List String := dedupKeepFirst
+      (sm.fnDeps.map (·.1) ++ exportedPureFns ++ effFnNames ++ oblResults.map (·.fnName))
+    let modEdgeList : List (String × List (String × String)) := modSymOrder.map fun fnName =>
+      let fromSurface := (sm.fnDeps.find? (fun e => e.1 == fnName)).map (·.2) |>.getD []
+      let fromCallObls := (cm.contracts.callObls.filter (fun c => c.fnName == fnName)).map fun c =>
+        (c.calleeMod, c.calleeName)
+      let merged := dedupKeepFirst ((fromSurface ++ fromCallObls).filter fun pair =>
+        !(pair.1 == modName && pair.2 == fnName))
+      (fnName, merged)
+    directEdges := (modName, modEdgeList) :: directEdges
+    graphFuel := graphFuel + 1 + modEdgeList.foldl (fun acc (_, ds) => acc + 1 + ds.length) 0
+
+    -- Record local grade/stratum for every symbol declared in this module
+    for fnName in modSymOrder do
+      let fnObls := oblResults.filter (fun o => o.fnName == fnName)
+      let fnLocalGrade := fnObls.foldl (fun g r => g.join r.verdict) .proved
+      let fnLocalStrat := Residual.checklistStratum (·.stratum) fnObls
+      let isEff := effFnNames.contains fnName
+      let isExpPure := exportedPureFns.contains fnName
+      let hasExplicitContract := cm.contracts.exportContracts.any fun (n, ⟨_, ec⟩) =>
+        n == fnName && (!ec.req.isLitTrue || !ec.ens.isLitTrue || ec.retRef.hasRefs)
+      let isExpPureClaim := isExpPure && (!fnObls.isEmpty || hasExplicitContract)
+      let isExpEffClaim := exportedEffFnNames.contains fnName
+      let isClaim := isExpPureClaim || isExpEffClaim
+      let hasRecord := isClaim || !fnObls.isEmpty || isEff
+      symLocals := {
+        modName    := modName
+        fnName     := fnName
+        isEffect   := isEff
+        isClaim    := isClaim
+        hasRecord  := hasRecord
+        localGrade := fnLocalGrade
+        localStrat := fnLocalStrat
+      } :: symLocals
+
+    let lookupEdges (m s : String) : List (String × String) :=
+      match directEdges.find? (fun e => e.1 == m) with
+      | none => []
+      | some (_, edges) =>
+          match edges.find? (fun p => p.1 == s) with
+          | some (_, ds) => ds
+          | none         => []
+
+    let evalEffective (m s : String) : OblVerdict × Stratum :=
+      let (lg, ls) := match lookupSymLocal symLocals m s with
+        | some info => (info.localGrade, info.localStrat)
+        | none      => (.proved, .platform)
+      let reached := reachSyms lookupEdges graphFuel m s
+      reached.foldl (fun (g, st) (rm, rs) =>
+        match lookupSymLocal symLocals rm rs with
+        | some info => (g.join info.localGrade, st.join info.localStrat)
+        | none      => (g, st)) (lg, ls)
+
+    -- Compute per-claim ledger for every exported pure claim and exported Eff function in declaration order
+    let mut modClaims : List ClaimCheckResult := []
+    for fnName in modSymOrder do
+      match lookupSymLocal symLocals modName fnName with
+      | some info =>
+          if info.isClaim then
+            let fnObls := oblResults.filter (fun o => o.fnName == fnName)
+            let reached := reachSyms lookupEdges graphFuel modName fnName
+            let recordedDeps := reached.filterMap fun (dm, ds) =>
+              match lookupSymLocal symLocals dm ds with
+              | some dInfo =>
+                  if dInfo.hasRecord then
+                    some ((dm, ds), evalEffective dm ds)
+                  else none
+              | none => none
+            let sortedDeps := sortClaimDepEntries recordedDeps
+            let depReports : List ClaimDepReport := sortedDeps.map fun ((dm, ds), (_, dStrat)) => {
+              modName := dm
+              fnName  := ds
+              stratum := dStrat
+            }
+            let claimGrade := sortedDeps.foldl (fun g (_, (dg, _)) => g.join dg) info.localGrade
+            let claimStratum := info.localStrat.join
+              (Residual.checklistStratum (fun e => e.2.2) sortedDeps)
+            let provedCount := (fnObls.filter (fun o => o.verdict == .proved)).length
+            let testedCount := (fnObls.filter (fun o => o.verdict == .tested)).length
+            let vacuousCount := (fnObls.filter (fun o => o.verdict == .vacuous)).length
+            let refutedCount := (fnObls.filter (fun o =>
+              o.verdict == .refuted || o.verdict == .abstractFail)).length
+            modClaims := modClaims ++ [{
+              fnName       := fnName
+              isEffect     := info.isEffect
+              localGrade   := info.localGrade
+              localStratum := info.localStrat
+              deps         := depReports
+              grade        := claimGrade
+              stratum      := claimStratum
+              oblCount     := fnObls.length
+              provedCount  := provedCount
+              testedCount  := testedCount
+              vacuousCount := vacuousCount
+              refutedCount := refutedCount
+            }]
+      | none => pure ()
+
+    let claimCounts : ClaimCounts := modClaims.foldl (fun acc c =>
+      match c.grade with
+      | .proved                    => { acc with proved  := acc.proved + 1 }
+      | .tested                    => { acc with tested  := acc.tested + 1 }
+      | .vacuous                   => { acc with vacuous := acc.vacuous + 1 }
+      | .abstractFail | .refuted   => { acc with refuted := acc.refuted + 1 }) {}
+
     results := results.push {
       modIdx      := idx
       grade       := modGrade
       stratum     := modStratum
       obligations := oblResults
+      claims      := modClaims
+      claimCounts := claimCounts
     }
   return results
 

@@ -180,6 +180,30 @@ structure ContractDiagJson where
   span     : ContractSpanJson := {}
   deriving Repr, ToJson
 
+structure ClaimDepJson where
+  modName : String
+  fnName  : String
+  stratum : String
+  deriving Repr, ToJson
+
+structure ClaimReportJson where
+  fnName       : String
+  isEffect     : Bool
+  localVerdict : String
+  localStratum : String
+  verdict      : String
+  stratum      : String
+  oblCount     : Nat
+  deps         : List ClaimDepJson
+  deriving Repr, ToJson
+
+structure ClaimCountsJson where
+  proved  : Nat := 0
+  tested  : Nat := 0
+  vacuous : Nat := 0
+  refuted : Nat := 0
+  deriving Repr, ToJson
+
 structure ModuleManifestJson where
   modName         : String
   filePath        : String
@@ -193,6 +217,8 @@ structure ModuleManifestJson where
   wrapGates       : List WrapGateJson
   grade           : String
   stratum         : String
+  claimCounts     : ClaimCountsJson := {}
+  claims          : List ClaimReportJson := []
   contracts       : List ContractManifestJson
   effects         : List EffFnManifestJson
   obligations     : List OblReportJson
@@ -212,6 +238,8 @@ instance : ToJson ModuleManifestJson where
     ("wrapGates",       toJson m.wrapGates),
     ("grade",           toJson m.grade),
     ("stratum",         toJson m.stratum),
+    ("claimCounts",     toJson m.claimCounts),
+    ("claims",          toJson m.claims),
     ("contracts",       toJson m.contracts),
     ("effects",         toJson m.effects),
     ("obligations",     toJson m.obligations)
@@ -307,8 +335,59 @@ private def renderOblLine (o : OblReportJson) : String :=
     else ""
   base ++ cexPart ++ absPart ++ vacPart
 
+private def claimToJson (c : ClaimCheckResult) : ClaimReportJson := {
+  fnName       := c.fnName
+  isEffect     := c.isEffect
+  localVerdict := c.localGrade.pretty
+  localStratum := stratumLabel c.localStratum
+  verdict      := c.grade.pretty
+  stratum      := stratumLabel c.stratum
+  oblCount     := c.oblCount
+  deps         := c.deps.map fun d => {
+    modName := d.modName
+    fnName  := d.fnName
+    stratum := stratumLabel d.stratum
+  }
+}
+
+private def claimCountsToJson (cc : ClaimCounts) : ClaimCountsJson := {
+  proved  := cc.proved
+  tested  := cc.tested
+  vacuous := cc.vacuous
+  refuted := cc.refuted
+}
+
+private def renderClaimLine (modStratum : String) (c : ClaimReportJson) : String :=
+  let base := s!"    - [{c.verdict} {c.stratum}] {c.fnName}"
+  let givenPart :=
+    if c.deps.isEmpty then ""
+    else
+      let ds := c.deps.map fun d => s!"{d.modName}.{d.fnName} {d.stratum}"
+      s!"given: {String.intercalate ", " ds}"
+  let indepPart :=
+    if c.verdict == "PROVED" && c.stratum == "[P]" && modStratum != "[P]" then
+      s!"local {c.localStratum}; independent of module {modStratum}"
+    else ""
+  let notes := [givenPart, indepPart].filter fun s => !s.isEmpty
+  if notes.isEmpty then base
+  else s!"{base} ({String.intercalate "; " notes})"
+
 private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String :=
-  let header := s!"module {mm.modName} ({mm.filePath}) [grade={mm.grade} {mm.stratum}]"
+  let claimSummaryParts : List String :=
+    (if mm.claimCounts.proved > 0 then [s!"{mm.claimCounts.proved} [P]"] else []) ++
+    (if mm.claimCounts.tested > 0 then [s!"{mm.claimCounts.tested} [T]"] else []) ++
+    (if mm.claimCounts.vacuous > 0 then [s!"{mm.claimCounts.vacuous} [E]"] else []) ++
+    (if mm.claimCounts.refuted > 0 then [s!"{mm.claimCounts.refuted} REFUTED"] else [])
+  let showClaimSummary :=
+    !mm.claims.isEmpty &&
+    ((mm.claimCounts.proved > 0 &&
+        (mm.claimCounts.tested > 0 || mm.claimCounts.vacuous > 0 || mm.claimCounts.refuted > 0)) ||
+      (mm.stratum != "[P]" && mm.claimCounts.proved > 0))
+  let header :=
+    if showClaimSummary then
+      s!"module {mm.modName} ({mm.filePath}) [grade={mm.grade} {mm.stratum}; claims: {String.intercalate ", " claimSummaryParts}]"
+    else
+      s!"module {mm.modName} ({mm.filePath}) [grade={mm.grade} {mm.stratum}]"
   let depsLine :=
     if mm.deps.isEmpty then "  deps: none"
     else "  deps: " ++ String.intercalate ", " mm.deps
@@ -339,6 +418,9 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
         (if c.hasEns then ["[ensures]"] else [])
       let suffix := if parts.isEmpty then "[none]" else String.intercalate " " parts
       s!"  contract {c.fnName}: {suffix}"
+  let claimLines :=
+    if mm.claims.isEmpty then []
+    else ("  claims:" :: mm.claims.map (renderClaimLine mm.stratum))
   let oblLines :=
     if mm.obligations.isEmpty then []
     else ("  obligations:" :: mm.obligations.map renderOblLine)
@@ -346,7 +428,7 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
     if mm.wrapGates.isEmpty then ["  wrap gates: []"]
     else ("  wrap gates:" :: mm.wrapGates.map (renderWrapGateLine dumpIr))
   String.intercalate "\n"
-    ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ effLines ++ contractLines ++ oblLines ++ gateLines)
+    ([header, depsLine] ++ brandLines ++ secretLines ++ expLines ++ effLines ++ contractLines ++ claimLines ++ oblLines ++ gateLines)
 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
@@ -424,6 +506,8 @@ def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckRepor
       wrapGates       := gates
       grade           := pbtRes.grade.pretty
       stratum         := stratumLabel pbtRes.stratum
+      claimCounts     := claimCountsToJson pbtRes.claimCounts
+      claims          := pbtRes.claims.map claimToJson
       contracts       := contractJsons
       effects         := effJsons
       obligations     := oblJsons

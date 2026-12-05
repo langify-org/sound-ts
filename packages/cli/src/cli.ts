@@ -36,6 +36,17 @@ import {
   type OutputFormat,
   type TargetFiles,
 } from "./cli.sound.ts";
+import {
+  BASELINE_SCHEMA_VERSION,
+  buildGradeBaseline,
+  compareGradeBaseline,
+  formatGradeBaseline,
+  parseGradeBaseline,
+  readGradeBaseline,
+  stratumRank,
+  writeGradeBaseline,
+  type GradeBaseline,
+} from "./baseline.ts";
 import { checkOuterImports } from "./outer-imports.ts";
 import {
   snapshotFiles,
@@ -48,6 +59,7 @@ import {
 } from "./snapshot.ts";
 
 export {
+  BASELINE_SCHEMA_VERSION,
   CLI_USAGE_TEXT,
   CLI_VERSION_JSON,
   CliCapsShape,
@@ -59,8 +71,15 @@ export {
   IoChannelShape,
   NonEmptyTargetsShape,
   TargetFilesShape,
+  buildGradeBaseline,
   checkOuterImports,
+  compareGradeBaseline,
+  formatGradeBaseline,
+  parseGradeBaseline,
+  readGradeBaseline,
   runCli,
+  stratumRank,
+  writeGradeBaseline,
 };
 export type {
   CliCaps,
@@ -69,6 +88,7 @@ export type {
   CliDiagnostic,
   CliOutcomeKind,
   ExitCode,
+  GradeBaseline,
   IoChannel,
   IoMsg,
   KernelReq,
@@ -145,6 +165,30 @@ export interface OblReport {
   readonly abstractDetail?: string;
 }
 
+export interface ClaimDep {
+  readonly modName: string;
+  readonly fnName: string;
+  readonly stratum: TrustStratum;
+}
+
+export interface ClaimReport {
+  readonly fnName: string;
+  readonly isEffect: boolean;
+  readonly localVerdict: OblVerdict;
+  readonly localStratum: TrustStratum;
+  readonly verdict: OblVerdict;
+  readonly stratum: TrustStratum;
+  readonly oblCount: number;
+  readonly deps: readonly ClaimDep[];
+}
+
+export interface ClaimCounts {
+  readonly proved: number;
+  readonly tested: number;
+  readonly vacuous: number;
+  readonly refuted: number;
+}
+
 export type ExportKind = "boundary" | "internal" | "value";
 
 export interface ModuleManifest {
@@ -160,6 +204,8 @@ export interface ModuleManifest {
   readonly wrapGates: readonly WrapGateManifest[];
   readonly grade: OblVerdict;
   readonly stratum: TrustStratum;
+  readonly claimCounts: ClaimCounts;
+  readonly claims: readonly ClaimReport[];
   readonly contracts: readonly ContractManifest[];
   readonly effects: readonly EffFnManifest[];
   readonly obligations: readonly OblReport[];
@@ -489,7 +535,7 @@ export const CLI_COMMANDS = {
   check: {
     summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
     usage:
-      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports]",
+      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>]",
   },
   help: {
     summary: "Show CLI usage information",
@@ -512,6 +558,8 @@ export const CLI_OPTIONS = {
   "dump-ir": { type: "boolean", default: false },
   "check-outer-imports": { type: "boolean", default: false },
   format: { type: "string", short: "f" },
+  baseline: { type: "string" },
+  "write-baseline": { type: "string" },
 } as const;
 
 function isOutputFormat(value: string): value is OutputFormat {
@@ -551,7 +599,9 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
       values.json ||
       values["dump-ir"] ||
       values["check-outer-imports"] ||
-      values.format !== undefined
+      values.format !== undefined ||
+      values.baseline !== undefined ||
+      values["write-baseline"] !== undefined
     ) {
       return {
         cmd: "usageError",
@@ -591,6 +641,19 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     format = values.format;
   }
 
+  if (values.baseline !== undefined && values.baseline.trim() === "") {
+    return {
+      cmd: "usageError",
+      message: "Option --baseline requires a non-empty file path.",
+    };
+  }
+  if (values["write-baseline"] !== undefined && values["write-baseline"].trim() === "") {
+    return {
+      cmd: "usageError",
+      message: "Option --write-baseline requires a non-empty file path.",
+    };
+  }
+
   const targets = positionals.slice(1);
   if (targets.length === 0) {
     return {
@@ -605,6 +668,8 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     targets,
     dumpIr: values["dump-ir"],
     checkOuterImports: values["check-outer-imports"],
+    baselinePath: values.baseline,
+    writeBaselinePath: values["write-baseline"],
   };
 }
 
@@ -622,23 +687,31 @@ export async function main(argv: readonly string[]): Promise<number> {
         dumpIr: req.dumpIr,
       });
       if (res.ok) {
+        const postDiags: Diagnostic[] = [];
         if (req.checkOuterImports) {
-          const outerDiags = checkOuterImports(rootDir, res.modules);
-          if (outerDiags.length > 0) {
-            const failedReport = { ...res, ok: false as const, diagnostics: outerDiags };
-            const diagnostics: CliDiagnostic[] = outerDiags.map((d) => ({
-              filePath: d.filePath,
-              lineCol: `${d.span.line}:${d.span.col}`,
-              code: d.code,
-              message: d.message,
-            }));
-            return {
-              kind: "fail",
-              error: undefined,
-              diagnostics,
-              jsonReport: JSON.stringify(failedReport, null, 2),
-            };
-          }
+          postDiags.push(...checkOuterImports(rootDir, res.modules));
+        }
+        if (req.baselinePath !== undefined) {
+          const baseline = readGradeBaseline(req.baselinePath);
+          postDiags.push(...compareGradeBaseline(baseline, res.modules));
+        }
+        if (postDiags.length > 0) {
+          const failedReport = { ...res, ok: false as const, diagnostics: postDiags };
+          const diagnostics: CliDiagnostic[] = postDiags.map((d) => ({
+            filePath: d.filePath,
+            lineCol: `${d.span.line}:${d.span.col}`,
+            code: d.code,
+            message: d.message,
+          }));
+          return {
+            kind: "fail",
+            error: undefined,
+            diagnostics,
+            jsonReport: JSON.stringify(failedReport, null, 2),
+          };
+        }
+        if (req.writeBaselinePath !== undefined) {
+          writeGradeBaseline(req.writeBaselinePath, res.modules);
         }
         return { kind: "ok", manifest: res.manifest, jsonReport: JSON.stringify(res, null, 2) };
       }
