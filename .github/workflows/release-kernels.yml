@@ -96,14 +96,11 @@ jobs:
         shell: bash
         run: |
           TOOLCHAIN="$(tr -d '\r\n' < lean-toolchain)"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --no-modify-path --default-toolchain "$TOOLCHAIN"
           if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -o elan-init.ps1
-            powershell -ExecutionPolicy Bypass -File elan-init.ps1 -y --default-toolchain "$TOOLCHAIN"
-            rm -f elan-init.ps1
             printf '%s\n' "${USERPROFILE}\\.elan\\bin" >> "$GITHUB_PATH"
           else
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-              | sh -s -- -y --default-toolchain "$TOOLCHAIN"
             echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           fi
 
@@ -130,7 +127,7 @@ jobs:
           pnpm run build
           mkdir -p dist-tarballs
           TARBALL_DIR="$(node --input-type=module -e 'import path from "node:path"; console.log(path.resolve("dist-tarballs"));')"
-          npm pack "dist-kernels/${{ matrix.target }}" --pack-destination "$TARBALL_DIR"
+          npm pack "./dist-kernels/${{ matrix.target }}" --pack-destination "$TARBALL_DIR"
           pnpm --filter sound-ts pack --pack-destination "$TARBALL_DIR"
           pnpm --filter @sound-ts/cli pack --pack-destination "$TARBALL_DIR"
 
@@ -144,11 +141,12 @@ jobs:
           cp examples/order-flow/*.ts "$SMOKE_DIR/examples/order-flow/"
           (
             cd "$SMOKE_DIR"
-            npm init -y >/dev/null
+            printf '{"name":"sound-ts-smoke","private":true,"type":"module"}\n' > package.json
             npm install --no-audit --no-fund ./tarballs/*.tgz
             unset SOUND_TS_KERNEL
             npx --no-install sound-ts --version
             npx --no-install sound-ts check examples/order-flow --check-outer-imports
+            node examples/order-flow/demo.ts
           )
 
       - name: Upload packaged kernel directory artifact
@@ -168,7 +166,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          STAGE="dist-kernels/${{ matrix.target }}"
+          STAGE="./dist-kernels/${{ matrix.target }}"
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.publish }}" == "true" ]]; then
             npm publish "$STAGE" --access public --provenance
           else

@@ -143,7 +143,7 @@ jobs:
             --target linux-x64 \
             --out-dir dist-kernels/linux-x64 \
             --verify
-          npm pack dist-kernels/linux-x64
+          npm pack ./dist-kernels/linux-x64
 
       - name: Run end-to-end packaged kernel test suite
         shell: bash
