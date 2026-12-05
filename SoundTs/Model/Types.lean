@@ -282,9 +282,9 @@ structure ModSurfaceMeta where
   fnDeps          : List (String × List (String × String)) := []
 
 /-- Project a named export's semantic value out of a module's evaluated export record. -/
-def projectExportSem (target : String) :
-    (es : List (String × ExportSig)) → SemTy (fun _ => Unit) (exportsToRTy es) →
-    Option (Σ s : ExportSig, SemTy (fun _ => Unit) s.toRTy)
+def projectExportSem {ρ : String → Type} (target : String) :
+    (es : List (String × ExportSig)) → SemTy ρ (exportsToRTy es) →
+    Option (Σ s : ExportSig, SemTy ρ s.toRTy)
   | [], _ => none
   | (k, s) :: rest, (v, r) =>
       if k == target then some ⟨s, v⟩ else projectExportSem target rest r

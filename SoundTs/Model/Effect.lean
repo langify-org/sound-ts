@@ -98,130 +98,98 @@ abbrev TsEff := ValEff String String TsVal
 abbrev tsEffTypeEnv : String → Type :=
   valEffTypeEnv String String TsVal (fun _ => Unit)
 
-/-! ## 2. Total `SemTy` Transport (`liftSemData` / `lowerSemData`) for `DataTy` -/
+/-! ## 2. First-Order & `.tvar`-Free Classification (`noVar`) + Total `SemTy` Transport -/
 
-private def transportStrEnum {ρ₁ ρ₂ : String → Type} :
-    (ls : List String) → SemTy ρ₁ (strEnumToRTy ls) → SemTy ρ₂ (strEnumToRTy ls)
-  | [], () => ()
-  | [_], () => ()
-  | _ :: _ :: _, .inl () => .inl ()
-  | _ :: s₂ :: rest, .inr r => .inr (transportStrEnum (s₂ :: rest) r)
+private theorem strEnumToRTy_firstOrderNoVar :
+    ∀ (ls : List String), (strEnumToRTy ls).firstOrderPred false (fun _ => true) = true
+  | [] => rfl
+  | [_] => rfl
+  | _ :: s₂ :: rest => by
+      simp [strEnumToRTy, RTy.firstOrderPred, strEnumToRTy_firstOrderNoVar (s₂ :: rest)]
 
-private theorem transportStrEnum_inv {ρ₁ ρ₂ : String → Type} :
-    ∀ (ls : List String) (v : SemTy ρ₁ (strEnumToRTy ls)),
-      transportStrEnum (ρ₁ := ρ₂) (ρ₂ := ρ₁) ls (transportStrEnum ls v) = v
-  | [], () => rfl
-  | [_], () => rfl
-  | _ :: _ :: _, .inl () => rfl
-  | _ :: s₂ :: rest, .inr r => congrArg Sum.inr (transportStrEnum_inv (s₂ :: rest) r)
+mutual
+  theorem BaseTy.toRTy_firstOrderNoVar :
+      ∀ (b : BaseTy), b.toRTy.firstOrderPred false (fun _ => true) = true
+    | .str => rfl
+    | .big => rfl
+    | .bool => rfl
+    | .strEnum ls => strEnumToRTy_firstOrderNoVar ls
+    | .list opt b => by
+        cases opt <;> simp [BaseTy.toRTy, optRTy, RTy.firstOrderPred, BaseTy.toRTy_firstOrderNoVar b]
+    | .record fs => fieldsToRTy_firstOrderNoVar fs
+    | .union _ vs => variantsToRTy_firstOrderNoVar vs
+    | .brand _ c => by simp [BaseTy.toRTy, RTy.firstOrderPred, BaseTy.toRTy_firstOrderNoVar c]
 
-private def transportOptWith {ρ₁ ρ₂ : String → Type} :
-    ∀ (opt : Bool) {b : BaseTy},
-      (SemTy ρ₁ b.toRTy → SemTy ρ₂ b.toRTy) →
-      SemTy ρ₁ (optRTy opt b.toRTy) → SemTy ρ₂ (optRTy opt b.toRTy)
-  | false, _, f, v      => f v
-  | true,  _, f, .inl x => .inl (f x)
-  | true,  _, _, .inr y => .inr y
+  private theorem fieldsToRTy_firstOrderNoVar :
+      ∀ (fs : List (String × Bool × BaseTy)),
+        (fieldsToRTy fs).firstOrderPred false (fun _ => true) = true
+    | [] => rfl
+    | (_, opt, b) :: rest => by
+        cases opt <;>
+          simp [fieldsToRTy, optRTy, RTy.firstOrderPred,
+            BaseTy.toRTy_firstOrderNoVar b, fieldsToRTy_firstOrderNoVar rest]
+
+  private theorem variantsToRTy_firstOrderNoVar :
+      ∀ (vs : List (String × List (String × Bool × BaseTy))),
+        (variantsToRTy vs).firstOrderPred false (fun _ => true) = true
+    | [] => rfl
+    | [(_, fs)] => fieldsToRTy_firstOrderNoVar fs
+    | (_, fs) :: v₂ :: rest => by
+        simp [variantsToRTy, RTy.firstOrderPred,
+          fieldsToRTy_firstOrderNoVar fs, variantsToRTy_firstOrderNoVar (v₂ :: rest)]
+end
+
+theorem DataTy.toRTy_firstOrderNoVar (d : DataTy) :
+    d.toRTy.firstOrderPred false (fun _ => true) = true := by
+  cases d with
+  | mk opt b =>
+    cases opt <;> simp [DataTy.toRTy, optRTy, RTy.firstOrderPred, BaseTy.toRTy_firstOrderNoVar b]
+
+theorem DataTy.toRTy_noVar (d : DataTy) : d.toRTy.noVar = true :=
+  RTy.noVar_of_firstOrderNoVar d.toRTy (DataTy.toRTy_firstOrderNoVar d)
+
+theorem paramsToRTy_noVar :
+    ∀ (ps : List DataTy) {ret : RTy tsPrimSig}, ret.noVar = true → (paramsToRTy ps ret).noVar = true
+  | [], _, hRet => hRet
+  | p :: ps, _, hRet => by
+      simp [paramsToRTy, RTy.noVar, DataTy.toRTy_noVar p, paramsToRTy_noVar ps hRet]
+
+theorem paramsTupleRTy_noVar :
+    ∀ (ps : List DataTy), (paramsTupleRTy ps).noVar = true
+  | [] => rfl
+  | p :: ps => by simp [paramsTupleRTy, RTy.noVar, DataTy.toRTy_noVar p, paramsTupleRTy_noVar ps]
+
+theorem FnSig.toRTy_noVar (sig : FnSig) : sig.toRTy.noVar = true :=
+  paramsToRTy_noVar sig.params (DataTy.toRTy_noVar sig.ret)
+
+theorem ExportSig.toRTy_noVar : ∀ (s : ExportSig), s.toRTy.noVar = true
+  | .fn sig => sig.toRTy_noVar
+  | .val d  => d.toRTy_noVar
+
+theorem exportsToRTy_noVar :
+    ∀ (es : List (String × ExportSig)), (exportsToRTy es).noVar = true
+  | [] => rfl
+  | (_, s) :: rest => by
+      simp [exportsToRTy, RTy.noVar, ExportSig.toRTy_noVar s, exportsToRTy_noVar rest]
+
+def liftSemData (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : SemTy tsEffTypeEnv d.toRTy :=
+  d.toRTy.transportNoVar (DataTy.toRTy_noVar d) v
+
+def lowerSemData (d : DataTy) (v : SemTy tsEffTypeEnv d.toRTy) : SemTy (fun _ => Unit) d.toRTy :=
+  d.toRTy.transportNoVar (DataTy.toRTy_noVar d) v
+
+theorem lowerSemData_liftSemData (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
+    lowerSemData d (liftSemData d v) = v :=
+  RTy.transportNoVar_inv d.toRTy (DataTy.toRTy_noVar d) v
+
+theorem liftSemData_lowerSemData (d : DataTy) (v : SemTy tsEffTypeEnv d.toRTy) :
+    liftSemData d (lowerSemData d v) = v :=
+  RTy.transportNoVar_inv d.toRTy (DataTy.toRTy_noVar d) v
 
 private theorem list_map_inv {α β : Type} (f : α → β) (g : β → α) (h : ∀ x, g (f x) = x) :
     ∀ xs : List α, (xs.map f).map g = xs
   | [] => rfl
   | x :: xs => by simp [h x, list_map_inv f g h xs]
-
-mutual
-  def transportBase {ρ₁ ρ₂ : String → Type} :
-      (b : BaseTy) → SemTy ρ₁ b.toRTy → SemTy ρ₂ b.toRTy
-    | .str, s => s
-    | .big, n => n
-    | .bool, b => b
-    | .strEnum ls, v => transportStrEnum ls v
-    | .list opt b, xs => xs.map (transportOptWith opt (transportBase b))
-    | .record fs, v => transportFields fs v
-    | .union _ vs, v => transportVariants vs v
-    | .brand _ c, v => transportBase c v
-
-  def transportFields {ρ₁ ρ₂ : String → Type} :
-      (fs : List (String × Bool × BaseTy)) → SemTy ρ₁ (fieldsToRTy fs) → SemTy ρ₂ (fieldsToRTy fs)
-    | [], () => ()
-    | (_, opt, b) :: rest, (v, r) =>
-        (transportOptWith opt (transportBase b) v, transportFields rest r)
-
-  def transportVariants {ρ₁ ρ₂ : String → Type} :
-      (vs : List (String × List (String × Bool × BaseTy))) →
-      SemTy ρ₁ (variantsToRTy vs) → SemTy ρ₂ (variantsToRTy vs)
-    | [], () => ()
-    | [(_, fs)], v => transportFields fs v
-    | (_, fs) :: _ :: _, .inl v => .inl (transportFields fs v)
-    | (_, _) :: v₂ :: rest, .inr r => .inr (transportVariants (v₂ :: rest) r)
-end
-
-private theorem transportOptWith_inv {ρ₁ ρ₂ : String → Type}
-    (opt : Bool) {b : BaseTy}
-    (f : SemTy ρ₁ b.toRTy → SemTy ρ₂ b.toRTy)
-    (g : SemTy ρ₂ b.toRTy → SemTy ρ₁ b.toRTy)
-    (hfg : ∀ x, g (f x) = x) :
-    ∀ v : SemTy ρ₁ (optRTy opt b.toRTy),
-      transportOptWith opt g (transportOptWith opt f v) = v := by
-  cases opt with
-  | false => intro v; exact hfg v
-  | true =>
-      intro v; cases v with
-      | inl x => exact congrArg Sum.inl (hfg x)
-      | inr _ => rfl
-
-mutual
-  private theorem transportBase_inv {ρ₁ ρ₂ : String → Type} :
-      ∀ (b : BaseTy) (v : SemTy ρ₁ b.toRTy),
-        transportBase (ρ₁ := ρ₂) (ρ₂ := ρ₁) b (transportBase b v) = v
-    | .str, _ => rfl
-    | .big, _ => rfl
-    | .bool, _ => rfl
-    | .strEnum ls, v => transportStrEnum_inv ls v
-    | .list opt b, xs =>
-        list_map_inv (transportOptWith opt (transportBase b)) (transportOptWith opt (transportBase b))
-          (transportOptWith_inv opt (transportBase b) (transportBase b) (transportBase_inv b)) xs
-    | .record fs, v => transportFields_inv fs v
-    | .union _ vs, v => transportVariants_inv vs v
-    | .brand _ c, v => transportBase_inv c v
-
-  private theorem transportFields_inv {ρ₁ ρ₂ : String → Type} :
-      ∀ (fs : List (String × Bool × BaseTy)) (v : SemTy ρ₁ (fieldsToRTy fs)),
-        transportFields (ρ₁ := ρ₂) (ρ₂ := ρ₁) fs (transportFields fs v) = v
-    | [], () => rfl
-    | (_, opt, b) :: rest, (v, r) =>
-        Prod.ext
-          (transportOptWith_inv opt (transportBase b) (transportBase b) (transportBase_inv b) v)
-          (transportFields_inv rest r)
-
-  private theorem transportVariants_inv {ρ₁ ρ₂ : String → Type} :
-      ∀ (vs : List (String × List (String × Bool × BaseTy))) (v : SemTy ρ₁ (variantsToRTy vs)),
-        transportVariants (ρ₁ := ρ₂) (ρ₂ := ρ₁) vs (transportVariants vs v) = v
-    | [], () => rfl
-    | [(_, fs)], v => transportFields_inv fs v
-    | (_, fs) :: _ :: _, .inl v => congrArg Sum.inl (transportFields_inv fs v)
-    | (_, _) :: v₂ :: rest, .inr r => congrArg Sum.inr (transportVariants_inv (v₂ :: rest) r)
-end
-
-def liftSemData (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) : SemTy tsEffTypeEnv d.toRTy :=
-  transportOptWith d.opt (transportBase d.base) v
-
-def lowerSemData (d : DataTy) (v : SemTy tsEffTypeEnv d.toRTy) : SemTy (fun _ => Unit) d.toRTy :=
-  transportOptWith d.opt (transportBase d.base) v
-
-theorem lowerSemData_liftSemData (d : DataTy) (v : SemTy (fun _ => Unit) d.toRTy) :
-    lowerSemData d (liftSemData d v) = v :=
-  transportOptWith_inv d.opt (transportBase d.base) (transportBase d.base) (transportBase_inv d.base) v
-
-theorem liftSemData_lowerSemData (d : DataTy) (v : SemTy tsEffTypeEnv d.toRTy) :
-    liftSemData d (lowerSemData d v) = v :=
-  transportOptWith_inv d.opt (transportBase d.base) (transportBase d.base) (transportBase_inv d.base) v
-
-def liftSemParamEnv :
-    (ps : List DataTy) →
-    SemEnv (fun _ => Unit) (ps.map DataTy.toRTy) →
-    SemEnv tsEffTypeEnv (ps.map DataTy.toRTy)
-  | [], () => ()
-  | p :: ps, (v, env) => (liftSemData p v, liftSemParamEnv ps env)
 
 /-! ## 3. Total Computable `encodeDataVal` / `decodeDataVal` + Roundtrip -/
 
@@ -384,110 +352,13 @@ theorem decodeDataVal_encodeDataVal {ρ : String → Type} (d : DataTy) (v : Sem
 
 /-! ## 4. First-Order Erasure Facts (`noEffFirstOrder` ↔ `firstOrderBoxPred`) -/
 
-private theorem strEnumToRTy_noEffFirstOrder (pubTag : Tag → Bool) :
-    ∀ (ls : List String), (strEnumToRTy ls).noEffFirstOrder pubTag = true
-  | [] => rfl
-  | [_] => rfl
-  | _ :: s₂ :: rest => by
-      simp [strEnumToRTy, RTy.noEffFirstOrder, strEnumToRTy_noEffFirstOrder pubTag (s₂ :: rest)]
-
-private theorem strEnumToRTy_firstOrderBoxPred (pubTag : Tag → Bool) :
-    ∀ (ls : List String), (strEnumToRTy ls).firstOrderBoxPred pubTag = true
-  | [] => rfl
-  | [_] => rfl
-  | _ :: s₂ :: rest => by
-      have ih := strEnumToRTy_firstOrderBoxPred pubTag (s₂ :: rest)
-      simp only [RTy.firstOrderBoxPred] at ih ⊢
-      simp [strEnumToRTy, RTy.firstOrderPred, ih]
-
-mutual
-  theorem BaseTy.toRTy_noEffFirstOrder_eq_boxPred (pubTag : Tag → Bool) :
-      ∀ (b : BaseTy), b.toRTy.noEffFirstOrder pubTag = b.toRTy.firstOrderBoxPred pubTag
-    | .str => rfl
-    | .big => rfl
-    | .bool => rfl
-    | .strEnum ls => by
-        simp [BaseTy.toRTy, strEnumToRTy_noEffFirstOrder, strEnumToRTy_firstOrderBoxPred]
-    | .list opt b => by
-        have hb := BaseTy.toRTy_noEffFirstOrder_eq_boxPred pubTag b
-        cases opt <;>
-          simp [BaseTy.toRTy, optRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred, RTy.firstOrderPred] at hb ⊢ <;>
-          exact hb
-    | .record fs => fieldsToRTy_noEffFirstOrder_eq_boxPred pubTag fs
-    | .union _ vs => variantsToRTy_noEffFirstOrder_eq_boxPred pubTag vs
-    | .brand t c => by
-        simp [BaseTy.toRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred, RTy.firstOrderPred,
-          BaseTy.toRTy_noEffFirstOrder_eq_boxPred pubTag c]
-
-  private theorem fieldsToRTy_noEffFirstOrder_eq_boxPred (pubTag : Tag → Bool) :
-      ∀ (fs : List (String × Bool × BaseTy)),
-        (fieldsToRTy fs).noEffFirstOrder pubTag = (fieldsToRTy fs).firstOrderBoxPred pubTag
-    | [] => rfl
-    | (_, opt, b) :: rest => by
-        have hb := BaseTy.toRTy_noEffFirstOrder_eq_boxPred pubTag b
-        have hr := fieldsToRTy_noEffFirstOrder_eq_boxPred pubTag rest
-        cases opt <;>
-          simp [fieldsToRTy, optRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred,
-            RTy.firstOrderPred] at hb hr ⊢ <;>
-          simp [hb, hr]
-
-  private theorem variantsToRTy_noEffFirstOrder_eq_boxPred (pubTag : Tag → Bool) :
-      ∀ (vs : List (String × List (String × Bool × BaseTy))),
-        (variantsToRTy vs).noEffFirstOrder pubTag = (variantsToRTy vs).firstOrderBoxPred pubTag
-    | [] => rfl
-    | [(_, fs)] => fieldsToRTy_noEffFirstOrder_eq_boxPred pubTag fs
-    | (_, fs) :: v₂ :: rest => by
-        have hf := fieldsToRTy_noEffFirstOrder_eq_boxPred pubTag fs
-        have hr := variantsToRTy_noEffFirstOrder_eq_boxPred pubTag (v₂ :: rest)
-        simp [variantsToRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred, RTy.firstOrderPred] at hf hr ⊢
-        simp [hf, hr]
-end
-
 theorem DataTy.toRTy_noEffFirstOrder_eq_boxPred (pubTag : Tag → Bool) (d : DataTy) :
-    d.toRTy.noEffFirstOrder pubTag = d.toRTy.firstOrderBoxPred pubTag := by
-  cases d with
-  | mk opt b =>
-    have hb := BaseTy.toRTy_noEffFirstOrder_eq_boxPred pubTag b
-    cases opt <;>
-      simp [DataTy.toRTy, optRTy, RTy.noEffFirstOrder, RTy.firstOrderBoxPred, RTy.firstOrderPred] at hb ⊢ <;>
-      exact hb
-
-mutual
-  theorem BaseTy.toRTy_noEffFirstOrder_all :
-      ∀ (b : BaseTy), b.toRTy.noEffFirstOrder (fun _ => true) = true
-    | .str => rfl
-    | .big => rfl
-    | .bool => rfl
-    | .strEnum ls => strEnumToRTy_noEffFirstOrder (fun _ => true) ls
-    | .list opt b => by
-        cases opt <;> simp [BaseTy.toRTy, optRTy, RTy.noEffFirstOrder, BaseTy.toRTy_noEffFirstOrder_all b]
-    | .record fs => fieldsToRTy_noEffFirstOrder_all fs
-    | .union _ vs => variantsToRTy_noEffFirstOrder_all vs
-    | .brand _ c => by simp [BaseTy.toRTy, RTy.noEffFirstOrder, BaseTy.toRTy_noEffFirstOrder_all c]
-
-  private theorem fieldsToRTy_noEffFirstOrder_all :
-      ∀ (fs : List (String × Bool × BaseTy)), (fieldsToRTy fs).noEffFirstOrder (fun _ => true) = true
-    | [] => rfl
-    | (_, opt, b) :: rest => by
-        cases opt <;>
-          simp [fieldsToRTy, optRTy, RTy.noEffFirstOrder,
-            BaseTy.toRTy_noEffFirstOrder_all b, fieldsToRTy_noEffFirstOrder_all rest]
-
-  private theorem variantsToRTy_noEffFirstOrder_all :
-      ∀ (vs : List (String × List (String × Bool × BaseTy))),
-        (variantsToRTy vs).noEffFirstOrder (fun _ => true) = true
-    | [] => rfl
-    | [(_, fs)] => fieldsToRTy_noEffFirstOrder_all fs
-    | (_, fs) :: v₂ :: rest => by
-        simp [variantsToRTy, RTy.noEffFirstOrder,
-          fieldsToRTy_noEffFirstOrder_all fs, variantsToRTy_noEffFirstOrder_all (v₂ :: rest)]
-end
+    d.toRTy.noEffFirstOrder pubTag = d.toRTy.firstOrderBoxPred pubTag :=
+  RTy.noEffFirstOrder_eq_firstOrderBoxPred_of_noVar pubTag d.toRTy (DataTy.toRTy_noVar d)
 
 theorem DataTy.toRTy_noEffFirstOrder_all (d : DataTy) :
-    d.toRTy.noEffFirstOrder (fun _ => true) = true := by
-  cases d with
-  | mk opt b =>
-    cases opt <;> simp [DataTy.toRTy, optRTy, RTy.noEffFirstOrder, BaseTy.toRTy_noEffFirstOrder_all b]
+    d.toRTy.noEffFirstOrder (fun _ => true) = true :=
+  RTy.noEffFirstOrder_all_of_firstOrderNoVar d.toRTy (DataTy.toRTy_firstOrderNoVar d)
 
 /-! ## 5. Capabilities, Resources, `EffSlot`, & `EffFnDecl` -/
 
@@ -509,28 +380,28 @@ private def tsValCons (vb vr : TsVal) : TsVal :=
   | _        => .list [vb]
 
 /-- Sequential fail-fast effect traversal over a list, delegating to `Residual.valEffForEach`. -/
-def valEffForEach (dA _dB : DataTy)
+def valEffForEach (dA : DataTy)
     (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
     (xs : List (SemTy tsEffTypeEnv dA.toRTy)) : TsEff :=
   Residual.valEffForEach (TsVal.list []) tsValCons f xs
 
 theorem valEffForEach_usesOnly (allowedCaps allowedRes : List String)
-    (dA dB : DataTy) (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
+    (dA : DataTy) (f : SemTy tsEffTypeEnv dA.toRTy → TsEff)
     (hf : ∀ a, UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (f a))
     (xs : List (SemTy tsEffTypeEnv dA.toRTy)) :
-    UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (SoundTs.valEffForEach dA dB f xs) :=
+    UsesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (SoundTs.valEffForEach dA f xs) :=
   Residual.valEffForEach_usesOnly (· ∈ allowedCaps) (· ∈ allowedRes) (TsVal.list []) tsValCons f hf xs
 
-theorem valEffForEach_congr (dA dB : DataTy)
+theorem valEffForEach_congr (dA : DataTy)
     {f₁ f₂ : SemTy tsEffTypeEnv dA.toRTy → TsEff}
     (hf : ∀ a, f₁ a = f₂ a)
     (xs : List (SemTy tsEffTypeEnv dA.toRTy)) :
-    SoundTs.valEffForEach dA dB f₁ xs = SoundTs.valEffForEach dA dB f₂ xs :=
+    SoundTs.valEffForEach dA f₁ xs = SoundTs.valEffForEach dA f₂ xs :=
   Residual.valEffForEach_congr (TsVal.list []) tsValCons hf xs
 
 theorem valEffForEach_valEffRel
     (isSecretTag : Tag → Prop) (extObs resObs : String → Prop)
-    (dA dB : DataTy)
+    (dA : DataTy)
     {f₁ f₂ : SemTy tsEffTypeEnv dA.toRTy → TsEff}
     (hf : ∀ a₁ a₂,
       Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
@@ -540,7 +411,7 @@ theorem valEffForEach_valEffRel
     (hxs : ListRel (Rel (valEffVarRel (fun _ => Unit) (ValEffRel extObs resObs Eq))
       (NegBoxRelSet isSecretTag) dA.toRTy) xs₁ xs₂) :
     ValEffRel extObs resObs Eq
-      (SoundTs.valEffForEach dA dB f₁ xs₁) (SoundTs.valEffForEach dA dB f₂ xs₂) :=
+      (SoundTs.valEffForEach dA f₁ xs₁) (SoundTs.valEffForEach dA f₂ xs₂) :=
   Residual.valEffForEach_valEffRel extObs resObs _ Eq (TsVal.list []) tsValCons rfl
     (fun _ _ _ _ hv hr => by rw [hv, hr]) hf hxs
 
@@ -549,40 +420,40 @@ inductive EffSlot where
   | fail
   | bind    (d : DataTy)
   | par
-  | forEach (dA dB : DataTy)
+  | forEach (dA : DataTy)
   | cap     (s : CapSpec)
   | res     (s : ResSpec)
   deriving DecidableEq
 
 @[reducible] def EffSlot.toRTy : EffSlot → RTy tsPrimSig
-  | .pure d        => .arr d.toRTy (.tvar "Eff")
-  | .fail          => .arr (.base .str) (.tvar "Eff")
-  | .bind d        => .arr (.tvar "Eff") (.arr (.arr d.toRTy (.tvar "Eff")) (.tvar "Eff"))
-  | .par           => .arr (.tvar "Eff") (.arr (.tvar "Eff") (.tvar "Eff"))
-  | .forEach dA _  => .arr (.list dA.toRTy) (.arr (.arr dA.toRTy (.tvar "Eff")) (.tvar "Eff"))
-  | .cap s         => .arr s.argTy.toRTy (.tvar "Eff")
-  | .res s         => .arr s.argTy.toRTy (.arr (.arr s.handleTy.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .pure d     => .arr d.toRTy (.tvar "Eff")
+  | .fail       => .arr (.base .str) (.tvar "Eff")
+  | .bind d     => .arr (.tvar "Eff") (.arr (.arr d.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .par        => .arr (.tvar "Eff") (.arr (.tvar "Eff") (.tvar "Eff"))
+  | .forEach dA => .arr (.list dA.toRTy) (.arr (.arr dA.toRTy (.tvar "Eff")) (.tvar "Eff"))
+  | .cap s      => .arr s.argTy.toRTy (.tvar "Eff")
+  | .res s      => .arr s.argTy.toRTy (.arr (.arr s.handleTy.toRTy (.tvar "Eff")) (.tvar "Eff"))
 
 /-- Computable denotation of an effect combinator/capability/resource slot into `TsEff`.
     `Eff.par` pairs branch outputs into `{ left, right }` (`fieldsToRTy` canonical pair). -/
 def EffSlot.eval : (s : EffSlot) → SemTy tsEffTypeEnv s.toRTy
-  | .pure d        => fun x => ValEff.pure (encodeDataVal d x)
-  | .fail          => fun msg => ValEff.fail (.str msg)
-  | .bind d        => fun m k => ValEff.bind m (fun v => k (decodeDataVal d v))
-  | .par           => fun e₁ e₂ => ValEff.par e₁ e₂ (fun v₁ v₂ => .pair v₁ (.pair v₂ .unit))
-  | .forEach dA dB => fun xs f => SoundTs.valEffForEach dA dB f xs
-  | .cap s         => fun x => ValEff.perform s.capName (encodeDataVal s.argTy x)
-  | .res s         => fun x use => ValEff.bracket s.resName (encodeDataVal s.argTy x)
-                        (fun h => use (decodeDataVal s.handleTy h))
+  | .pure d     => fun x => ValEff.pure (encodeDataVal d x)
+  | .fail       => fun msg => ValEff.fail (.str msg)
+  | .bind d     => fun m k => ValEff.bind m (fun v => k (decodeDataVal d v))
+  | .par        => fun e₁ e₂ => ValEff.par e₁ e₂ (fun v₁ v₂ => .pair v₁ (.pair v₂ .unit))
+  | .forEach dA => fun xs f => SoundTs.valEffForEach dA f xs
+  | .cap s      => fun x => ValEff.perform s.capName (encodeDataVal s.argTy x)
+  | .res s      => fun x use => ValEff.bracket s.resName (encodeDataVal s.argTy x)
+                     (fun h => use (decodeDataVal s.handleTy h))
 
 def EffSlot.allowedIn (allowedCaps allowedRes : List String) : EffSlot → Prop
-  | .pure _      => True
-  | .fail        => True
-  | .bind _      => True
-  | .par         => True
-  | .forEach _ _ => True
-  | .cap s       => s.capName ∈ allowedCaps
-  | .res s       => s.resName ∈ allowedRes
+  | .pure _    => True
+  | .fail      => True
+  | .bind _    => True
+  | .par       => True
+  | .forEach _ => True
+  | .cap s     => s.capName ∈ allowedCaps
+  | .res s     => s.resName ∈ allowedRes
 
 def evalEffSlots : (slots : List EffSlot) → SemEnv tsEffTypeEnv (slots.map EffSlot.toRTy)
   | []        => ()
@@ -694,7 +565,7 @@ private theorem evalEffSlots_valCapPreserves
       | par =>
           exact valCap_parWith (sig := tsPrimSig) (fun _ => Unit) (· ∈ allowedCaps) (· ∈ allowedRes)
             (fun v₁ v₂ : TsVal => TsVal.pair v₁ (TsVal.pair v₂ TsVal.unit))
-      | forEach dA dB =>
+      | forEach dA =>
           intro xs₁ xs₂ hxs f₁ f₂ hf
           have hListNoEff : (RTy.list dA.toRTy).noEffFirstOrder (fun _ => true) = true := by
             simpa [RTy.noEffFirstOrder] using DataTy.toRTy_noEffFirstOrder_all dA
@@ -710,8 +581,8 @@ private theorem evalEffSlots_valCapPreserves
               (DataTy.toRTy_noEffFirstOrder_all dA) a
             exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a a hRefl)
           exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
-            ⟨SoundTs.valEffForEach_congr dA dB (fun a => (hfPoint a).1) xs₁,
-             SoundTs.valEffForEach_usesOnly allowedCaps allowedRes dA dB f₁ (fun a => (hfPoint a).2) xs₁⟩
+            ⟨SoundTs.valEffForEach_congr dA (fun a => (hfPoint a).1) xs₁,
+             SoundTs.valEffForEach_usesOnly allowedCaps allowedRes dA f₁ (fun a => (hfPoint a).2) xs₁⟩
       | cap spec =>
           exact valCap_perform (fun _ => Unit) (· ∈ allowedCaps) (· ∈ allowedRes)
             spec.capName hs (DataTy.toRTy_noEffFirstOrder_all spec.argTy) (encodeDataVal spec.argTy)
@@ -827,10 +698,10 @@ theorem evalEffSlots_valEffRel
       | par =>
           exact valEffRel_parWith_eq (sig := tsPrimSig) (fun _ => Unit) isSecretTag extObs resObs
             (fun v₁ v₂ : TsVal => TsVal.pair v₁ (TsVal.pair v₂ TsVal.unit))
-      | forEach dA dB =>
+      | forEach dA =>
           intro xs₁ xs₂ hxs f₁ f₂ hf
           exact (valEffVarRel_eff (fun _ => Unit) _ _ _).mpr
-            (SoundTs.valEffForEach_valEffRel isSecretTag extObs resObs dA dB
+            (SoundTs.valEffForEach_valEffRel isSecretTag extObs resObs dA
               (fun a₁ a₂ ha => (valEffVarRel_eff (fun _ => Unit) _ _ _).mp (hf a₁ a₂ ha)) hxs)
       | cap spec =>
           cases hBox : spec.argTy.toRTy.firstOrderBoxPred isOwnedTag with

@@ -467,7 +467,7 @@ mutual
                 let bodyRes ← elabEffStmts false env capScope octx' pf' ctx' effVars itemExp? body sp
                 let extra := loc ++ octx.paramTys.map DataTy.toRTy
                 let dB := bodyRes.retTy.erased
-                let feSlot : EffSlot := .forEach dA dB
+                let feSlot : EffSlot := .forEach dA
                 let allSlots := feSlot :: bodyRes.slots
                 let feVar := mkSlotVar extra effΓ feSlot bodyRes.slots Γ_mod
                 let listLift := liftPureTermToEff extra effΓ allSlots listTerm

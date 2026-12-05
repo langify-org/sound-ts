@@ -1431,159 +1431,11 @@ def SelectiveUpstreamContractsHold (p : VerifiedProject)
     (p.dag.impl j).contracts.selectiveExportContractsHold (trusted j)
       (p.resolvePredEnv j) (p.evalDepEnv j) (p.eval j)
 
-private theorem buildSemEnv_isSome_of_same_types :
-    ∀ (impTys : List (RTy tsPrimSig))
-      (xs ys : List (Option (EvalExport (sig := tsPrimSig) (fun _ => Unit)))),
-      xs.map (Option.map Sigma.fst) = ys.map (Option.map Sigma.fst) →
-      (∃ env, buildSemEnv (ρ := fun _ => Unit) impTys xs = some env) →
-      ∃ env, buildSemEnv (ρ := fun _ => Unit) impTys ys = some env
-  | [], [], [], _, _ => ⟨(), rfl⟩
-  | [], [], _ :: _, hEq, _ | [], _ :: _, [], hEq, _ => by cases hEq
-  | [], _ :: _, _ :: _, _, ⟨_, h⟩ => by cases h
-  | _ :: _, [], _, _, ⟨_, h⟩ => by cases h
-  | _ :: _, _ :: _, [], hEq, _ => by cases hEq
-  | τ :: tys, ox :: xs, oy :: ys, hEq, ⟨env, hX⟩ => by
-      simp only [List.map_cons, List.cons.injEq] at hEq
-      rcases hEq with ⟨hHead, hTail⟩
-      cases ox with
-      | none => cases hX
-      | some ex =>
-        cases oy with
-        | none => simp at hHead
-        | some ey =>
-          rcases ex with ⟨τx, vx⟩
-          rcases ey with ⟨τy, vy⟩
-          simp only [Option.map_some, Option.some.injEq] at hHead
-          subst hHead
-          dsimp [buildSemEnv] at hX ⊢
-          by_cases hty : τx = τ
-          · subst hty
-            simp only [↓reduceDIte] at hX ⊢
-            cases hRestX : buildSemEnv (ρ := fun _ => Unit) tys xs with
-            | none => simp [hRestX] at hX
-            | some envRest =>
-              rcases buildSemEnv_isSome_of_same_types tys xs ys hTail ⟨envRest, hRestX⟩ with ⟨envY, hRestY⟩
-              exact ⟨(vy, envY), by simp [hRestY]⟩
-          · simp [hty] at hX
-
-private theorem buildSemEnv_isSome_any (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
-    (i : Fin p.numMods) :
-    ∃ env : SemEnv (fun _ => Unit) (p.dag.impl i).impTys,
-      buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
-      some env := by
-  have hReal : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) =
-      some (p.evalDepEnv i) := by
-    have hMap : (p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
-        (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
-      apply List.map_congr_left
-      intro j _
-      exact p.evalDAG_eq_eval j
-    rw [← hMap]
-    exact p.buildSemEnv_eq_evalDepEnv i
-  apply buildSemEnv_isSome_of_same_types (p.dag.impl i).impTys _ _ _ ⟨p.evalDepEnv i, hReal⟩
-  simp [List.map_map]
-
-/-- Computable dependency environment of module `i` under an arbitrary family of module export values. -/
-def depEnvOf (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
-    (i : Fin p.numMods) : SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
-  match h : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) with
-  | some env => env
-  | none =>
-      False.elim (by
-        rcases buildSemEnv_isSome_any p modVal i with ⟨_, hs⟩
-        rw [hs] at h; cases h)
-
-private theorem buildSemEnv_eq_depEnvOf (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
-    (i : Fin p.numMods) :
-    buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
-    some (depEnvOf p modVal i) := by
-  dsimp only [depEnvOf]
-  split
-  · rename_i env h; exact h
-  · rename_i h
-    rcases buildSemEnv_isSome_any p modVal i with ⟨_, hs⟩
-    rw [hs] at h; cases h
-
-theorem depEnvOf_eval (p : VerifiedProject) (i : Fin p.numMods) :
-    depEnvOf p p.eval i = p.evalDepEnv i := by
-  have h1 := buildSemEnv_eq_depEnvOf p p.eval i
-  have h2 := p.buildSemEnv_eq_evalDepEnv i
-  have hMap : (p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
-      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
-    apply List.map_congr_left
-    intro j _
-    exact p.evalDAG_eq_eval j
-  rw [hMap] at h2
-  exact Option.some.inj (h1.symm.trans h2)
-
-/-- Predicate environment resolver under an arbitrary family of module export values. -/
-def resolvePredEnvOf (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
-    (selfIdx : Fin p.numMods) : PredEnvResolver :=
-  fun modIdx? impTys =>
-    match modIdx? with
-    | none =>
-        if hImp : (p.dag.impl selfIdx).impTys = impTys then
-          some (hImp ▸ depEnvOf p modVal selfIdx)
-        else none
-    | some k =>
-        if hLt : k < p.numMods then
-          let predIdx : Fin p.numMods := ⟨k, hLt⟩
-          if hImp : (p.dag.impl predIdx).impTys = impTys then
-            some (hImp ▸ depEnvOf p modVal predIdx)
-          else none
-        else none
-
-theorem resolvePredEnvOf_eval (p : VerifiedProject) (selfIdx : Fin p.numMods) :
-    resolvePredEnvOf p p.eval selfIdx = p.resolvePredEnv selfIdx := by
-  funext modIdx? impTys
-  cases modIdx? with
-  | none =>
-    simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf,
-      depEnvOf_eval]
-  | some k =>
-    by_cases hLt : k < p.numMods
-    · simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf,
-        hLt, depEnvOf_eval]
-    · simp [resolvePredEnvOf, VerifiedProject.resolvePredEnv, VerifiedProject.resolvePredEnvWithSelf, hLt]
-
-/-- Callee dependency environment resolver under an arbitrary family of module export values. -/
-def resolveCalleeDepEnvOf (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
-    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
-    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
-  let targetIdx? : Option (Fin p.numMods) :=
-    match cobl.calleeDepIdx? with
-    | none   => some i
-    | some k => if hLt : k < p.numMods then some ⟨k, hLt⟩ else none
-  match targetIdx? with
-  | none => none
-  | some calleeIdx =>
-      if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
-        some (hImp ▸ depEnvOf p modVal calleeIdx)
-      else none
-
-theorem resolveCalleeDepEnvOf_eval (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
-    resolveCalleeDepEnvOf p p.eval i cobl = p.resolveCalleeDepEnv? i cobl := by
-  dsimp [resolveCalleeDepEnvOf, VerifiedProject.resolveCalleeDepEnv?]
-  cases cobl.calleeDepIdx? with
-  | none => simp [depEnvOf_eval]
-  | some k =>
-    by_cases hLt : k < p.numMods <;> simp [hLt, depEnvOf_eval]
-
 /-- Selective component-wise conformance of a module's export record `val` against `realVal`
     (from its implementation body) and `contracts`:
     - exports with `allowCut name = true` and a cuttable (`!ec.ens.isLitTrue`, list-free) contract
       must satisfy `ec.satisfiedAt`;
-    - ALL other exports — including untrusted (`allowCut name = false`) `[T]` / `[E]` / refuted
+    - ALL other exports — including untrusted (`allowCut name = false`) `[T]` / `[S]` / refuted
       exports, uncontracted exports, and value exports — are constrained solely by equality
       `v = rv` with `realVal` (ZERO contract assumption required!). -/
 def SelectiveExportsConform {pol : BoundaryPolicy} {m : Mod} {impTys : List (RTy tsPrimSig)}
@@ -1613,28 +1465,28 @@ structure SelectiveModularProjectEnv (p : VerifiedProject)
   modVal   : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports)
   hConform : ∀ (j : Fin p.numMods), j.val < k →
     SelectiveExportsConform (p.dag.impl j).contracts.exportContracts (trusted j)
-      (resolvePredEnvOf p modVal j) (depEnvOf p modVal j) []
+      (p.resolvePredEnvOf modVal j) (p.depEnvOf modVal j) []
       (p.dag.impl j).surface.exports
       (modVal j)
-      (denote (ρ := fun _ => Unit) (p.dag.impl j).base.body (depEnvOf p modVal j))
+      (denote (ρ := fun _ => Unit) (p.dag.impl j).base.body (p.depEnvOf modVal j))
 
 def SelectiveModularProjectEnv.depEnv {p : VerifiedProject}
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
     (M : SelectiveModularProjectEnv p trusted k) (i : Fin p.numMods) :
     SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
-  depEnvOf p M.modVal i
+  p.depEnvOf M.modVal i
 
 def SelectiveModularProjectEnv.resolvePredEnv {p : VerifiedProject}
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
     (M : SelectiveModularProjectEnv p trusted k) (selfIdx : Fin p.numMods) : PredEnvResolver :=
-  resolvePredEnvOf p M.modVal selfIdx
+  p.resolvePredEnvOf M.modVal selfIdx
 
 def SelectiveModularProjectEnv.resolveCalleeDepEnv? {p : VerifiedProject}
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
     (M : SelectiveModularProjectEnv p trusted k)
     (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
-  resolveCalleeDepEnvOf p M.modVal i cobl
+  p.resolveCalleeDepEnvOf M.modVal i cobl
 
 def SelectiveModularProjectEnv.callOblHolds {p : VerifiedProject}
     {trusted : (j : Fin p.numMods) → String → Bool} {k : Nat}
@@ -1709,7 +1561,7 @@ def SelectiveModularProjectEnv.ofReal (p : VerifiedProject)
     SelectiveModularProjectEnv p trusted k where
   modVal := p.eval
   hConform := fun j hj => by
-    rw [depEnvOf_eval, resolvePredEnvOf_eval, ← p.eval_eq_denote_evalDepEnv j]
+    rw [← p.eval_eq_denote_evalDepEnv j]
     exact selectiveExportsConform_of_selectiveContracts
       (p.dag.impl j).contracts.exportContracts (trusted j) (p.resolvePredEnv j) (p.evalDepEnv j)
       [] (p.dag.impl j).surface.exports (p.eval j)
@@ -1863,12 +1715,12 @@ private theorem depSymEnv_sound_of_bound (p : VerifiedProject)
     (i : Fin p.numMods) (hi : i.val ≤ bound)
     (senv : SymEnv tsSymPrimSig (fun _ => Unit) (p.dag.impl i).impTys)
     (hDep : tbl.depSymEnv i = some senv) :
-    SymEnv.Rel tbl.nextId env senv (depEnvOf p modVal i) := by
+    SymEnv.Rel tbl.nextId env senv (p.depEnvOf modVal i) := by
   have hDepsLt : ∀ d ∈ p.dag.deps i, d.val < bound := fun d hd =>
     Nat.lt_of_lt_of_le (p.dag.acyclic i d hd) hi
   rcases buildDepSymEnvFromExports_sound_mod p modVal tbl.exports tbl.nextId env bound hExp
     (p.dag.deps i) (p.dag.impl i).impTys senv hDepsLt hDep with ⟨depEnv, hBuild, hRel⟩
-  have hEq := Option.some.inj (hBuild.symm.trans (buildSemEnv_eq_depEnvOf p modVal i))
+  have hEq := Option.some.inj (hBuild.symm.trans (p.buildSemEnv_eq_depEnvOf modVal i))
   subst hEq
   exact hRel
 
@@ -1884,7 +1736,7 @@ private theorem resolveSymPredEnv_sound_of_bound (p : VerifiedProject)
     (modIdx? : Option Nat) (impTys : List (RTy tsPrimSig))
     (senv : SymEnv tsSymPrimSig (fun _ => Unit) impTys)
     (hRes : resolveSymPredEnv tbl selfIdx modIdx? impTys = some senv) :
-    ∃ depEnv, resolvePredEnvOf p modVal selfIdx modIdx? impTys = some depEnv ∧
+    ∃ depEnv, p.resolvePredEnvOf modVal selfIdx modIdx? impTys = some depEnv ∧
       SymEnv.Rel tbl.nextId env senv depEnv := by
   dsimp [resolveSymPredEnv] at hRes
   cases modIdx? with
@@ -1897,7 +1749,7 @@ private theorem resolveSymPredEnv_sound_of_bound (p : VerifiedProject)
       | some s0 =>
         simp only [hd, Option.map_some, Option.some.injEq] at hRes
         subst hRes
-        exact ⟨depEnvOf p modVal selfIdx, by simp [resolvePredEnvOf],
+        exact ⟨p.depEnvOf modVal selfIdx, by simp [VerifiedProject.resolvePredEnvOfWithSelf],
           depSymEnv_sound_of_bound p modVal tbl env bound hExp selfIdx hSelf s0 hd⟩
     · simp [hImp] at hRes
   | some k =>
@@ -1913,7 +1765,7 @@ private theorem resolveSymPredEnv_sound_of_bound (p : VerifiedProject)
         | some s0 =>
           simp only [hd, Option.map_some, Option.some.injEq] at hRes
           subst hRes
-          exact ⟨depEnvOf p modVal ⟨k, hLtMod⟩, by simp [resolvePredEnvOf, hLtMod],
+          exact ⟨p.depEnvOf modVal ⟨k, hLtMod⟩, by simp [VerifiedProject.resolvePredEnvOfWithSelf, hLtMod],
             depSymEnv_sound_of_bound p modVal tbl env bound hExp ⟨k, hLtMod⟩ hkLe s0 hd⟩
       · simp [hImp] at hRes
     · simp [hLt] at hRes
@@ -1930,7 +1782,7 @@ private theorem resolveSymCalleeDepEnv_sound_of_bound (p : VerifiedProject)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (calleeSym : SymEnv tsSymPrimSig (fun _ => Unit) cobl.calleeImpTys)
     (hRes : resolveSymCalleeDepEnv tbl i cobl = some calleeSym) :
-    ∃ calleeDepEnv, resolveCalleeDepEnvOf p modVal i cobl = some calleeDepEnv ∧
+    ∃ calleeDepEnv, p.resolveCalleeDepEnvOf modVal i cobl = some calleeDepEnv ∧
       SymEnv.Rel tbl.nextId env calleeSym calleeDepEnv := by
   dsimp [resolveSymCalleeDepEnv] at hRes
   cases hIdx : cobl.calleeDepIdx? with
@@ -1943,8 +1795,8 @@ private theorem resolveSymCalleeDepEnv_sound_of_bound (p : VerifiedProject)
       | some s0 =>
         simp only [hd, Option.map_some, Option.some.injEq] at hRes
         subst hRes
-        exact ⟨hImp ▸ depEnvOf p modVal i,
-          by simp [resolveCalleeDepEnvOf, hIdx, hImp],
+        exact ⟨hImp ▸ p.depEnvOf modVal i,
+          by simp [VerifiedProject.resolveCalleeDepEnvOf, hIdx, hImp],
           castSymEnv_rel_eq hImp (depSymEnv_sound_of_bound p modVal tbl env bound hExp i hi s0 hd)⟩
     · simp [hImp] at hRes
   | some k =>
@@ -1960,8 +1812,8 @@ private theorem resolveSymCalleeDepEnv_sound_of_bound (p : VerifiedProject)
         | some s0 =>
           simp only [hd, Option.map_some, Option.some.injEq] at hRes
           subst hRes
-          exact ⟨hImp ▸ depEnvOf p modVal ⟨k, hLtMod⟩,
-            by simp [resolveCalleeDepEnvOf, hIdx, hLtMod, hImp],
+          exact ⟨hImp ▸ p.depEnvOf modVal ⟨k, hLtMod⟩,
+            by simp [VerifiedProject.resolveCalleeDepEnvOf, hIdx, hLtMod, hImp],
             castSymEnv_rel_eq hImp (depSymEnv_sound_of_bound p modVal tbl env bound hExp ⟨k, hLtMod⟩ hkLe s0 hd)⟩
       · simp [hImp] at hRes
     · simp [hLt] at hRes
@@ -2238,8 +2090,7 @@ theorem arithDischargeEnsuresPrefix_selective_sound (p : VerifiedProject)
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) := by
   have hGen := arithDischargeEnsuresPrefix_selective_general p trusted i
     (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) mobl maxBranches h
-  simpa [SelectiveModularProjectEnv.ofReal, SelectiveModularProjectEnv.depEnv,
-    SelectiveModularProjectEnv.resolvePredEnv, depEnvOf_eval, resolvePredEnvOf_eval] using hGen
+  exact hGen
 
 /-- Vacuity-guarded certified modular `ensures` discharger: executes symbolic discharge ONCE and
     invokes the lazy reachability proposer `findReachWitness ()` ONLY when symbolic discharge
@@ -2522,10 +2373,7 @@ theorem arithDischargeCallPrefix_selective_sound (p : VerifiedProject)
     p.callOblHolds i cobl := by
   have hGen := arithDischargeCallPrefix_selective_general p trusted i
     (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) cobl maxBranches h
-  simpa [SelectiveModularProjectEnv.callOblHolds, SelectiveModularProjectEnv.ofReal,
-    SelectiveModularProjectEnv.depEnv, SelectiveModularProjectEnv.resolvePredEnv,
-    SelectiveModularProjectEnv.resolveCalleeDepEnv?, VerifiedProject.callOblHolds,
-    depEnvOf_eval, resolvePredEnvOf_eval, resolveCalleeDepEnvOf_eval] using hGen
+  exact hGen
 
 private theorem arithSelectivePrefix_aux (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool)

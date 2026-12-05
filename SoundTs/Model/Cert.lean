@@ -35,48 +35,68 @@ namespace SoundTs
 
 open Residual
 
-/-! ## 1. Computable Total DAG Evaluation -/
+/-! ## 1. Computable Total DAG Evaluation (`evalMod` parameterized by `ρ`) -/
 
-/-- Total, computable evaluation of module `root` in a `VerifiedProject`, guaranteed to succeed
-    with exact export type `exportsToRTy (p.dag.impl root).surface.exports` via `evalDAG_of_dagSig`. -/
-def VerifiedProject.eval (p : VerifiedProject) (root : Fin p.numMods) :
-    SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports) :=
-  match h : evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root with
+/-- Total, computable evaluation of module `root` in a `VerifiedProject` under an arbitrary
+    type-variable environment `ρ`, guaranteed to succeed with exact export type
+    `exportsToRTy (p.dag.impl root).surface.exports` via `evalDAG_of_dagSig`. -/
+def VerifiedProject.evalMod (p : VerifiedProject) (ρ : String → Type) (root : Fin p.numMods) :
+    SemTy ρ (exportsToRTy (p.dag.impl root).surface.exports) :=
+  match h : evalDAG (ρ := ρ) (p.dag.mapImpl (·.base)) root with
   | some ⟨τ, val⟩ =>
       have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
-        rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+        rcases evalDAG_of_dagSig (ρ := ρ) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
           with ⟨_, hev⟩
         exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
       hEq ▸ val
   | none =>
       False.elim (by
-        rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+        rcases evalDAG_of_dagSig (ρ := ρ) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
           with ⟨_, hev⟩
         rw [hev] at h; cases h)
 
-theorem VerifiedProject.evalDAG_eq_eval (p : VerifiedProject) (root : Fin p.numMods) :
-    evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
-      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.eval root⟩ := by
-  dsimp only [VerifiedProject.eval]
+theorem VerifiedProject.evalDAG_eq_evalMod (p : VerifiedProject) (ρ : String → Type)
+    (root : Fin p.numMods) :
+    evalDAG (ρ := ρ) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.evalMod ρ root⟩ := by
+  dsimp only [VerifiedProject.evalMod]
   split
   · rename_i τ val h
     have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
-      rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+      rcases evalDAG_of_dagSig (ρ := ρ) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
         with ⟨_, hev⟩
       exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
     cases hEq
     exact h
   · rename_i h
-    rcases evalDAG_of_dagSig (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
+    rcases evalDAG_of_dagSig (ρ := ρ) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
       with ⟨_, hev⟩
     rw [hev] at h; cases h
+
+private theorem evalDAG_val_eq_evalMod {p : VerifiedProject} {ρ : String → Type}
+    {root : Fin p.numMods}
+    {v : SemTy ρ (exportsToRTy (p.dag.impl root).surface.exports)}
+    (hev : evalDAG (ρ := ρ) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, v⟩) :
+    v = p.evalMod ρ root :=
+  eq_of_heq (Sigma.mk.inj (Option.some.inj (hev.symm.trans (p.evalDAG_eq_evalMod ρ root)))).2
+
+/-- Concrete unit-environment DAG evaluation (`ρ = fun _ => Unit`). -/
+abbrev VerifiedProject.eval (p : VerifiedProject) (root : Fin p.numMods) :
+    SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports) :=
+  p.evalMod (fun _ => Unit) root
+
+theorem VerifiedProject.evalDAG_eq_eval (p : VerifiedProject) (root : Fin p.numMods) :
+    evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.eval root⟩ :=
+  p.evalDAG_eq_evalMod (fun _ => Unit) root
 
 private theorem evalDAG_val_eq_eval {p : VerifiedProject} {root : Fin p.numMods}
     {v : SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl root).surface.exports)}
     (hev : evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)) root =
       some ⟨exportsToRTy (p.dag.impl root).surface.exports, v⟩) :
     v = p.eval root :=
-  eq_of_heq (Sigma.mk.inj (Option.some.inj (hev.symm.trans (p.evalDAG_eq_eval root)))).2
+  evalDAG_val_eq_evalMod hev
 
 /-! ## 2. Tag Classification & Non-Owner Zero Wrap Gates -/
 
@@ -135,44 +155,50 @@ theorem verifiedProject_non_owner_zero_wrap_gates (p : VerifiedProject) (i : Fin
 /-! ## 3. Generic Per-Export Projection & Multi-Argument Relational Lifting -/
 
 /-- Apply a curried semantic function of type `paramsToRTy ps ret` to a right-nested argument tuple
-    of type `SemTy (fun _ => Unit) (paramsTupleRTy ps)`. -/
-def applyArgs {ret : RTy tsPrimSig} :
-    (ps : List DataTy) → SemTy (fun _ => Unit) (paramsToRTy ps ret) →
-    SemTy (fun _ => Unit) (paramsTupleRTy ps) → SemTy (fun _ => Unit) ret
+    of type `SemTy ρ (paramsTupleRTy ps)`. -/
+def applyArgs {ρ : String → Type} {ret : RTy tsPrimSig} :
+    (ps : List DataTy) → SemTy ρ (paramsToRTy ps ret) →
+    SemTy ρ (paramsTupleRTy ps) → SemTy ρ ret
   | [],      v, ()      => v
   | _ :: ps, f, (a, rs) => applyArgs ps (f a) rs
 
-theorem projectExportSem_of_find? (target : String) :
-    ∀ (es : List (String × ExportSig)) (recVal : SemTy (fun _ => Unit) (exportsToRTy es))
-      (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
+theorem projectExportSem_of_find? {ρ₁ ρ₂ : String → Type} (target : String) :
+    ∀ (es : List (String × ExportSig))
+      (recVal₁ : SemTy ρ₁ (exportsToRTy es)) (recVal₂ : SemTy ρ₂ (exportsToRTy es))
+      (Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop)
+      (Rbox : BoxRel (sig := tsPrimSig) ρ₁ ρ₂)
       (s : ExportSig),
       es.find? (fun e => e.1 == target) = some (target, s) →
-      Rel (fun _ x y => x = y) Rbox (exportsToRTy es) recVal recVal →
-      ∃ v : SemTy (fun _ => Unit) s.toRTy,
-        projectExportSem target es recVal = some ⟨s, v⟩ ∧
-        Rel (fun _ x y => x = y) Rbox s.toRTy v v
-  | [], _, _, _, hFind, _ => by cases hFind
-  | (k, s') :: rest, (v', r), Rbox, s, hFind, hRel => by
+      Rel Rvar Rbox (exportsToRTy es) recVal₁ recVal₂ →
+      ∃ (v₁ : SemTy ρ₁ s.toRTy) (v₂ : SemTy ρ₂ s.toRTy),
+        projectExportSem target es recVal₁ = some ⟨s, v₁⟩ ∧
+        projectExportSem target es recVal₂ = some ⟨s, v₂⟩ ∧
+        Rel Rvar Rbox s.toRTy v₁ v₂
+  | [], _, _, _, _, _, hFind, _ => by cases hFind
+  | (k, s') :: rest, (v₁', r₁), (v₂', r₂), Rvar, Rbox, s, hFind, hRel => by
       dsimp only [List.find?] at hFind
       dsimp only [projectExportSem]
       cases hk : (k == target)
       · rw [hk] at hFind
-        rw [ite_eq_right (by decide)]
-        exact projectExportSem_of_find? target rest r Rbox s hFind hRel.2
+        rw [ite_eq_right (by decide), ite_eq_right (by decide)]
+        exact projectExportSem_of_find? target rest r₁ r₂ Rvar Rbox s hFind hRel.2
       · rw [hk] at hFind
         have hEq := Option.some.inj hFind
         have hs : s' = s := (Prod.mk.inj hEq).2
         subst hs
-        rw [ite_eq_left rfl]
-        exact ⟨v', rfl, hRel.1⟩
+        rw [ite_eq_left rfl, ite_eq_left rfl]
+        exact ⟨v₁', v₂', rfl, rfl, hRel.1⟩
 
-theorem applyArgs_rel (Rbox : BoxRel (sig := tsPrimSig) (fun _ => Unit) (fun _ => Unit))
+theorem applyArgs_rel {ρ₁ ρ₂ : String → Type}
+    {Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop}
+    (Rbox : BoxRel (sig := tsPrimSig) ρ₁ ρ₂)
     {ret : RTy tsPrimSig} :
-    ∀ (ps : List DataTy) {f₁ f₂ : SemTy (fun _ => Unit) (paramsToRTy ps ret)},
-      Rel (fun _ x y => x = y) Rbox (paramsToRTy ps ret) f₁ f₂ →
-      ∀ {args₁ args₂ : SemTy (fun _ => Unit) (paramsTupleRTy ps)},
-        Rel (fun _ x y => x = y) Rbox (paramsTupleRTy ps) args₁ args₂ →
-        Rel (fun _ x y => x = y) Rbox ret (applyArgs ps f₁ args₁) (applyArgs ps f₂ args₂)
+    ∀ (ps : List DataTy)
+      {f₁ : SemTy ρ₁ (paramsToRTy ps ret)} {f₂ : SemTy ρ₂ (paramsToRTy ps ret)},
+      Rel Rvar Rbox (paramsToRTy ps ret) f₁ f₂ →
+      ∀ {args₁ : SemTy ρ₁ (paramsTupleRTy ps)} {args₂ : SemTy ρ₂ (paramsTupleRTy ps)},
+        Rel Rvar Rbox (paramsTupleRTy ps) args₁ args₂ →
+        Rel Rvar Rbox ret (applyArgs ps f₁ args₁) (applyArgs ps f₂ args₂)
   | [],      _, _, hRel, (),      (),      _     => hRel
   | _ :: ps, _, _, hRel, (a₁, _), (a₂, _), hArgs => applyArgs_rel Rbox ps (hRel a₁ a₂ hArgs.1) hArgs.2
 
@@ -194,8 +220,11 @@ theorem verifiedProject_export_fn_rel (p : VerifiedProject) (root : Fin p.numMod
         Rel (fun _ x y => x = y) Rbox (paramsTupleRTy sig.params) args₁ args₂ →
         Rel (fun _ x y => x = y) Rbox sig.ret.toRTy
           (applyArgs sig.params f args₁) (applyArgs sig.params f args₂) := by
-  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports (p.eval root)
-      Rbox (.fn sig) hExport hModRel with ⟨f, hProj, hfRel⟩
+  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports
+      (p.eval root) (p.eval root) (fun _ x y => x = y) Rbox (.fn sig) hExport hModRel
+    with ⟨f, f₂, hProj, hProj₂, hfRel⟩
+  have hfEq : f₂ = f := eq_of_heq (Sigma.mk.inj (Option.some.inj (hProj₂.symm.trans hProj))).2
+  subst f₂
   exact ⟨f, hProj, fun _ _ hArgs => applyArgs_rel Rbox sig.params hfRel hArgs⟩
 
 /-! ## 4. Unconditional `Secret` `(none, none)` Non-Interference -/
@@ -349,57 +378,129 @@ theorem verifiedProject_opaque_non_owner_rep_independence (p : VerifiedProject)
     (projectPol_elim_opaque_owner p.brands hFind hOpaque)
     hNotOwner (fun _ x y => x = y) R_ADT (p.dag.impl i).base.body
 
-/-! ## 6. Linked Dependency Environments, Contract Certificates & Graded Trust Non-Laundering -/
+/-! ## 6. Linked Dependency Environments (`depEnvOf` / `evalDepEnv`), Contract Certificates & Graded Trust Non-Laundering -/
 
-private theorem buildSemEnv_isSome_of_wellLinked (p : VerifiedProject) (i : Fin p.numMods) :
-    ∃ env : SemEnv (fun _ => Unit) (p.dag.impl i).impTys,
-      buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) =
+private theorem buildSemEnv_isSome_of_same_types {ρ : String → Type} :
+    ∀ (impTys : List (RTy tsPrimSig))
+      (xs ys : List (Option (EvalExport (sig := tsPrimSig) ρ))),
+      xs.map (Option.map Sigma.fst) = ys.map (Option.map Sigma.fst) →
+      (∃ env, buildSemEnv (ρ := ρ) impTys xs = some env) →
+      ∃ env, buildSemEnv (ρ := ρ) impTys ys = some env
+  | [], [], [], _, _ => ⟨(), rfl⟩
+  | [], [], _ :: _, hEq, _ | [], _ :: _, [], hEq, _ => by cases hEq
+  | [], _ :: _, _ :: _, _, ⟨_, h⟩ => by cases h
+  | _ :: _, [], _, _, ⟨_, h⟩ => by cases h
+  | _ :: _, _ :: _, [], hEq, _ => by cases hEq
+  | τ :: tys, ox :: xs, oy :: ys, hEq, ⟨env, hX⟩ => by
+      simp only [List.map_cons, List.cons.injEq] at hEq
+      rcases hEq with ⟨hHead, hTail⟩
+      cases ox with
+      | none => cases hX
+      | some ex =>
+        cases oy with
+        | none => simp at hHead
+        | some ey =>
+          rcases ex with ⟨τx, vx⟩
+          rcases ey with ⟨τy, vy⟩
+          simp only [Option.map_some, Option.some.injEq] at hHead
+          subst hHead
+          dsimp [buildSemEnv] at hX ⊢
+          by_cases hty : τx = τ
+          · subst hty
+            simp only [↓reduceDIte] at hX ⊢
+            cases hRestX : buildSemEnv (ρ := ρ) tys xs with
+            | none => simp [hRestX] at hX
+            | some envRest =>
+              rcases buildSemEnv_isSome_of_same_types tys xs ys hTail ⟨envRest, hRestX⟩ with ⟨envY, hRestY⟩
+              exact ⟨(vy, envY), by simp [hRestY]⟩
+          · simp [hty] at hX
+
+private theorem buildSemEnv_isSome_of_wellLinked {ρ : String → Type} (p : VerifiedProject)
+    (i : Fin p.numMods) :
+    ∃ env : SemEnv ρ (p.dag.impl i).impTys,
+      buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ j⟩)) =
       some env := by
-  have hev := p.evalDAG_eq_eval i
+  have hev := p.evalDAG_eq_evalMod ρ i
   rw [evalDAG_eq] at hev
   have hMap : ((p.dag.mapImpl (·.base)).deps i).map
-      (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
-      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
+      (evalDAG (ρ := ρ) (p.dag.mapImpl (·.base))) =
+      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ j⟩) := by
     apply List.map_congr_left
     intro j _
-    exact p.evalDAG_eq_eval j
+    exact p.evalDAG_eq_evalMod ρ j
   rw [hMap] at hev
-  cases hB : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) with
+  cases hB : buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ j⟩)) with
   | none =>
-      change Option.map _ (buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys _) = _ at hev
+      change Option.map _ (buildSemEnv (ρ := ρ) (p.dag.impl i).impTys _) = _ at hev
       rw [hB] at hev; cases hev
   | some env => exact ⟨env, rfl⟩
 
-/-- Total, computable evaluation of module `i`'s linked dependency environment `SemEnv`,
-    evaluating upstream dependencies via `p.eval` and guaranteed to succeed by `p.hWellLinked i`. -/
-def VerifiedProject.evalDepEnv (p : VerifiedProject) (i : Fin p.numMods) :
-    SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
-  match h : buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) with
+private theorem buildSemEnv_isSome_any {ρ : String → Type} (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy ρ (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) :
+    ∃ env : SemEnv ρ (p.dag.impl i).impTys,
+      buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
+      some env :=
+  buildSemEnv_isSome_of_same_types (p.dag.impl i).impTys _ _ (by simp [List.map_map])
+    (buildSemEnv_isSome_of_wellLinked (ρ := ρ) p i)
+
+/-- Total computable dependency environment of module `i` under an arbitrary family of module
+    export values `modVal` in any type-variable environment `ρ`. -/
+def VerifiedProject.depEnvOf {ρ : String → Type} (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy ρ (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) : SemEnv ρ (p.dag.impl i).impTys :=
+  match h : buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) with
   | some env => env
   | none =>
       False.elim (by
-        rcases buildSemEnv_isSome_of_wellLinked p i with ⟨_, hSome⟩
+        rcases buildSemEnv_isSome_any p modVal i with ⟨_, hSome⟩
         rw [hSome] at h; cases h)
+
+theorem VerifiedProject.buildSemEnv_eq_depEnvOf {ρ : String → Type} (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy ρ (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) :
+    buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, modVal j⟩)) =
+    some (p.depEnvOf modVal i) := by
+  dsimp only [VerifiedProject.depEnvOf]
+  split
+  · rename_i env h; exact h
+  · rename_i h
+    rcases buildSemEnv_isSome_any p modVal i with ⟨_, hSome⟩
+    rw [hSome] at h; cases h
+
+/-- Total computable linked dependency environment of module `i` under `p.evalMod ρ`. -/
+abbrev VerifiedProject.evalDepEnvMod (p : VerifiedProject) (ρ : String → Type) (i : Fin p.numMods) :
+    SemEnv ρ (p.dag.impl i).impTys :=
+  p.depEnvOf (p.evalMod ρ) i
+
+/-- Total computable linked dependency environment of module `i` under `p.eval` (`ρ = Unit`). -/
+abbrev VerifiedProject.evalDepEnv (p : VerifiedProject) (i : Fin p.numMods) :
+    SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
+  p.evalDepEnvMod (fun _ => Unit) i
+
+theorem VerifiedProject.buildSemEnv_eq_evalDepEnvMod (p : VerifiedProject) (ρ : String → Type)
+    (i : Fin p.numMods) :
+    buildSemEnv (ρ := ρ) (p.dag.impl i).impTys
+      ((p.dag.deps i).map (evalDAG (ρ := ρ) (p.dag.mapImpl (·.base)))) =
+    some (p.evalDepEnvMod ρ i) := by
+  have hMap : (p.dag.deps i).map (evalDAG (ρ := ρ) (p.dag.mapImpl (·.base))) =
+      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ j⟩) := by
+    apply List.map_congr_left
+    intro j _
+    exact p.evalDAG_eq_evalMod ρ j
+  rw [hMap]
+  exact p.buildSemEnv_eq_depEnvOf (p.evalMod ρ) i
 
 theorem VerifiedProject.buildSemEnv_eq_evalDepEnv (p : VerifiedProject) (i : Fin p.numMods) :
     buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
       ((p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base)))) =
-    some (p.evalDepEnv i) := by
-  have hMap : (p.dag.deps i).map (evalDAG (ρ := fun _ => Unit) (p.dag.mapImpl (·.base))) =
-      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩) := by
-    apply List.map_congr_left
-    intro j _
-    exact p.evalDAG_eq_eval j
-  rw [hMap]
-  dsimp only [VerifiedProject.evalDepEnv]
-  split
-  · rename_i env h; exact h
-  · rename_i h
-    rcases buildSemEnv_isSome_of_wellLinked p i with ⟨_, hSome⟩
-    rw [hSome] at h; cases h
+    some (p.evalDepEnv i) :=
+  p.buildSemEnv_eq_evalDepEnvMod (fun _ => Unit) i
 
 /-- Evaluation of module `i` equals denoting its body under its linked dependency environment. -/
 theorem VerifiedProject.eval_eq_denote_evalDepEnv (p : VerifiedProject) (i : Fin p.numMods) :
@@ -414,10 +515,11 @@ theorem VerifiedProject.eval_eq_denote_evalDepEnv (p : VerifiedProject) (i : Fin
   dsimp [Option.map, ModuleDAG.mapImpl, CheckedMod.base] at hev
   exact (eq_of_heq (Sigma.mk.inj (Option.some.inj hev)).2).symm
 
-/-- Owner-pinned predicate environment resolver for module `selfIdx`, overriding `selfIdx`'s own
-    dependency environment with `selfDepEnv` (enabling Abstract-mode callee mutation while
-    resolving cross-module predicates `some k` against their own `p.evalDepEnv k`). -/
-def VerifiedProject.resolvePredEnvWithSelf (p : VerifiedProject) (selfIdx : Fin p.numMods)
+/-- Predicate environment resolver under an arbitrary family of module export values `modVal`,
+    overriding `selfIdx`'s own dependency environment with `selfDepEnv`. -/
+def VerifiedProject.resolvePredEnvOfWithSelf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (selfIdx : Fin p.numMods)
     (selfDepEnv : SemEnv (fun _ => Unit) (p.dag.impl selfIdx).impTys) : PredEnvResolver :=
   fun modIdx? impTys =>
     match modIdx? with
@@ -429,20 +531,31 @@ def VerifiedProject.resolvePredEnvWithSelf (p : VerifiedProject) (selfIdx : Fin 
         if hLt : k < p.numMods then
           let predIdx : Fin p.numMods := ⟨k, hLt⟩
           if hImp : (p.dag.impl predIdx).impTys = impTys then
-            some (hImp ▸ p.evalDepEnv predIdx)
+            some (hImp ▸ p.depEnvOf modVal predIdx)
           else none
         else none
 
-/-- Standard concrete predicate environment resolver for module `selfIdx`. -/
-def VerifiedProject.resolvePredEnv (p : VerifiedProject) (selfIdx : Fin p.numMods) :
-    PredEnvResolver :=
-  p.resolvePredEnvWithSelf selfIdx (p.evalDepEnv selfIdx)
+/-- Predicate environment resolver under an arbitrary family of module export values `modVal`. -/
+abbrev VerifiedProject.resolvePredEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (selfIdx : Fin p.numMods) : PredEnvResolver :=
+  p.resolvePredEnvOfWithSelf modVal selfIdx (p.depEnvOf modVal selfIdx)
 
-/-- Resolve a `CallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`:
-    - `calleeDepIdx? = none`: same-module call inside module `i` (`p.evalDepEnv i`);
-    - `calleeDepIdx? = some k`: cross-module call to upstream module `k` (`p.evalDepEnv ⟨k, _⟩`). -/
-def VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) (i : Fin p.numMods)
-    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+/-- Owner-pinned predicate environment resolver for module `selfIdx`, overriding `selfIdx`'s own
+    dependency environment with `selfDepEnv` (enabling Abstract-mode callee mutation). -/
+abbrev VerifiedProject.resolvePredEnvWithSelf (p : VerifiedProject) (selfIdx : Fin p.numMods)
+    (selfDepEnv : SemEnv (fun _ => Unit) (p.dag.impl selfIdx).impTys) : PredEnvResolver :=
+  p.resolvePredEnvOfWithSelf p.eval selfIdx selfDepEnv
+
+/-- Standard concrete predicate environment resolver for module `selfIdx`. -/
+abbrev VerifiedProject.resolvePredEnv (p : VerifiedProject) (selfIdx : Fin p.numMods) :
+    PredEnvResolver :=
+  p.resolvePredEnvOf p.eval selfIdx
+
+/-- Callee dependency environment resolver under an arbitrary family of module export values `modVal`. -/
+def VerifiedProject.resolveCalleeDepEnvOf (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+    (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
   let targetIdx? : Option (Fin p.numMods) :=
     match cobl.calleeDepIdx? with
@@ -452,8 +565,14 @@ def VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) (i : Fin p.numMod
   | none => none
   | some calleeIdx =>
       if hImp : (p.dag.impl calleeIdx).impTys = cobl.calleeImpTys then
-        some (hImp ▸ p.evalDepEnv calleeIdx)
+        some (hImp ▸ p.depEnvOf modVal calleeIdx)
       else none
+
+/-- Resolve a `CallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`. -/
+abbrev VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
+  p.resolveCalleeDepEnvOf p.eval i cobl
 
 /-- Project-linked single-input evaluator for a unified `CallObl` in module `i`:
     delegates to `CallObl.evalAt` when `resolveCalleeDepEnv?` succeeds and returns `some false`
@@ -714,89 +833,179 @@ theorem verifiedProject_combine_platform_and_testing_no_launder (p : VerifiedPro
     Stratum.platform.join .testing ≠ .platform :=
   ⟨(GradedCert.proven hPlatform).and c, Stratum.no_launder_testing_right .platform⟩
 
-/-! ## 7. Algebraic Effects Project-Level `[P]` Theorems (`evalDepEnvEff`, `effFn_secret_noninterference`) -/
+/-! ## 7. Algebraic Effects Project-Level `[P]` Theorems & Heterogeneous `ρ`-Independence Bridge -/
 
-/-- Total computable evaluation of module `root` in `tsEffTypeEnv` via `evalDAG_of_dagSig`. -/
-def VerifiedProject.evalEffMod (p : VerifiedProject) (root : Fin p.numMods) :
+/-- Total computable evaluation of module `root` in `tsEffTypeEnv`. -/
+abbrev VerifiedProject.evalEffMod (p : VerifiedProject) (root : Fin p.numMods) :
     SemTy tsEffTypeEnv (exportsToRTy (p.dag.impl root).surface.exports) :=
-  match h : evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root with
-  | some ⟨τ, val⟩ =>
-      have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
-        rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
-          with ⟨_, hev⟩
-        exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
-      hEq ▸ val
-  | none =>
-      False.elim (by
-        rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
-          with ⟨_, hev⟩
-        rw [hev] at h; cases h)
+  p.evalMod tsEffTypeEnv root
 
 theorem VerifiedProject.evalDAG_tsEff_eq (p : VerifiedProject) (root : Fin p.numMods) :
     evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root =
-      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.evalEffMod root⟩ := by
-  dsimp only [VerifiedProject.evalEffMod]
-  split
-  · rename_i τ val h
-    have hEq : τ = exportsToRTy (p.dag.impl root).surface.exports := by
-      rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
-        with ⟨_, hev⟩
-      exact (Sigma.mk.inj (Option.some.inj (h.symm.trans hev))).1
-    cases hEq
-    exact h
-  · rename_i h
-    rcases evalDAG_of_dagSig (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)) root (p.hWellLinked root)
-      with ⟨_, hev⟩
-    rw [hev] at h; cases h
-
-private theorem buildSemEnvEff_isSome_of_wellLinked (p : VerifiedProject) (i : Fin p.numMods) :
-    ∃ env : SemEnv tsEffTypeEnv (p.dag.impl i).impTys,
-      buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
-        ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) =
-      some env := by
-  have hev := p.evalDAG_tsEff_eq i
-  rw [evalDAG_eq] at hev
-  have hMap : ((p.dag.mapImpl (·.base)).deps i).map
-      (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base))) =
-      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩) := by
-    apply List.map_congr_left
-    intro j _
-    exact p.evalDAG_tsEff_eq j
-  rw [hMap] at hev
-  cases hB : buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) with
-  | none =>
-      change Option.map _ (buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys _) = _ at hev
-      rw [hB] at hev; cases hev
-  | some env => exact ⟨env, rfl⟩
+      some ⟨exportsToRTy (p.dag.impl root).surface.exports, p.evalEffMod root⟩ :=
+  p.evalDAG_eq_evalMod tsEffTypeEnv root
 
 /-- Total computable evaluation of module `i`'s linked dependency environment in `tsEffTypeEnv`. -/
-def VerifiedProject.evalDepEnvEff (p : VerifiedProject) (i : Fin p.numMods) :
+abbrev VerifiedProject.evalDepEnvEff (p : VerifiedProject) (i : Fin p.numMods) :
     SemEnv tsEffTypeEnv (p.dag.impl i).impTys :=
-  match h : buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
-      ((p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩)) with
-  | some env => env
-  | none =>
-      False.elim (by
-        rcases buildSemEnvEff_isSome_of_wellLinked p i with ⟨_, hSome⟩
-        rw [hSome] at h; cases h)
+  p.evalDepEnvMod tsEffTypeEnv i
 
 theorem VerifiedProject.buildSemEnvEff_eq_evalDepEnvEff (p : VerifiedProject) (i : Fin p.numMods) :
     buildSemEnv (ρ := tsEffTypeEnv) (p.dag.impl i).impTys
       ((p.dag.deps i).map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base)))) =
-    some (p.evalDepEnvEff i) := by
-  have hMap : (p.dag.deps i).map (evalDAG (ρ := tsEffTypeEnv) (p.dag.mapImpl (·.base))) =
-      (p.dag.deps i).map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalEffMod j⟩) := by
-    apply List.map_congr_left
-    intro j _
-    exact p.evalDAG_tsEff_eq j
-  rw [hMap]
-  dsimp only [VerifiedProject.evalDepEnvEff]
-  split
-  · rename_i env h; exact h
-  · rename_i h
-    rcases buildSemEnvEff_isSome_of_wellLinked p i with ⟨_, hSome⟩
-    rw [hSome] at h; cases h
+    some (p.evalDepEnvEff i) :=
+  p.buildSemEnv_eq_evalDepEnvMod tsEffTypeEnv i
+
+/-- **Machine-Checked Heterogeneous `ρ`-Independence Bridge (`VerifiedProject.evalMod_transport`)**:
+    Because every SoundTS module export record type `exportsToRTy es` is `.tvar`-free (`noVar = true`),
+    evaluating ANY module `root` under ANY two type-variable environments `ρ₁, ρ₂` (in particular
+    `ρ₁ = fun _ => Unit` for contracts/oracles and `ρ₂ = tsEffTypeEnv` for algebraic effects)
+    produces provably identical semantic exports up to `RTy.transportNoVar`!
+    Derived directly from frozen `Boundary.lean`'s `fundamental_theorem` via `ModularBoundary.evalDAG_rel`. -/
+theorem VerifiedProject.evalMod_transport (p : VerifiedProject)
+    (ρ₁ ρ₂ : String → Type) (root : Fin p.numMods) :
+    (exportsToRTy (p.dag.impl root).surface.exports).transportNoVar
+      (exportsToRTy_noVar (p.dag.impl root).surface.exports)
+      (p.evalMod ρ₁ root) =
+    p.evalMod ρ₂ root := by
+  rcases evalDAG_rel (ρ₁ := ρ₁) (ρ₂ := ρ₂) (fun _ _ _ => True) (fun _ _ inner => inner)
+      (p.dag.mapImpl (·.base)) (p.dag.mapImpl (·.base)) root
+      (fun _ _ => rfl)
+      (fun k _ => ModStepRel.of_respects ((p.dag.mapImpl (·.base)).impl k)
+        (respectsRel_id _ (p.dag.impl k).base.body))
+      (exportsToRTy (p.dag.impl root).surface.exports) (p.hWellLinked root)
+    with ⟨v₁, v₂, hev₁, hev₂, hRel⟩
+  have h1 : v₁ = p.evalMod ρ₁ root := evalDAG_val_eq_evalMod hev₁
+  have h2 : v₂ = p.evalMod ρ₂ root := evalDAG_val_eq_evalMod hev₂
+  subst h1; subst h2
+  exact (RTy.rel_iff_transportNoVar (fun _ _ _ => True) _
+    (exportsToRTy_noVar (p.dag.impl root).surface.exports) _ _).mp hRel
+
+/-- Direct `p.eval` (`ρ = Unit`) ↔ `p.evalEffMod` (`ρ = tsEffTypeEnv`) equivalence theorem. -/
+theorem VerifiedProject.evalEffMod_eq_transport_eval (p : VerifiedProject) (root : Fin p.numMods) :
+    (exportsToRTy (p.dag.impl root).surface.exports).transportNoVar
+      (exportsToRTy_noVar (p.dag.impl root).surface.exports)
+      (p.eval root) =
+    p.evalEffMod root :=
+  p.evalMod_transport (fun _ => Unit) tsEffTypeEnv root
+
+private theorem buildSemEnv_impTys_noVar (p : VerifiedProject) :
+    ∀ (impTys : List (RTy tsPrimSig)) (deps : List (Fin p.numMods))
+      (env : SemEnv (fun _ => Unit) impTys),
+      buildSemEnv (ρ := fun _ => Unit) impTys
+        (deps.map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)) = some env →
+      ∀ σ ∈ impTys, σ.noVar = true
+  | [], [], (), _, _, h => nomatch h
+  | [], _ :: _, _, h, _, _ | _ :: _, [], _, h, _, _ => by cases h
+  | τ :: tys, j :: js, (v, restEnv), h, σ, hσ => by
+      simp only [List.map_cons, buildSemEnv] at h
+      split at h
+      · rename_i hEq
+        cases hRest : buildSemEnv (ρ := fun _ => Unit) tys
+            (js.map (fun k => some ⟨exportsToRTy (p.dag.impl k).surface.exports, p.eval k⟩)) with
+        | none => simp [hRest] at h
+        | some rEnv =>
+            rcases List.mem_cons.mp hσ with rfl | htl
+            · exact hEq ▸ exportsToRTy_noVar (p.dag.impl j).surface.exports
+            · exact buildSemEnv_impTys_noVar p tys js rEnv hRest σ htl
+      · cases h
+
+/-- Every linked import type of every module in a `VerifiedProject` is `.tvar`-free (`noVar = true`). -/
+theorem VerifiedProject.impTys_noVar (p : VerifiedProject) (i : Fin p.numMods) :
+    ∀ σ ∈ (p.dag.impl i).impTys, σ.noVar = true :=
+  buildSemEnv_impTys_noVar p (p.dag.impl i).impTys (p.dag.deps i) (p.evalDepEnv i)
+    (p.buildSemEnv_eq_depEnvOf p.eval i)
+
+private theorem buildSemEnv_transportNoVar (p : VerifiedProject) (ρ₁ ρ₂ : String → Type) :
+    ∀ (impTys : List (RTy tsPrimSig)) (deps : List (Fin p.numMods))
+      (hNoVar : ∀ σ ∈ impTys, σ.noVar = true)
+      (env₁ : SemEnv ρ₁ impTys) (env₂ : SemEnv ρ₂ impTys),
+      buildSemEnv (ρ := ρ₁) impTys
+        (deps.map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ₁ j⟩)) = some env₁ →
+      buildSemEnv (ρ := ρ₂) impTys
+        (deps.map (fun j => some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.evalMod ρ₂ j⟩)) = some env₂ →
+      transportSemEnvNoVar hNoVar env₁ = env₂
+  | [], [], _, (), (), _, _ => rfl
+  | [], _ :: _, _, _, _, h1, _ | _ :: _, [], _, _, _, h1, _ => by cases h1
+  | τ :: tys, j :: js, hNoVar, (v₁, r₁), (v₂, r₂), h1, h2 => by
+      simp only [List.map_cons, buildSemEnv] at h1 h2
+      split at h1
+      · rename_i hEq
+        simp only [hEq, ↓reduceDIte] at h2
+        cases hRest1 : buildSemEnv (ρ := ρ₁) tys
+            (js.map (fun k => some ⟨exportsToRTy (p.dag.impl k).surface.exports, p.evalMod ρ₁ k⟩)) with
+        | none => simp [hRest1] at h1
+        | some envR1 =>
+          cases hRest2 : buildSemEnv (ρ := ρ₂) tys
+              (js.map (fun k => some ⟨exportsToRTy (p.dag.impl k).surface.exports, p.evalMod ρ₂ k⟩)) with
+          | none => simp [hRest2] at h2
+          | some envR2 =>
+            simp only [hRest1, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h1
+            simp only [hRest2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h2
+            rcases h1 with ⟨rfl, rfl⟩
+            rcases h2 with ⟨rfl, rfl⟩
+            cases hEq
+            exact Prod.ext
+              (p.evalMod_transport ρ₁ ρ₂ j)
+              (buildSemEnv_transportNoVar p ρ₁ ρ₂ tys js
+                (fun σ hσ => hNoVar σ (List.mem_cons_of_mem _ hσ)) envR1 envR2 hRest1 hRest2)
+      · cases h1
+
+/-- Dependency-environment `ρ`-independence: `p.evalDepEnvMod ρ₂ i` is exact `transportSemEnvNoVar`
+    of `p.evalDepEnvMod ρ₁ i` (closing `p.evalDepEnv` ↔ `p.evalDepEnvEff`). -/
+theorem VerifiedProject.evalDepEnv_transport (p : VerifiedProject)
+    (ρ₁ ρ₂ : String → Type) (i : Fin p.numMods) :
+    transportSemEnvNoVar (p.impTys_noVar i) (p.evalDepEnvMod ρ₁ i) = p.evalDepEnvMod ρ₂ i :=
+  buildSemEnv_transportNoVar p ρ₁ ρ₂ (p.dag.impl i).impTys (p.dag.deps i) (p.impTys_noVar i)
+    (p.evalDepEnvMod ρ₁ i) (p.evalDepEnvMod ρ₂ i)
+    (p.buildSemEnv_eq_depEnvOf (p.evalMod ρ₁) i)
+    (p.buildSemEnv_eq_depEnvOf (p.evalMod ρ₂) i)
+
+/-- Direct `p.evalDepEnv` (`ρ = Unit`) ↔ `p.evalDepEnvEff` (`ρ = tsEffTypeEnv`) equivalence theorem. -/
+theorem VerifiedProject.evalDepEnvEff_eq_transport_evalDepEnv (p : VerifiedProject)
+    (i : Fin p.numMods) :
+    transportSemEnvNoVar (p.impTys_noVar i) (p.evalDepEnv i) = p.evalDepEnvEff i :=
+  p.evalDepEnv_transport (fun _ => Unit) tsEffTypeEnv i
+
+/-- **Per-Export Function `ρ`-Independence Corollary (`VerifiedProject.evalEffMod_export_fn_eq`)**:
+    Every exported pure function `exportName : FnSig` projected from `p.eval root` (verified by
+    `frameTool` / `projectWitnessTool` / `evalProjectExport`) and projected from `p.evalEffMod root`
+    (called inside `Eff.do` effect trees) computes **provably identical** outputs on every input
+    tuple up to `liftSemData` / `RTy.transportNoVar`! -/
+theorem VerifiedProject.evalEffMod_export_fn_eq (p : VerifiedProject) (root : Fin p.numMods)
+    (exportName : String) (sig : FnSig)
+    (hExport : (p.dag.impl root).surface.exports.find? (fun e => e.1 == exportName) =
+      some (exportName, .fn sig)) :
+    ∃ (f₁ : SemTy (fun _ => Unit) sig.toRTy) (f₂ : SemTy tsEffTypeEnv sig.toRTy),
+      projectExportSem exportName (p.dag.impl root).surface.exports (p.eval root) =
+        some ⟨.fn sig, f₁⟩ ∧
+      projectExportSem exportName (p.dag.impl root).surface.exports (p.evalEffMod root) =
+        some ⟨.fn sig, f₂⟩ ∧
+      ∀ (args : SemTy (fun _ => Unit) (paramsTupleRTy sig.params)),
+        liftSemData sig.ret (applyArgs sig.params f₁ args) =
+          applyArgs (ρ := tsEffTypeEnv) sig.params f₂
+            ((paramsTupleRTy sig.params).transportNoVar (paramsTupleRTy_noVar sig.params) args) := by
+  have hModRel :
+      Rel (fun _ _ _ => True) (fun _ _ inner => inner)
+        (exportsToRTy (p.dag.impl root).surface.exports) (p.eval root) (p.evalEffMod root) :=
+    (RTy.rel_iff_transportNoVar (fun _ _ _ => True) _
+      (exportsToRTy_noVar (p.dag.impl root).surface.exports) _ _).mpr
+      (p.evalEffMod_eq_transport_eval root)
+  rcases projectExportSem_of_find? exportName (p.dag.impl root).surface.exports
+      (p.eval root) (p.evalEffMod root) (fun _ _ _ => True) (fun _ _ inner => inner)
+      (.fn sig) hExport hModRel with ⟨f₁, f₂, hP₁, hP₂, hfRel⟩
+  refine ⟨f₁, f₂, hP₁, hP₂, fun args => ?_⟩
+  have hArgsRel :
+      Rel (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+        (fun _ _ _ => True) (fun _ _ inner => inner)
+        (paramsTupleRTy sig.params) args
+        ((paramsTupleRTy sig.params).transportNoVar (ρ₂ := tsEffTypeEnv)
+          (paramsTupleRTy_noVar sig.params) args) :=
+    (RTy.rel_iff_transportNoVar (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+      (fun _ _ _ => True) _ (paramsTupleRTy_noVar sig.params) _ _).mpr rfl
+  exact (RTy.rel_iff_transportNoVar (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+      (fun _ _ _ => True) sig.ret.toRTy (DataTy.toRTy_noVar sig.ret) _ _).mp
+    (applyArgs_rel (fun _ _ inner => inner) sig.params hfRel hArgsRel)
 
 private theorem buildSemEnvEff_rel_of_deps
     (Rvar : ∀ x, tsEffTypeEnv x → tsEffTypeEnv x → Prop)
