@@ -250,7 +250,11 @@ private def auditedFiberDecls : List Name := [
   `SoundTs.projectSpecExtractor,
   `SoundTs.linkedProject_fiber_refactor_no_rereview,
   `SoundTs.runFrameProject_all_proved_implies_pipeline_nil,
-  `SoundTs.linkedProject_proved_fiber_refactor_no_rereview
+  `SoundTs.linkedProject_proved_fiber_refactor_no_rereview,
+  `SoundTs.linkedProject_selected_modules_cert,
+  `SoundTs.selectedModulesResidualObls,
+  `SoundTs.selectedModulesSpecExtractor,
+  `SoundTs.linkedProject_proved_modules_fiber_refactor_no_rereview
 ]
 
 def main : IO Unit := do
@@ -425,7 +429,8 @@ def main : IO Unit := do
     (fiberEnv,     `SoundTs.canonicalRefParams),
     (fiberEnv,     `SoundTs.extractModSpec),
     (fiberEnv,     `SoundTs.extractProjectSpec),
-    (fiberEnv,     `SoundTs.projectResidualObls)
+    (fiberEnv,     `SoundTs.projectResidualObls),
+    (fiberEnv,     `SoundTs.selectedModulesResidualObls)
   ]
   for (env, decl) in compTargets do
     checkComputable env decl

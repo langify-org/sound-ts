@@ -63,10 +63,19 @@ import {
   writeSpecLock,
   type LockedModuleSpec,
   type LockedResidualSet,
+  type ModuleSpecLockResult,
+  type ModuleSpecLockTheorem,
   type SpecLock,
   type SpecLockEvaluation,
   type SpecLockStatus,
 } from "./spec-lock.ts";
+import {
+  prettyCanonicalRef,
+  prettyCanonicalTerm,
+  prettyCanonicalType,
+  type ProjectPrettyContext,
+  type TermPrettyContext,
+} from "./spec-pretty.ts";
 import { checkOuterImports } from "./outer-imports.ts";
 import {
   snapshotFiles,
@@ -105,6 +114,9 @@ export {
   kernelResidualKey,
   parseGradeBaseline,
   parseSpecLock,
+  prettyCanonicalRef,
+  prettyCanonicalTerm,
+  prettyCanonicalType,
   readGradeBaseline,
   readSpecLock,
   runCli,
@@ -127,12 +139,16 @@ export type {
   KernelReq,
   LockedModuleSpec,
   LockedResidualSet,
+  ModuleSpecLockResult,
+  ModuleSpecLockTheorem,
   NonEmptyTargets,
   OutputFormat,
+  ProjectPrettyContext,
   SpecLock,
   SpecLockEvaluation,
   SpecLockStatus,
   TargetFiles,
+  TermPrettyContext,
   TsCstNode,
   TsFileSnapshot,
   TsParseError,
@@ -404,6 +420,10 @@ export interface SpecLockReport {
   readonly projectSpecHash: string;
   readonly lockedProjectSpecHash: string;
   readonly summary: string;
+  readonly provedModules: readonly string[];
+  readonly retestedModules: readonly string[];
+  readonly driftedModules: readonly string[];
+  readonly modules: readonly ModuleSpecLockResult[];
 }
 
 export type KernelCheckResult =
@@ -942,6 +962,10 @@ export async function main(argv: readonly string[]): Promise<number> {
             projectSpecHash: evalRes.projectSpecHash,
             lockedProjectSpecHash: evalRes.lockedProjectSpecHash,
             summary: evalRes.summary,
+            provedModules: evalRes.provedModules,
+            retestedModules: evalRes.retestedModules,
+            driftedModules: evalRes.driftedModules,
+            modules: evalRes.modules,
           };
           if (evalRes.ok) {
             finalRes = {

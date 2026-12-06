@@ -15,6 +15,9 @@ import {
   compareSpecLock,
   formatSpecLock,
   parseSpecLock,
+  prettyCanonicalRef,
+  prettyCanonicalTerm,
+  prettyCanonicalType,
   type KernelCheckResult,
 } from "@sound-ts/cli";
 import {
@@ -715,5 +718,331 @@ ${body}
         );
       }
     }
+  });
+
+  it("6. Per-module selective [P] fiber locking (P1): eliminates project-wide [T] poisoning without laundering [T] callers", () => {
+    const mixedMoney = `
+import { Opaque, Shape, type Infer, type InferShape, type Refined } from "sound-ts";
+
+export const isNonNeg = (n: bigint): boolean => n >= 0n;
+export const NonNegShape = Shape.refined(Shape.big, isNonNeg);
+export type NonNeg = InferShape<typeof NonNegShape>;
+
+export const Money = Opaque("Money", Shape.big);
+const isMoney = (m: Infer<typeof Money>): boolean =>
+  Money.unwrap(m) >= 0n && Money.unwrap(m) <= 1000000n;
+export type Money = Refined<Infer<typeof Money>, typeof isMoney>;
+
+export function mkMoney(cents: NonNeg): Money {
+  return cents <= 1000000n ? Money.wrap(cents) : Money.wrap(1000000n);
+}
+
+export function getCents(m: Money): NonNeg {
+  return Money.unwrap(m);
+}
+
+const addReq = (a: Money, b: Money): boolean =>
+  Money.unwrap(a) + Money.unwrap(b) <= 1000000n;
+const addEns = (a: Money, b: Money, res: Money): boolean =>
+  Money.unwrap(res) === Money.unwrap(a) + Money.unwrap(b);
+export const addMoney: Refined<(a: Money, b: Money) => Money, typeof addEns, typeof addReq> = (
+  a,
+  b,
+) => Money.wrap(Money.unwrap(a) + Money.unwrap(b));
+
+// Nonlinear arithmetic intentionally lands at TESTED [T]
+const surgeReq = (units: bigint): boolean => units >= 0n;
+const surgeEns = (_units: bigint, fee: bigint): boolean => fee >= 0n;
+export const computeSurgeFee: Refined<(units: bigint) => bigint, typeof surgeEns, typeof surgeReq> = (
+  units,
+) => units * units;
+`;
+
+    const pureTenant = `
+import type { Refined } from "sound-ts";
+import { addMoney, getCents, mkMoney, type Money, type NonNeg } from "./money.sound.ts";
+
+const grantReq = (cur: Money, bonus: NonNeg): boolean => getCents(cur) + bonus <= 1000000n;
+const grantEns = (cur: Money, bonus: NonNeg, out: Money): boolean =>
+  getCents(out) === getCents(cur) + bonus;
+
+export const grantCredits: Refined<
+  (cur: Money, bonus: NonNeg) => Money,
+  typeof grantEns,
+  typeof grantReq
+> = (cur, bonus) => addMoney(cur, mkMoney(bonus));
+`;
+
+    const pureLedger = `
+import { Eff, Shape, boundary, type Capability } from "sound-ts";
+import { NonNegShape, getCents, mkMoney, type NonNeg } from "./money.sound.ts";
+import { grantCredits } from "./tenant.sound.ts";
+
+export const commitGrant = boundary(
+  [NonNegShape, Shape.cap("writeLedger", Shape.big)],
+  (bonus: NonNeg, writeLedger: Capability<"writeLedger", bigint, bigint>): Eff<"writeLedger", bigint> =>
+    Eff.do(function* () {
+      const capped = bonus <= 1000000n ? bonus : 1000000n;
+      const out = grantCredits(mkMoney(0n), capped);
+      return yield* writeLedger(getCents(out));
+    }),
+);
+`;
+
+    // Downstream module that DOES call the [T] function `computeSurgeFee` -> MUST NOT be laundered to [P]!
+    const surgeCaller = `
+import type { Refined } from "sound-ts";
+import { computeSurgeFee } from "./money.sound.ts";
+
+const applyReq = (u: bigint): boolean => u >= 0n;
+const applyEns = (_u: bigint, fee: bigint): boolean => fee >= 0n;
+export const applySurge: Refined<(u: bigint) => bigint, typeof applyEns, typeof applyReq> = (u) =>
+  computeSurgeFee(u);
+`;
+
+    withTempProject(
+      {
+        "money.sound.ts": mixedMoney,
+        "tenant.sound.ts": pureTenant,
+        "ledger.sound.ts": pureLedger,
+        "surge.sound.ts": surgeCaller,
+      },
+      (dir) => {
+        const lockPath = path.join(dir, "mixed.lock.json");
+        const w = runCliSubprocess(["check", dir, "--write-lock", lockPath]);
+        assert.equal(w.status, 0, w.stderr);
+
+        // Refactor bodies of the two [P] modules (`tenant` and `ledger`) while preserving Spec!
+        fs.writeFileSync(
+          path.join(dir, "tenant.sound.ts"),
+          pureTenant.replace(
+            "= (cur, bonus) => addMoney(cur, mkMoney(bonus));",
+            "= (cur, bonus) => { const b = mkMoney(bonus); return addMoney(cur, b); };",
+          ),
+          "utf8",
+        );
+        fs.writeFileSync(
+          path.join(dir, "ledger.sound.ts"),
+          pureLedger.replace(
+            "const out = grantCredits(mkMoney(0n), capped);",
+            "const zero = mkMoney(0n);\n      const out = grantCredits(zero, capped);",
+          ),
+          "utf8",
+        );
+
+        const textRes = runCliSubprocess(["check", dir, "--lock-spec", lockPath]);
+        assert.equal(textRes.status, 0, textRes.stderr);
+        assert.match(textRes.stdout, /SpecLock: re-review needed: partial/);
+        assert.match(
+          textRes.stdout,
+          /\[P\] no re-review needed \(2 module\(s\)\): ledger, tenant — backed by linkedProject_proved_modules_fiber_refactor_no_rereview/,
+        );
+        assert.match(textRes.stdout, /\[T\] re-review required \(2 module\(s\)/);
+
+        const jsonRes = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockPath]);
+        assert.equal(jsonRes.status, 0, jsonRes.stderr);
+        const parsed = JSON.parse(jsonRes.stdout) as KernelCheckResult;
+        assert.equal(parsed.ok, true);
+        if (parsed.ok) {
+          assert.ok(parsed.specLock);
+          // Whole-project honesty preserved: top-level stays retested / reReviewNeeded: true / theorem: null
+          assert.equal(parsed.specLock.ok, true);
+          assert.equal(parsed.specLock.status, "retested");
+          assert.equal(parsed.specLock.reReviewNeeded, true);
+          assert.equal(parsed.specLock.theorem, null);
+          // Per-module selective [P] locking: `ledger` and `tenant` are theorem-backed [P],
+          // while `money` (local [T]) and `surge` (transitive [T] caller) stay retested!
+          assert.deepEqual(parsed.specLock.provedModules, ["ledger", "tenant"]);
+          assert.deepEqual(parsed.specLock.retestedModules, ["money", "surge"]);
+          assert.deepEqual(parsed.specLock.driftedModules, []);
+
+          const tenantLock = parsed.specLock.modules.find((m) => m.modName === "tenant");
+          const ledgerLock = parsed.specLock.modules.find((m) => m.modName === "ledger");
+          const moneyLock = parsed.specLock.modules.find((m) => m.modName === "money");
+          const surgeLock = parsed.specLock.modules.find((m) => m.modName === "surge");
+          assert.ok(tenantLock && ledgerLock && moneyLock && surgeLock);
+
+          assert.equal(tenantLock.status, "proved");
+          assert.equal(tenantLock.reReviewNeeded, false);
+          assert.equal(tenantLock.theorem, "linkedProject_proved_modules_fiber_refactor_no_rereview");
+          assert.deepEqual(tenantLock.retestedClaims, []);
+          assert.equal(tenantLock.kernelResidualCount, 0);
+
+          assert.equal(ledgerLock.status, "proved");
+          assert.equal(ledgerLock.reReviewNeeded, false);
+          assert.equal(ledgerLock.theorem, "linkedProject_proved_modules_fiber_refactor_no_rereview");
+          assert.deepEqual(ledgerLock.retestedClaims, []);
+          assert.equal(ledgerLock.kernelResidualCount, 0);
+
+          assert.equal(moneyLock.status, "retested");
+          assert.equal(moneyLock.reReviewNeeded, true);
+          assert.equal(moneyLock.theorem, null);
+          assert.ok(moneyLock.retestedClaims.includes("computeSurgeFee"));
+          assert.ok(moneyLock.kernelResidualCount >= 1);
+
+          assert.equal(surgeLock.status, "retested");
+          assert.equal(surgeLock.reReviewNeeded, true);
+          assert.equal(surgeLock.theorem, null);
+          assert.ok(surgeLock.retestedClaims.includes("applySurge"));
+        }
+
+        // If ANY module drifts its Spec, NO module claims a theorem (`provedModules` MUST be empty!)
+        fs.writeFileSync(
+          path.join(dir, "tenant.sound.ts"),
+          pureTenant.replace("getCents(out) === getCents(cur) + bonus", "true"),
+          "utf8",
+        );
+        const driftRes = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockPath]);
+        assert.equal(driftRes.status, 1);
+        const driftParsed = JSON.parse(driftRes.stdout) as KernelCheckResult;
+        assert.equal(driftParsed.ok, false);
+        if (!driftParsed.ok) {
+          assert.equal(driftParsed.specLock?.status, "drift");
+          assert.deepEqual(driftParsed.specLock?.provedModules, []);
+          assert.ok(driftParsed.specLock?.driftedModules.includes("tenant"));
+        }
+      },
+    );
+  });
+
+  it("7. Human-readable [S] contract formulas & Before -> After Spec diffs on E_FIBER_DRIFT (P2)", () => {
+    // Unit-check TS canonical IR pretty-printers (including graceful fallback on unknown tokens)
+    assert.equal(
+      prettyCanonicalType('fn(boundary,[brand("Money",big),opt(str)],list(big))'),
+      "[boundary] (Money, string | undefined) => List<bigint>",
+    );
+    assert.equal(
+      prettyCanonicalTerm("ite(pred2(<=,big(0),#0),pred2(<=,#0,big(100)),false)", {
+        bindNames: ["v"],
+        impBase: 1,
+      }),
+      "((0n <= v) && (v <= 100n))",
+    );
+    assert.equal(
+      prettyCanonicalRef('brand("Money",big[])[pred("money","isMoney",pred2(<=,big(0),unwrap("Money",#0)))]'),
+      "Money refined by [money.isMoney: (0n <= unwrap(Money, v))]",
+    );
+    assert.equal(prettyCanonicalTerm("futureCtor(1,2)"), "futureCtor(1,2)");
+
+    withTempProject(
+      {
+        "money.sound.ts": BASE_MONEY_TS,
+        "service.sound.ts": BASE_SERVICE_TS,
+      },
+      (dir) => {
+        const lockPath = path.join(dir, "spec.lock.json");
+        const init = runCliSubprocess(["check", dir, "--write-lock", lockPath]);
+        assert.equal(init.status, 0, init.stderr);
+
+        // Readable [S] Semantic Surface Spec prints real parameter names, &&, and resolved cross-module helpers!
+        assert.match(
+          init.stdout,
+          /\[S contract\] money\.addMoney: \(a: Money, b: Money\) => Money \| requires: \(\(unwrap\(Money, a\) \+ unwrap\(Money, b\)\) <= 1000000n\) \| ensures: \(unwrap\(Money, res\) === \(unwrap\(Money, a\) \+ unwrap\(Money, b\)\)\)/,
+        );
+        assert.match(
+          init.stdout,
+          /\[S contract\] service\.chargeTotal: \(base: Money, fee: bigint\) => Money \| requires: \(\(money\.getCents\(base\) \+ fee\) <= 1000000n\) \| ensures: .*money\.isWithinCap\(money\.getCents\(res\)\)/,
+        );
+        assert.match(
+          init.stdout,
+          /\[S effect\] service\.submitCharge: \[boundary\] \(fee: bigint\) => Eff<"pay", bigint>/,
+        );
+
+        const checkDiff = (
+          label: string,
+          fileRel: string,
+          mutated: string,
+          patterns: readonly RegExp[],
+        ) => {
+          const full = path.join(dir, fileRel);
+          const original = fs.readFileSync(full, "utf8");
+          try {
+            fs.writeFileSync(full, mutated, "utf8");
+            const res = runCliSubprocess(["check", dir, "--lock-spec", lockPath]);
+            assert.equal(res.status, 1, `${label}: expected exit 1`);
+            for (const pat of patterns) {
+              assert.match(
+                res.stderr,
+                pat,
+                `${label}: expected stderr to match ${pat}\n--- STDERR ---\n${res.stderr}`,
+              );
+            }
+          } finally {
+            fs.writeFileSync(full, original, "utf8");
+          }
+        };
+
+        // 1. Contract ensures weakening -> exact Before -> After formula diff
+        checkDiff(
+          "ensures diff",
+          "money.sound.ts",
+          BASE_MONEY_TS.replace("Money.unwrap(res) === Money.unwrap(a) + Money.unwrap(b)", "true"),
+          [
+            /- locked ensures: \(unwrap\(Money, res\) === \(unwrap\(Money, p0\) \+ unwrap\(Money, p1\)\)\)/,
+            /\+ actual ensures: true/,
+          ],
+        );
+
+        // 2. Companion Opaque RefOf invariant weakening -> exact predicate diff
+        checkDiff(
+          "RefOf diff",
+          "money.sound.ts",
+          BASE_MONEY_TS.replace(
+            "Money.unwrap(m) >= 0n && Money.unwrap(m) <= 1000000n",
+            "Money.unwrap(m) >= 0n",
+          ),
+          [
+            /- locked param\[0\] RefOf: Money refined by \[money\.isMoney: \(\(0n <= unwrap\(Money, v\)\) && \(unwrap\(Money, v\) <= 1000000n\)\)\]/,
+            /\+ actual param\[0\] RefOf: Money refined by \[money\.isMoney: \(0n <= unwrap\(Money, v\)\)\]/,
+          ],
+        );
+
+        // 3. Eff capability expansion -> exact +["audit"] delta & capSpec diff
+        checkDiff(
+          "Eff allowedCaps diff",
+          "service.sound.ts",
+          BASE_SERVICE_TS.replace(
+            `  [Shape.refined(Shape.big, isPositive), Shape.cap("pay", ChargeAckShape)],
+  (fee: Pos, pay: Capability<"pay", bigint, Pos>): Eff<"pay", Pos> =>`,
+            `  [Shape.refined(Shape.big, isPositive), Shape.cap("pay", ChargeAckShape), Shape.cap("audit", Shape.str)],
+  (fee: Pos, pay: Capability<"pay", bigint, Pos>, _audit: Capability<"audit", string, string>): Eff<"pay" | "audit", Pos> =>`,
+          ),
+          [
+            /allowedCaps: \["pay"\] -> \["pay", "audit"\] \(\+\["audit"\]\)/,
+            /\+ actual capSpec: audit\(string\) => string/,
+          ],
+        );
+
+        // 4. Opaque -> Brand mode change -> exact mode=opaque vs mode=transparent diff
+        checkDiff(
+          "Opaque -> Brand diff",
+          "money.sound.ts",
+          BASE_MONEY_TS.replace(
+            `import { Opaque, Shape, type Infer, type InferShape, type Refined } from "sound-ts";`,
+            `import { Brand, Shape, type Infer, type InferShape, type Refined } from "sound-ts";`,
+          )
+            .replace(`export const Money = Opaque("Money", Shape.big);`, `export const Money = Brand("Money", Shape.big);`)
+            .replaceAll("Money.unwrap(", "("),
+          [
+            /- locked brand 'Money': Money \(owner=money, mode=opaque, carrier=bigint\)/,
+            /\+ actual brand 'Money': Money \(owner=money, mode=transparent, carrier=bigint\)/,
+          ],
+        );
+
+        // 5. Cross-module spec-referenced helper laundering -> exact locked vs actual helper body!
+        checkDiff(
+          "cross-module spec closure diff",
+          "money.sound.ts",
+          BASE_MONEY_TS.replace(
+            "export function isWithinCap(n: bigint): boolean {\n  return n <= 1000000n;\n}",
+            "export function isWithinCap(_n: bigint): boolean {\n  return true;\n}",
+          ),
+          [
+            /- locked body: \(v0 => \(v0 <= 1000000n\)\)/,
+            /\+ actual body: \(v0 => true\)/,
+          ],
+        );
+      },
+    );
   });
 });

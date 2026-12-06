@@ -53,7 +53,7 @@ private def canonicalLit : ∀ {b : TsBase}, TsLit b → String
 
 /-- Check whether free de Bruijn index `k` occurs in a `Residual.Term` after pruning dead
     let-bindings (`app (lam body) rhs` where index 0 does not occur in `body`). -/
-private def termUsesVar : ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ},
+def termUsesVar : ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ},
     Nat → Term tsPrimSig pol m Γ τ → Bool
   | _, _, _, _, _, .litInt _          => false
   | _, _, _, _, _, .litBool _         => false
@@ -688,6 +688,164 @@ theorem linkedProject_proved_fiber_refactor_no_rereview
     Goal spec [] (fun _ h => by cases h) hCheckedSpec p₂ hSameSpec
     (fun c hc => by
       dsimp only [projectResidualObls] at hc
+      rw [hNil] at hc
+      cases hc)
+
+/-! ## 5. Per-Module Selective `[P]` Fiber-Refactor Theorem (No Project-Wide `[T]` Poisoning) -/
+
+/-- Complete machine-checked semantic guarantee bundle for a single module `k : Fin p.numMods`
+    in `p` (all exported contracts, `CallObl` at `ρ = Unit` & `ρ = tsEffTypeEnv`, `Eff` execution
+    soundness, non-owner zero `.wrap` gates, and `Secret` non-interference). -/
+def LinkedProject.moduleGuaranteesHold (p : LinkedProject) (k : Fin p.numMods) : Prop :=
+  (p.dag.impl k).contracts.allExportContractsHold
+    (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k) ∧
+  (∀ cobl ∈ (p.dag.impl k).contracts.callObls, p.callOblHolds k cobl) ∧
+  (∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+    ∃ calleeDepEnvEff : SemEnv tsEffTypeEnv cobl.calleeImpTys,
+      p.resolveCalleeDepEnvEff? k cobl = some calleeDepEnvEff ∧
+      ∀ (paramEnvEff : SemEnv tsEffTypeEnv (cobl.paramTys.map DataTy.toRTy))
+        (δEff : SemEnv tsEffTypeEnv cobl.gateΓ),
+        cobl.paramRefs.allValidAt (p.resolvePredEnv k)
+          (transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit)
+            (fun σ hσ => by rcases List.mem_map.mp hσ with ⟨d, _, rfl⟩; exact DataTy.toRTy_noVar d)
+            paramEnvEff) = true →
+        evalPath (ρ := tsEffTypeEnv) cobl.path (appendEnv paramEnvEff (p.evalDepEnvEff k)) = some δEff →
+        denote (ρ := tsEffTypeEnv) cobl.calleeReq
+          (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := tsEffTypeEnv) cobl.argsTerm δEff))
+            calleeDepEnvEff) = true) ∧
+  (∀ fn ∈ (p.dag.impl k).effFns,
+    ∀ (args : SemEnv tsEffTypeEnv (fn.paramTys.map DataTy.toRTy))
+      {out : ValOutcome TsVal} {tr : List (ValEvent String String TsVal)},
+      ValExec (fn.evalEff (p.evalDepEnvEff k) args) out tr →
+      ValBalanced tr ∧ ValPrefixSafe tr ∧
+      (∀ name arg resp, ValEvent.ext name arg resp ∈ tr → name ∈ fn.allowedCaps) ∧
+      (∀ r h, ValEvent.acquire r h ∈ tr → r ∈ fn.allowedRes) ∧
+      (∀ r h, ValEvent.release r h ∈ tr → r ∈ fn.allowedRes)) ∧
+  ((∀ tag : Tag, p.ownerOf tag ≠ some (p.dag.impl k).base.modName) →
+    p.localWrapGates k = []) ∧
+  Rel (fun _ => Eq) (NegBoxRelSet p.isSecretTag)
+    (exportsToRTy (p.dag.impl k).surface.exports) (p.eval k) (p.eval k)
+
+/-- Obligations belonging to modules selected by `sel : Mod → Bool`. -/
+def LinkedProject.selectedModulesObls (p : LinkedProject) (sel : Mod → Bool) : List (ProjectObl p) :=
+  ((List.finRange p.numMods).filter fun i => sel (p.dag.impl i).surface.modName).flatMap
+    (fun i => p.localProjectObls i)
+
+theorem linkedProject_selected_modules_cert (p : LinkedProject) (sel : Mod → Bool) :
+    Cert (ProjectObl.holds p) (p.selectedModulesObls sel)
+      (∀ k : Fin p.numMods, sel (p.dag.impl k).surface.modName = true → p.moduleGuaranteesHold k) := by
+  refine ⟨fun hAll k hSel => ?_⟩
+  have hMemFilt : k ∈ (List.finRange p.numMods).filter (fun i => sel (p.dag.impl i).surface.modName) :=
+    List.mem_filter.mpr ⟨List.mem_finRange k, hSel⟩
+  have hLoc : ∀ o ∈ p.localProjectObls k, ProjectObl.holds p o := fun o ho =>
+    hAll o (List.mem_flatMap.mpr ⟨k, hMemFilt, ho⟩)
+  have hContracts :
+      (p.dag.impl k).contracts.allExportContractsHold
+        (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k) :=
+    (linkedProject_contracts_cert p k).sound fun o ho =>
+      hLoc o (List.mem_append_left _ ho)
+  have hCalls : ∀ cobl ∈ (p.dag.impl k).contracts.callObls, p.callOblHolds k cobl := fun cobl hc =>
+    hLoc (.call k cobl) (List.mem_append_right _ (List.mem_map_of_mem hc))
+  exact ⟨hContracts,
+         hCalls,
+         fun cobl hc => p.callOblHolds_eff k cobl (hCalls cobl hc),
+         fun fn _ args _ _ hExec => p.effFn_exec_sound k fn args hExec,
+         fun hNoOwn => linkedProject_non_owner_zero_wrap_gates p k hNoOwn,
+         linkedProject_noninterference p k⟩
+
+/-- Post-pipeline residual obligations restricted to the selected modules `sel : Mod → Bool`. -/
+def selectedModulesResidualObls (p : LinkedProject) (sel : Mod → Bool)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) : List ClosedProjectObl :=
+  match (runAll (verifiedPipelineTool p proposeReach proposeRefute maxBranches).run
+    (p.selectedModulesObls sel)).residual? with
+  | some res => res.map fun o => ⟨p, o⟩
+  | none     => (p.selectedModulesObls sel).map fun o => ⟨p, o⟩
+
+/-- **Per-Module Selective `Residual.SoundExtractor` (`selectedModulesSpecExtractor`)**:
+    locks the full `ProjectSpec` fiber (preserving cross-module spec closure) while restricting
+    residual obligations strictly to modules selected by `sel : Mod → Bool` so unrelated `[T]`
+    modules never poison `[P]` modules' fiber-refactor guarantees. -/
+def selectedModulesSpecExtractor (sel : Mod → Bool)
+    (proposeReach : (p : LinkedProject) → ReachProposer p)
+    (proposeRefute : (p : LinkedProject) → ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    SoundExtractor ClosedProjectObl.holds LinkedProject ProjectSpec where
+  extract p := extractProjectSpec p
+  obligations p := selectedModulesResidualObls p sel (proposeReach p) (proposeRefute p) maxBranches
+  satisfies p spec :=
+    extractProjectSpec p = spec ∧
+    ∀ k : Fin p.numMods, sel (p.dag.impl k).surface.modName = true → p.moduleGuaranteesHold k
+  sound p := by
+    constructor
+    intro hAll
+    refine ⟨rfl, ?_⟩
+    dsimp only [selectedModulesResidualObls] at hAll
+    cases hRes : (runAll (verifiedPipelineTool p (proposeReach p) (proposeRefute p) maxBranches).run
+        (p.selectedModulesObls sel)).residual? with
+    | some res =>
+        rw [hRes] at hAll
+        have hCert := (verifiedPipelineTool p (proposeReach p) (proposeRefute p) maxBranches).applyCert
+          (linkedProject_selected_modules_cert p sel) hRes
+        exact hCert.sound (fun o ho => hAll ⟨p, o⟩ (List.mem_map_of_mem ho))
+    | none =>
+        rw [hRes] at hAll
+        exact (linkedProject_selected_modules_cert p sel).sound
+          (fun o ho => hAll ⟨p, o⟩ (List.mem_map_of_mem ho))
+
+/-- **Per-Module Selective `[P]` Fiber-Refactor Theorem (`linkedProject_proved_modules_fiber_refactor_no_rereview`)**:
+    direct instantiation of frozen `Residual.SpecGraph.fiber_refactor_no_rereview` for mixed `[P]`/`[T]`
+    projects. If `extractProjectSpec p₂ = spec` and `runFrameProject` proves every obligation in
+    each selected module `sel modName = true`, then ALL semantic guarantees of those `[P]` modules
+    hold unconditionally with ZERO body re-review of those modules — even when unselected modules
+    contain `[T]` kernel residuals! -/
+theorem linkedProject_proved_modules_fiber_refactor_no_rereview
+    (sel : Mod → Bool)
+    (proposeReach : (p : LinkedProject) → ReachProposer p)
+    (proposeRefute : (p : LinkedProject) → ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches)
+    (Goal : LinkedProject → Prop)
+    (spec : ProjectSpec)
+    (hCheckedSpec : ∀ p,
+      extractProjectSpec p = spec ∧
+      (∀ k : Fin p.numMods, sel (p.dag.impl k).surface.modName = true → p.moduleGuaranteesHold k) →
+      Goal p)
+    (p₂ : LinkedProject)
+    (hSameSpec : extractProjectSpec p₂ = spec)
+    (hSelProved : ∀ (i : Fin p₂.numMods) (entry : Σ j : Fin p₂.numMods, ModFrameOutcomes p₂ j),
+      sel (p₂.dag.impl i).surface.modName = true →
+      (runFrameProject p₂ (proposeReach p₂) maxBranches)[i.val]? = some entry →
+      (∀ x ∈ entry.2.ensures, x.2 = .proved) ∧
+      (∀ x ∈ entry.2.calls, x.2 = .proved)) :
+    Goal p₂ := by
+  have hNil :
+      (runAll (verifiedPipelineTool p₂ (proposeReach p₂) (proposeRefute p₂) maxBranches).run
+        (p₂.selectedModulesObls sel)).residual? = some [] := by
+    apply runAll_exact_nil_of_all_nil
+    intro o ho
+    rcases List.mem_flatMap.mp ho with ⟨i, hFilt, hoLoc⟩
+    have hSelI : sel (p₂.dag.impl i).surface.modName = true := (List.mem_filter.mp hFilt).2
+    have hGet := runFrameProject_getElem?_eq_evalFrameObl p₂ (proposeReach p₂) maxBranches i
+    have hEntry := hSelProved i _ hSelI hGet
+    have hFrameNil : (frameTool p₂ (proposeReach p₂) maxBranches).run o = .exact [] := by
+      rcases List.mem_append.mp hoLoc with hEns | hCall
+      · rcases List.mem_map.mp hEns with ⟨mobl, hMobl, rfl⟩
+        have hOut : evalFrameObl p₂ (proposeReach p₂) maxBranches (.ensures i mobl) = .proved :=
+          hEntry.1 ⟨mobl, evalFrameObl p₂ (proposeReach p₂) maxBranches (.ensures i mobl)⟩
+            (List.mem_map_of_mem hMobl)
+        simp [frameTool, hOut, FrameOutcome.toVerdict]
+      · rcases List.mem_map.mp hCall with ⟨cobl, hCobl, rfl⟩
+        have hOut : evalFrameObl p₂ (proposeReach p₂) maxBranches (.call i cobl) = .proved :=
+          hEntry.2 ⟨cobl, evalFrameObl p₂ (proposeReach p₂) maxBranches (.call i cobl)⟩
+            (List.mem_map_of_mem hCobl)
+        simp [frameTool, hOut, FrameOutcome.toVerdict]
+    simp [verifiedPipelineTool, Tool.comp, hFrameNil, runAll]
+  exact fiber_refactor_no_rereview
+    (selectedModulesSpecExtractor sel proposeReach proposeRefute maxBranches)
+    Goal spec [] (fun _ h => by cases h) hCheckedSpec p₂ hSameSpec
+    (fun c hc => by
+      dsimp only [selectedModulesSpecExtractor, selectedModulesResidualObls] at hc
       rw [hNil] at hc
       cases hc)
 

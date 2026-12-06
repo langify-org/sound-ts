@@ -42,39 +42,97 @@ private def memName : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem τ Γ → List S
   | _, _, .there x, _ :: ns => memName x ns
   | _, _, .there x, []      => s!"#{canonicalMemIdx x + 1}"
 
-def prettyTerm {pol : BoundaryPolicy} {m : Mod} (names : List String) (depth : Nat := 0) :
+private def matchDepSndChain (impBase : Nat) :
+    ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ}, Term tsPrimSig pol m Γ τ → Option (Nat × Nat)
+  | _, _, _, _, .var x =>
+      let idx := canonicalMemIdx x
+      if idx ≥ impBase then some (idx - impBase, 0) else none
+  | _, _, _, _, .snd e =>
+      (matchDepSndChain impBase e).map fun (d, r) => (d, r + 1)
+  | _, _, _, _, _ => none
+
+private def lookupDepExport (depExports : List (String × List String)) (depOffset expIdx : Nat) :
+    Option String :=
+  match depExports[depOffset]? with
+  | some (depMod, expNames) =>
+      (expNames[expIdx]?).map fun expName => s!"{depMod}.{expName}"
+  | none => none
+
+private def isSimpleCallee {pol : BoundaryPolicy} {m : Mod} :
+    ∀ {Γ τ}, Term tsPrimSig pol m Γ τ → Bool
+  | _, _, .var _          => true
+  | _, _, .fst _          => true
+  | _, _, .app (.lam _) _ => false
+  | _, _, .app _ _        => true
+  | _, _, _               => false
+
+def prettyTerm {pol : BoundaryPolicy} {m : Mod} (names : List String) (depth : Nat := 0)
+    (depExports : List (String × List String) := []) (impBase : Nat := names.length) :
     ∀ {Γ τ}, Term tsPrimSig pol m Γ τ → String
   | _, _, .litInt n          => toString n
   | _, _, .litBool b         => if b then "true" else "false"
   | _, _, .lit c             => c.pretty
-  | _, _, .prim1 op e        => s!"({op.pretty}{prettyTerm names depth e})"
-  | _, _, .prim2 op e₁ e₂    => s!"({prettyTerm names depth e₁} {op.pretty} {prettyTerm names depth e₂})"
+  | _, _, .prim1 op e        => s!"({op.pretty}{prettyTerm names depth depExports impBase e})"
+  | _, _, .prim2 op e₁ e₂    => s!"({prettyTerm names depth depExports impBase e₁} {op.pretty} {prettyTerm names depth depExports impBase e₂})"
   | _, _, .pred1 op _        => Empty.elim op
-  | _, _, .pred2 op e₁ e₂    => s!"({prettyTerm names depth e₁} {op.pretty} {prettyTerm names depth e₂})"
-  | _, _, .addInt e₁ e₂      => s!"({prettyTerm names depth e₁} + {prettyTerm names depth e₂})"
-  | _, _, .eqInt e₁ e₂       => s!"({prettyTerm names depth e₁} === {prettyTerm names depth e₂})"
-  | _, _, .ltInt e₁ e₂       => s!"({prettyTerm names depth e₁} < {prettyTerm names depth e₂})"
+  | _, _, .pred2 op e₁ e₂    => s!"({prettyTerm names depth depExports impBase e₁} {op.pretty} {prettyTerm names depth depExports impBase e₂})"
+  | _, _, .addInt e₁ e₂      => s!"({prettyTerm names depth depExports impBase e₁} + {prettyTerm names depth depExports impBase e₂})"
+  | _, _, .eqInt e₁ e₂       => s!"({prettyTerm names depth depExports impBase e₁} === {prettyTerm names depth depExports impBase e₂})"
+  | _, _, .ltInt e₁ e₂       => s!"({prettyTerm names depth depExports impBase e₁} < {prettyTerm names depth depExports impBase e₂})"
   | _, _, .var x             => memName x names
-  | _, _, .pair e₁ e₂        => s!"({prettyTerm names depth e₁}, {prettyTerm names depth e₂})"
-  | _, _, .fst e             => s!"fst({prettyTerm names depth e})"
-  | _, _, .snd e             => s!"snd({prettyTerm names depth e})"
-  | _, _, .inl e             => s!"inl({prettyTerm names depth e})"
-  | _, _, .inr e             => s!"inr({prettyTerm names depth e})"
+  | _, _, .pair e₁ e₂        => s!"({prettyTerm names depth depExports impBase e₁}, {prettyTerm names depth depExports impBase e₂})"
+  | _, _, .fst e             =>
+      match (matchDepSndChain impBase e).bind (fun (d, r) => lookupDepExport depExports d r) with
+      | some qualName => qualName
+      | none          => s!"fst({prettyTerm names depth depExports impBase e})"
+  | _, _, .snd e             => s!"snd({prettyTerm names depth depExports impBase e})"
+  | _, _, .inl e             => s!"inl({prettyTerm names depth depExports impBase e})"
+  | _, _, .inr e             => s!"inr({prettyTerm names depth depExports impBase e})"
   | _, _, .caseSum e l r     =>
       let vl := s!"x{depth}"
       let vr := s!"y{depth}"
-      s!"match({prettyTerm names depth e}, {vl} => {prettyTerm (vl :: names) (depth + 1) l}, {vr} => {prettyTerm (vr :: names) (depth + 1) r})"
+      s!"match({prettyTerm names depth depExports impBase e}, {vl} => {prettyTerm (vl :: names) (depth + 1) depExports (impBase + 1) l}, {vr} => {prettyTerm (vr :: names) (depth + 1) depExports (impBase + 1) r})"
   | _, _, .nil               => "[]"
-  | _, _, .cons h t          => s!"[{prettyTerm names depth h} :: {prettyTerm names depth t}]"
-  | _, _, .foldr s z xs      => s!"foldr({prettyTerm names depth xs}, {prettyTerm names depth z}, {prettyTerm names depth s})"
+  | _, _, .cons h t          => s!"[{prettyTerm names depth depExports impBase h} :: {prettyTerm names depth depExports impBase t}]"
+  | _, _, .foldr s z xs      => s!"foldr({prettyTerm names depth depExports impBase xs}, {prettyTerm names depth depExports impBase z}, {prettyTerm names depth depExports impBase s})"
   | _, _, .lam body          =>
       let v := s!"v{depth}"
-      s!"({v} => {prettyTerm (v :: names) (depth + 1) body})"
-  | _, _, .app f a           => s!"({prettyTerm names depth f})({prettyTerm names depth a})"
-  | _, _, .ite c t f         => s!"({prettyTerm names depth c} ? {prettyTerm names depth t} : {prettyTerm names depth f})"
-  | _, _, .wrap tag _ e      => s!"wrap({tag}, {prettyTerm names depth e})"
-  | _, _, .trySeal tag _ p e => s!"trySeal({tag}, {prettyTerm names depth e} | {prettyTerm ["v"] 0 p})"
-  | _, _, .unwrap tag _ e    => s!"unwrap({tag}, {prettyTerm names depth e})"
+      s!"({v} => {prettyTerm (v :: names) (depth + 1) depExports (impBase + 1) body})"
+  | _, _, .app (.lam body) a =>
+      if termUsesVar 0 body then
+        match body with
+        | .var .here => prettyTerm names depth depExports impBase a
+        | _ =>
+            match a with
+            | .var x =>
+                prettyTerm (memName x names :: names) depth depExports (impBase + 1) body
+            | .fst inner =>
+                match (matchDepSndChain impBase inner).bind (fun (d, r) => lookupDepExport depExports d r) with
+                | some qualName =>
+                    prettyTerm (qualName :: names) depth depExports (impBase + 1) body
+                | none =>
+                    let v := s!"v{depth}"
+                    s!"(let {v} = {prettyTerm names depth depExports impBase a} in {prettyTerm (v :: names) (depth + 1) depExports (impBase + 1) body})"
+            | _ =>
+                let v := s!"v{depth}"
+                s!"(let {v} = {prettyTerm names depth depExports impBase a} in {prettyTerm (v :: names) (depth + 1) depExports (impBase + 1) body})"
+      else
+        prettyTerm ("_" :: names) depth depExports (impBase + 1) body
+  | _, _, .app f a           =>
+      let fStr := prettyTerm names depth depExports impBase f
+      let aStr := prettyTerm names depth depExports impBase a
+      if isSimpleCallee f then s!"{fStr}({aStr})" else s!"({fStr})({aStr})"
+  | _, _, .ite c (.litBool false) (.litBool true) =>
+      s!"(!{prettyTerm names depth depExports impBase c})"
+  | _, _, .ite c t (.litBool false) =>
+      s!"({prettyTerm names depth depExports impBase c} && {prettyTerm names depth depExports impBase t})"
+  | _, _, .ite c (.litBool true) f =>
+      s!"({prettyTerm names depth depExports impBase c} || {prettyTerm names depth depExports impBase f})"
+  | _, _, .ite c t f         =>
+      s!"({prettyTerm names depth depExports impBase c} ? {prettyTerm names depth depExports impBase t} : {prettyTerm names depth depExports impBase f})"
+  | _, _, .wrap tag _ e      => s!"wrap({tag}, {prettyTerm names depth depExports impBase e})"
+  | _, _, .trySeal tag _ p e => s!"trySeal({tag}, {prettyTerm names depth depExports impBase e} | {prettyTerm ["v"] 0 depExports 1 p})"
+  | _, _, .unwrap tag _ e    => s!"unwrap({tag}, {prettyTerm names depth depExports impBase e})"
 
 /-! ## 2. Deterministic Manifest & JSON Check Report -/
 
@@ -377,7 +435,7 @@ instance : ToJson CheckReportJson where
 
 private def wrapGateToJson? {pol : BoundaryPolicy} : MultiOwnerGate tsPrimSig pol → Option WrapGateJson
   | .wrapSite (m := m) (Γ := Γ) tag inner =>
-      some { ownerMod := m, tag := tag, envTys := formatEnvTys Γ, expr := prettyTerm [] 0 inner }
+      some { ownerMod := m, tag := tag, envTys := formatEnvTys Γ, expr := prettyTerm [] 0 [] 0 inner }
   | .trySealPred .. => none
 
 private def renderWrapGateLine (dumpIr : Bool) (g : WrapGateJson) : String :=
@@ -522,6 +580,28 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
 
+private def paramNamesForContract {pol : BoundaryPolicy} {surface : ModSurfaceMeta}
+    {impTys : List (RTy tsPrimSig)} (contracts : ModContractInfo pol surface impTys)
+    (fnName : String) (arity : Nat) : List String :=
+  match contracts.localObls.find? (fun o => o.fnName == fnName && o.paramNames.length == arity) with
+  | some o => o.paramNames
+  | none   =>
+      match contracts.callObls.find? (fun o => o.fnName == fnName && o.paramNames.length == arity) with
+      | some o => o.paramNames
+      | none   => placeholderParamNames arity
+
+private def formatNamedFnSig (sig : FnSig) (pNames : List String) : String :=
+  let ps := (pNames.zip sig.params).map fun (n, d) => s!"{n}: {d.pretty}"
+  s!"({String.intercalate ", " ps}) => {sig.ret.pretty}"
+
+private def truncateSpecExpr (maxLen : Nat) (s : String) : String :=
+  if s.length ≤ maxLen then s
+  else String.ofList (s.toList.take (maxLen - 3)) ++ "..."
+
+private def modDepExports (p : LinkedProject) (i : Fin p.numMods) : List (String × List String) :=
+  (p.dag.deps i).map fun depIdx =>
+    ((p.dag.impl depIdx).surface.modName, (p.dag.impl depIdx).surface.exports.map Prod.fst)
+
 mutual
   private def canonicalBaseTy : BaseTy → String
     | .str        => "str"
@@ -618,20 +698,35 @@ private def projectSpecToJson (ps : ProjectSpec) : Json := Json.mkObj [
   ]))
 ]
 
-private def buildSpecSurface (p : LinkedProject) (modList : List ModuleManifestJson) : SpecSurfaceJson :=
+private def buildSpecSurface (p : LinkedProject) : SpecSurfaceJson :=
   let items : List SpecItemJson :=
-    modList.flatMap fun m =>
-      let contractSpecs : List SpecItemJson := m.contracts.map fun c =>
-        let parts :=
-          (if c.hasReq then ["requires"] else []) ++
-          (if c.hasEns then ["ensures"] else [])
-        let tag := if parts.isEmpty then "contract" else String.intercalate " & " parts
-        { kind := "contract", modName := m.modName, fnName := c.fnName,
-          detail := s!"{c.sig} ({tag}; verify spec matches human intent)" }
-      let effSpecs : List SpecItemJson := m.effects.map fun e =>
-        let rowStr := formatEffRow e.allowedCaps e.allowedRes
-        { kind := "effect", modName := m.modName, fnName := e.fnName,
-          detail := s!"Eff<{rowStr}, {e.retTy}> (verify capability/resource row matches human intent)" }
+    (List.finRange p.numMods).flatMap fun i =>
+      let cm := p.dag.impl i
+      let sm := cm.surface
+      let depExports := modDepExports p i
+      let contractSpecs : List SpecItemJson := cm.contracts.exportContracts.filterMap fun (fnName, ⟨sig, ec⟩) =>
+        if ec.req.isLitTrue && ec.ens.isLitTrue then none
+        else
+          let pNames := paramNamesForContract cm.contracts fnName sig.params.length
+          let sigStr := formatNamedFnSig sig pNames
+          let reqPart :=
+            if ec.req.isLitTrue then []
+            else [s!"requires: {truncateSpecExpr 200 (prettyTerm (pNames ++ sm.depNames) 0 depExports pNames.length ec.req)}"]
+          let ensPart :=
+            if ec.ens.isLitTrue then []
+            else [s!"ensures: {truncateSpecExpr 200 (prettyTerm ("res" :: pNames ++ sm.depNames) 0 depExports (1 + pNames.length) ec.ens)}"]
+          some {
+            kind    := "contract"
+            modName := sm.modName
+            fnName  := fnName
+            detail  := String.intercalate " | " (sigStr :: (reqPart ++ ensPart))
+          }
+      let effSpecs : List SpecItemJson := cm.effFns.map fun fn =>
+        let pStr := String.intercalate ", " ((fn.paramNames.zip fn.paramTys).map fun (n, d) => s!"{n}: {d.pretty}")
+        let rowStr := formatEffRow fn.allowedCaps fn.allowedRes
+        let bTag := if fn.isBoundary then "[boundary] " else ""
+        { kind := "effect", modName := sm.modName, fnName := fn.fnName,
+          detail := s!"{bTag}({pStr}) => Eff<{rowStr}, {fn.retTy.pretty}>" }
       contractSpecs ++ effSpecs
   let nContracts := (items.filter fun s => s.kind == "contract").length
   let nEffects := (items.filter fun s => s.kind == "effect").length
@@ -812,17 +907,18 @@ def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJ
     let gates := (p.localWrapGates i).filterMap wrapGateToJson?
     let pbtRes := pbtResults.getD i.val
       { modIdx := i.val, grade := .proved, stratum := .platform, obligations := [] }
+    let depExports := modDepExports p i
     let contractJsons := cm.contracts.exportContracts.filterMap fun (fnName, ⟨sig, ec⟩) =>
       if ec.req.isLitTrue && ec.ens.isLitTrue then none
       else
-        let pNames := placeholderParamNames sig.params.length
+        let pNames := paramNamesForContract cm.contracts fnName sig.params.length
         some {
           fnName  := fnName
           sig     := sig.pretty
           hasReq  := !ec.req.isLitTrue
           hasEns  := !ec.ens.isLitTrue
-          reqExpr := if dumpIr then some (prettyTerm pNames 0 ec.req) else none
-          ensExpr := if dumpIr then some (prettyTerm ("res" :: pNames) 0 ec.ens) else none
+          reqExpr := if dumpIr then some (prettyTerm (pNames ++ sm.depNames) 0 depExports pNames.length ec.req) else none
+          ensExpr := if dumpIr then some (prettyTerm ("res" :: pNames ++ sm.depNames) 0 depExports (1 + pNames.length) ec.ens) else none
         }
     let oblJsons := pbtRes.obligations.map oblToJson
     let pureExportKinds : List (String × String) := sm.exports.map fun (n, s) =>
@@ -877,7 +973,7 @@ def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJ
             span     := o.span
           }
         else none
-  let specSurface := buildSpecSurface p modList
+  let specSurface := buildSpecSurface p
   let residual := buildResidualChecklist modList
   let manifestHeader :=
     "// SoundTS Verified Manifest (generated directly from Residual.Term IR)\n" ++
