@@ -1,5 +1,5 @@
 import Residual.Kernel.RefTy
-import Residual.Bridge.ContractBridge
+import Toolkit.Obligation
 import SoundTs.Model.Types
 
 /-!

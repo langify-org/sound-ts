@@ -1,4 +1,5 @@
-import Residual.Bridge.ValueEffect
+import Toolkit.ValEff
+import Toolkit.Transport
 import SoundTs.Model.Types
 import SoundTs.Model.Contract
 

@@ -249,31 +249,40 @@ private def auditedArithDecls : List Name := [
 def main : IO Unit := do
   initSearchPath (← findSysroot)
 
-  -- Rule 1a: SoundTs.Model.Cert — pure verification core (Init + Residual + SoundTs.Model only)
+  -- Rule 0: Toolkit.* — language-agnostic verification toolkit (Init + Residual + Toolkit ONLY; ZERO SoundTs/Lean/Std)
+  let _ ← checkRule "Rule 0a (Toolkit.Grade algebra-only)" `Toolkit.Grade fun s =>
+    inPrefix s "Init" || inPrefix s "Residual.Algebra" || s == "Toolkit.Grade"
+  let _ ← checkRule "Rule 0b (Toolkit.Transport effect-free)" `Toolkit.Transport fun s =>
+    (inPrefix s "Init" || inPrefix s "Residual" || s == "Toolkit.Transport") &&
+    !inPrefix s "Residual.Kernel.Effect" && !inPrefix s "Residual.Bridge.EffectBridge"
+  let _ ← checkRule "Rule 0c (Toolkit TS-agnostic)" `Toolkit fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit"
+
+  -- Rule 1a: SoundTs.Model.Cert — pure verification core (Init + Residual + Toolkit + SoundTs.Model only)
   let modelEnv ← checkRule "Rule 1a (Model isolation)" `SoundTs.Model.Cert fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model"
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model"
 
   -- Rule 1b: SoundTs.Model.Types — intensional/extensional/effect orthogonality (MUST NOT import Contract or Effect)
   let _ ← checkRule "Rule 1b (Types/Contract/Effect orthogonality)" `SoundTs.Model.Types fun s =>
-    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
+    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model") &&
     !inPrefix s "SoundTs.Model.Contract" && !inPrefix s "SoundTs.Model.Effect"
 
-  -- Rule 1c: SoundTs.Model.Effect — pure algebraic-effect core (Init + Residual + Model, below Project/Cert)
+  -- Rule 1c: SoundTs.Model.Effect — pure algebraic-effect core (Init + Residual + Toolkit + Model, below Project/Cert)
   let _ ← checkRule "Rule 1c (Model.Effect isolation)" `SoundTs.Model.Effect fun s =>
-    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model") &&
+    (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model") &&
     !inPrefix s "SoundTs.Model.Project" && !inPrefix s "SoundTs.Model.Cert"
 
   -- Rule 2a, 2b & 2c: SoundTs.Verify.{Discharge,Witness,Arith} — trusted Layer 2 verifiers
   let dischargeEnv ← checkRule "Rule 2a (Verify.Discharge isolation)" `SoundTs.Verify.Discharge fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
   let witnessEnv ← checkRule "Rule 2b (Verify.Witness isolation)" `SoundTs.Verify.Witness fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
   let arithEnv ← checkRule "Rule 2c (Verify.Arith isolation)" `SoundTs.Verify.Arith fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
 
   -- Rule 3: SoundTs.Ts.Cst — SoundTS-agnostic TS CST SDK
   let _ ← checkRule "Rule 3 (Ts.Cst agnostic)" `SoundTs.Ts.Cst fun s =>
-    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
+    !(inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
       inPrefix s "SoundTs.Frontend" || inPrefix s "SoundTs.Cli")
 
   -- Rule 4: SoundTs.Frontend.Ir — Init-only pure IR
@@ -282,7 +291,7 @@ def main : IO Unit := do
 
   -- Rule 5: SoundTs.Frontend.Extract — pure CST → Ir extractor
   let _ ← checkRule "Rule 5 (Extract boundary)" `SoundTs.Frontend.Extract fun s =>
-    !(inPrefix s "Residual" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
+    !(inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify" ||
       s == "SoundTs.Frontend.TypeRes" || s == "SoundTs.Frontend.Narrow" ||
       s == "SoundTs.Frontend.ElabExpr" || s == "SoundTs.Frontend.ElabEff" ||
       s == "SoundTs.Frontend.Elaborate" ||
@@ -290,30 +299,30 @@ def main : IO Unit := do
 
   -- Rule 6a: SoundTs.Frontend.TypeRes — Model + Ir ONLY (NO Lean/Std/Ts/Extract/Narrow/ElabExpr/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6a (Frontend.TypeRes boundary)" `SoundTs.Frontend.TypeRes fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes"
 
   -- Rule 6b: SoundTs.Frontend.Narrow — Model + Ir + TypeRes ONLY (NO Lean/Std/Ts/Extract/ElabExpr/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6b (Frontend.Narrow boundary)" `SoundTs.Frontend.Narrow fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" || s == "SoundTs.Frontend.Narrow"
 
   -- Rule 6c: SoundTs.Frontend.ElabExpr — Model + Ir + TypeRes + Narrow ONLY (NO Lean/Std/Ts/Extract/ElabEff/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6c (Frontend.ElabExpr boundary)" `SoundTs.Frontend.ElabExpr fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
       s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr"
 
   -- Rule 6d: SoundTs.Frontend.ElabEff — Model + Ir + TypeRes + Narrow + ElabExpr ONLY (NO Lean/Std/Ts/Extract/Elaborate/Verify/Cli)
   let _ ← checkRule "Rule 6d (Frontend.ElabEff boundary)" `SoundTs.Frontend.ElabEff fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
       s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr" ||
       s == "SoundTs.Frontend.ElabEff"
 
   -- Rule 6e: SoundTs.Frontend.Elaborate — pure Ir → VerifiedProject driver (NO Lean/Std/Ts/Extract/Verify/Cli)
   let _ ← checkRule "Rule 6e (Frontend.Elaborate boundary)" `SoundTs.Frontend.Elaborate fun s =>
-    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "SoundTs.Model" ||
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" ||
       s == "SoundTs.Frontend.Ir" || s == "SoundTs.Frontend.TypeRes" ||
       s == "SoundTs.Frontend.Narrow" || s == "SoundTs.Frontend.ElabExpr" ||
       s == "SoundTs.Frontend.ElabEff" || s == "SoundTs.Frontend.Elaborate"
@@ -394,4 +403,4 @@ def main : IO Unit := do
   let nArith     ← checkAxioms arithEnv     "SoundTs.Verify.Arith"     auditedArithDecls
   let nTotal := nModel + nDischarge + nWitness + nArith
 
-  IO.println s!"AUDIT PASSED: 8/8 layer rule groups (17 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 9/9 layer rule groups (20 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

@@ -1,9 +1,12 @@
 name = "sound_ts"
-defaultTargets = ["SoundTs", "sound-ts-kernel"]
+defaultTargets = ["Toolkit", "SoundTs", "sound-ts-kernel"]
 
 [[require]]
 name = "residual"
 path = "../residual-verification"
+
+[[lean_lib]]
+name = "Toolkit"
 
 [[lean_lib]]
 name = "SoundTs"
