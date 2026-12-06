@@ -43,6 +43,7 @@ open Residual
 inductive OblVerdict where
   | proved
   | tested
+  | sparse
   | vacuous
   | abstractFail
   | refuted
@@ -51,6 +52,7 @@ inductive OblVerdict where
 def OblVerdict.pretty : OblVerdict → String
   | .proved       => "PROVED"
   | .tested       => "TESTED"
+  | .sparse       => "SPARSE"
   | .vacuous      => "VACUOUS"
   | .abstractFail => "ABSTRACT_FAIL"
   | .refuted      => "REFUTED"
@@ -58,9 +60,10 @@ def OblVerdict.pretty : OblVerdict → String
 def OblVerdict.rank : OblVerdict → Nat
   | .proved       => 0
   | .tested       => 1
-  | .vacuous      => 2
-  | .abstractFail => 3
-  | .refuted      => 4
+  | .sparse       => 2
+  | .vacuous      => 3
+  | .abstractFail => 4
+  | .refuted      => 5
 
 def OblVerdict.join (a b : OblVerdict) : OblVerdict :=
   if a.rank ≤ b.rank then b else a
@@ -108,6 +111,7 @@ structure ClaimCheckResult where
 structure ClaimCounts where
   proved  : Nat := 0
   tested  : Nat := 0
+  sparse  : Nat := 0
   vacuous : Nat := 0
   refuted : Nat := 0
   deriving Repr, DecidableEq
@@ -1363,10 +1367,11 @@ private def runConcreteAndAbstract (p : VerifiedProject) (i : Fin p.numMods) (ob
         trials := trials, valid := valid, counterexample := some cex }
   | .ok (trials, valid, validSamples) =>
       if valid < minValid then
-        -- Vacuous/sparse precondition (< minValid distinct reaching inputs): spec defect `[S]` (never `[T]`/`[P]`)
+        -- Empirical PBT coverage starvation (< minValid distinct reaching inputs): `[T]` SPARSE
+        -- (NOT a proved spec defect — proved unsatisfiability is `FrameOutcome.vacuous` → `VACUOUS [S]`)
         { kind := ometa.kind, fnName := ometa.fnName,
           calleeMod := ometa.calleeMod?, calleeName := ometa.calleeName?,
-          verdict := .vacuous, stratum := .spec,
+          verdict := .sparse, stratum := .testing,
           trials := trials, valid := valid }
       else
         -- Abstract Mode (undocumented implementation dependency detector)
@@ -1594,15 +1599,32 @@ private structure SymLocalInfo where
   localStrat : Stratum
 
 /-- Verify all contract obligations (`ensures` `ModObl` + unified `callRequires`/`refinement` `CallObl`)
-    across `p.dag` in topological order by directly running the O(n) selective-frame engine
-    (`Verify.Arith.{evalModEnsuresFrame, evalFrameCall, modCutAllowOfOutcomes,
-    buildSelectiveSymTableStep}`, definitionally matching `buildFramePrefix` / `frameTool`)
-    and `Verify.Witness.checkProjectOblWitness` (`projectWitnessTool`), while propagating
-    weakest-link graded trust strata across BOTH runtime `deps` AND type-only `specDepNames` via
-    `Residual.checklistStratum` and `Residual.Stratum.join`, and preserving downward non-laundering
-    in the per-claim grading ledger over `fnDeps`. -/
+    across `p.dag` in topological order by **directly invoking Layer 2's O(n) certified
+    `Verify.Arith.runFrameProject`** (proved equal to `frameTool` by
+    `runFrameProject_getElem?_eq_evalFrameObl` & `runFrameProject_proved_sound`) and
+    `Verify.Witness.checkProjectOblWitness` (`projectWitnessTool`), then running Layer-3
+    Stage-2 `[T]` fallback / Concrete+Abstract PBT strictly over `.residual` items while
+    propagating weakest-link graded trust strata across runtime `deps` and `specDepNames`. -/
 def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run do
-  let mut symTbl : ProjectSymTable p := ⟨#[], [], 0⟩
+  let poolsByMod : Array ScrapedPools :=
+    (Array.range p.numMods).mapIdx fun idx _ =>
+      if h : idx < p.numMods then scrapeTransitiveMods p ⟨idx, h⟩ else {}
+  let proposeReach : ReachProposer p := fun j mobl =>
+    let jPools := poolsByMod.getD j.val {}
+    let oblPools := ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
+      (scrapeRefParams mobl.paramRefs)
+    let depEnv := p.evalDepEnv j
+    let resolveEnv := p.resolvePredEnv j
+    let evalReach : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
+      fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
+        (evalPath (ρ := fun _ => Unit) mobl.obl.path
+          (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
+    findReachWitness p j (mobl.spanLine * 1009 + mobl.spanCol) mobl.fnName mobl.paramRefs
+      oblPools jPools evalReach 256
+  -- Single O(n) certified Layer-2 pass: ALL `[P]`, `REFUTED [P]`, and `VACUOUS [S]` outcomes
+  -- originate unconditionally here; Layer 3 never builds a `[P]` symbolic table!
+  let frameResults := runFrameProject p proposeReach arithMaxBranches
+  -- Layer-3 `[T]`-only Stage-2 conditional A-G table (strictly locked to `.tested` / `.testing`)
   let mut agTbl : ProjectSymTable p := ⟨#[], [], 0⟩
   let mut hasTestedUpstream : Bool := false
   let mut results : Array ModPbtResult := Array.mkEmpty p.numMods
@@ -1615,26 +1637,21 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
     let cm := p.dag.impl i
     let sm := cm.surface
     let modName := sm.modName
-    let projectPools := scrapeTransitiveMods p i
-    let proposeReach : ReachProposer p := fun j mobl =>
-      let jPools := if j = i then projectPools else scrapeTransitiveMods p j
-      let oblPools := ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
-        (scrapeRefParams mobl.paramRefs)
-      let depEnv := p.evalDepEnv j
-      let resolveEnv := p.resolvePredEnv j
-      let evalReach : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
-        fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
-          (evalPath (ρ := fun _ => Unit) mobl.obl.path
-            (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
-      findReachWitness p j (mobl.spanLine * 1009 + mobl.spanCol) mobl.fnName mobl.paramRefs
-        oblPools jPools evalReach 256
+    let projectPools := poolsByMod.getD idx {}
     let agOpt : Option (ProjectSymTable p) := if hasTestedUpstream then some agTbl else none
-    let ensOutcomes := evalModEnsuresFrame p symTbl i proposeReach arithMaxBranches
+    let (ensOutcomes, callOutcomes) :
+        List (Σ mobl : ModObl p.pol (p.dag.impl i).impTys, FrameOutcome p (.ensures i mobl)) ×
+        List (Σ cobl : CallObl p.pol (p.dag.impl i).impTys, FrameOutcome p (.call i cobl)) :=
+      match frameResults[idx]? with
+      | some ⟨j, outcomes⟩ =>
+          if hEq : j = i then
+            (hEq ▸ outcomes.ensures, hEq ▸ outcomes.calls)
+          else ([], [])
+      | none => ([], [])
     let localOblResults := (ensOutcomes.zipIdx).map fun (⟨mobl, fOut⟩, oIdx) =>
       finishModObl p i oIdx mobl fOut proposeReach projectPools agOpt
     let callOffset := cm.contracts.localObls.length
-    let callOblResults := (cm.contracts.callObls.zipIdx).map fun (cobl, cIdx) =>
-      let fOut := evalFrameCall p symTbl i cobl arithMaxBranches
+    let callOblResults := (callOutcomes.zipIdx).map fun (⟨cobl, fOut⟩, cIdx) =>
       finishCallObl p i (callOffset + cIdx) cobl fOut projectPools agOpt
     let oblResults := localOblResults ++ callOblResults
     let localGrade := oblResults.foldl (fun g r => g.join r.verdict) .proved
@@ -1757,22 +1774,18 @@ def verifyProjectContracts (p : VerifiedProject) : Array ModPbtResult := Id.run 
         some c.fnName
       else none
     if idx + 1 < p.numMods then
-      -- Canonical O(n) selective-frame step matching `Verify.Arith.buildFramePrefix` / `frameTool`!
+      -- Layer-3 `[T]`-only Stage-2 conditional A-G table step (NEVER used for `[P]`)
       let allowCutP := modCutAllowOfOutcomes ensOutcomes
-      let nextSymTbl := buildSelectiveSymTableStep p allowCutP i symTbl
-      if hasTestedUpstream || !modTested.isEmpty then
-        let allowCutPT := fun name => allowCutP name || modTested.contains name
-        let prevAgTbl := if hasTestedUpstream then agTbl else symTbl
-        agTbl := buildSelectiveSymTableStep p allowCutPT i prevAgTbl
+      let allowCutPT := fun name => allowCutP name || modTested.contains name
+      agTbl := buildSelectiveSymTableStep p allowCutPT i agTbl
+      if !modTested.isEmpty then
         hasTestedUpstream := true
-      else
-        agTbl := nextSymTbl
-      symTbl := nextSymTbl
 
     let claimCounts : ClaimCounts := modClaims.foldl (fun acc c =>
       match c.grade with
       | .proved                    => { acc with proved  := acc.proved + 1 }
       | .tested                    => { acc with tested  := acc.tested + 1 }
+      | .sparse                    => { acc with sparse  := acc.sparse + 1 }
       | .vacuous                   => { acc with vacuous := acc.vacuous + 1 }
       | .abstractFail | .refuted   => { acc with refuted := acc.refuted + 1 }) {}
 

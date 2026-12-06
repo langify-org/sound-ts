@@ -552,11 +552,12 @@ abbrev VerifiedProject.resolvePredEnv (p : VerifiedProject) (selfIdx : Fin p.num
     PredEnvResolver :=
   p.resolvePredEnvOf p.eval selfIdx
 
-/-- Callee dependency environment resolver under an arbitrary family of module export values `modVal`. -/
-def VerifiedProject.resolveCalleeDepEnvOf (p : VerifiedProject)
-    (modVal : ∀ j : Fin p.numMods, SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl j).surface.exports))
+/-- Callee dependency environment resolver under an arbitrary `ρ`-indexed family of module export
+    values `modVal`. -/
+def VerifiedProject.resolveCalleeDepEnvOf {ρ : String → Type} (p : VerifiedProject)
+    (modVal : ∀ j : Fin p.numMods, SemTy ρ (exportsToRTy (p.dag.impl j).surface.exports))
     (i : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl i).impTys) :
-    Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
+    Option (SemEnv ρ cobl.calleeImpTys) :=
   let targetIdx? : Option (Fin p.numMods) :=
     match cobl.calleeDepIdx? with
     | none   => some i
@@ -568,7 +569,7 @@ def VerifiedProject.resolveCalleeDepEnvOf (p : VerifiedProject)
         some (hImp ▸ p.depEnvOf modVal calleeIdx)
       else none
 
-/-- Resolve a `CallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p`. -/
+/-- Resolve a `CallObl`'s callee dependency environment `SemEnv _ cobl.calleeImpTys` from `p` at `ρ = Unit`. -/
 abbrev VerifiedProject.resolveCalleeDepEnv? (p : VerifiedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SemEnv (fun _ => Unit) cobl.calleeImpTys) :=
@@ -1006,6 +1007,194 @@ theorem VerifiedProject.evalEffMod_export_fn_eq (p : VerifiedProject) (root : Fi
   exact (RTy.rel_iff_transportNoVar (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
       (fun _ _ _ => True) sig.ret.toRTy (DataTy.toRTy_noVar sig.ret) _ _).mp
     (applyArgs_rel (fun _ _ inner => inner) sig.params hfRel hArgsRel)
+
+private theorem dataTy_list_noVar (ps : List DataTy) :
+    ∀ σ ∈ ps.map DataTy.toRTy, σ.noVar = true := by
+  intro σ hσ
+  rcases List.mem_map.mp hσ with ⟨d, _, rfl⟩
+  exact DataTy.toRTy_noVar d
+
+private theorem relEnv_iff_transportNoVar {ρ₁ ρ₂ : String → Type}
+    (Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop) :
+    ∀ {Γ : List (RTy tsPrimSig)} (hNoVar : ∀ σ ∈ Γ, σ.noVar = true)
+      (env₁ : SemEnv ρ₁ Γ) (env₂ : SemEnv ρ₂ Γ),
+      RelEnv Rvar (fun _ _ inner => inner) env₁ env₂ ↔ transportSemEnvNoVar hNoVar env₁ = env₂
+  | [], _, (), () => ⟨fun _ => rfl, fun _ => trivial⟩
+  | τ :: Γ, hNoVar, (v₁, r₁), (v₂, r₂) => by
+      have hτ : τ.noVar = true := hNoVar τ (List.mem_cons_self ..)
+      have hΓ : ∀ σ ∈ Γ, σ.noVar = true := fun σ hσ => hNoVar σ (List.mem_cons_of_mem _ hσ)
+      constructor
+      · rintro ⟨hv, hr⟩
+        exact Prod.ext
+          ((RTy.rel_iff_transportNoVar Rvar τ hτ v₁ v₂).mp hv)
+          ((relEnv_iff_transportNoVar Rvar hΓ r₁ r₂).mp hr)
+      · intro hEq
+        rcases Prod.mk.inj hEq with ⟨hv, hr⟩
+        exact ⟨(RTy.rel_iff_transportNoVar Rvar τ hτ v₁ v₂).mpr hv,
+               (relEnv_iff_transportNoVar Rvar hΓ r₁ r₂).mpr hr⟩
+
+private theorem tupleToEnv_rel {ρ₁ ρ₂ : String → Type}
+    (Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop) (Rbox : BoxRel (sig := tsPrimSig) ρ₁ ρ₂) :
+    ∀ (ps : List DataTy)
+      {t₁ : SemTy ρ₁ (paramsTupleRTy ps)} {t₂ : SemTy ρ₂ (paramsTupleRTy ps)},
+      Rel Rvar Rbox (paramsTupleRTy ps) t₁ t₂ →
+      RelEnv Rvar Rbox (tupleToEnv ps t₁) (tupleToEnv ps t₂)
+  | [],      (),       (),       _       => trivial
+  | _ :: ps, (_, _),   (_, _),   ⟨h1, h2⟩ => ⟨h1, tupleToEnv_rel Rvar Rbox ps h2⟩
+
+/-- Resolve a `CallObl`'s callee dependency environment `SemEnv tsEffTypeEnv cobl.calleeImpTys` from `p`. -/
+abbrev VerifiedProject.resolveCalleeDepEnvEff? (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys) :
+    Option (SemEnv tsEffTypeEnv cobl.calleeImpTys) :=
+  p.resolveCalleeDepEnvOf p.evalEffMod i cobl
+
+private theorem evalPath_rel_rev {ρ₁ ρ₂ : String → Type}
+    {pol : BoundaryPolicy} {m : Mod}
+    (Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop) :
+    ∀ {Γ Δ : List (RTy tsPrimSig)}
+      (pf : PathFrame tsPrimSig pol m Γ Δ)
+      {env₁ : SemEnv ρ₁ Γ} {env₂ : SemEnv ρ₂ Γ}
+      {δ₂ : SemEnv ρ₂ Δ},
+      RelEnv Rvar (fun _ _ inner => inner) env₁ env₂ →
+      evalPath (ρ := ρ₂) pf env₂ = some δ₂ →
+      ∃ δ₁ : SemEnv ρ₁ Δ,
+        evalPath (ρ := ρ₁) pf env₁ = some δ₁ ∧
+        RelEnv Rvar (fun _ _ inner => inner) δ₁ δ₂
+  | _, _, .nil, _, _, _, hEnv, hEval => by
+      cases Option.some.inj hEval
+      exact ⟨_, rfl, hEnv⟩
+  | _, _, .assumeTrue c rest, env₁, env₂, δ₂, hEnv, hEval => by
+      have hc : denote (ρ := ρ₁) c env₁ = denote (ρ := ρ₂) c env₂ :=
+        fundamental_theorem Rvar (fun _ _ inner => inner) c (respectsRel_id Rvar c) env₁ env₂ hEnv
+      dsimp [evalPath] at hEval ⊢
+      rw [hc]
+      split at hEval
+      · rename_i hTrue
+        simp only [hTrue, ↓reduceIte]
+        exact evalPath_rel_rev Rvar rest hEnv hEval
+      · cases hEval
+  | _, _, .assumeFalse c rest, env₁, env₂, δ₂, hEnv, hEval => by
+      have hc : denote (ρ := ρ₁) c env₁ = denote (ρ := ρ₂) c env₂ :=
+        fundamental_theorem Rvar (fun _ _ inner => inner) c (respectsRel_id Rvar c) env₁ env₂ hEnv
+      dsimp [evalPath] at hEval ⊢
+      rw [hc]
+      split at hEval
+      · rename_i hFalse
+        simp only [hFalse, ↓reduceIte]
+        exact evalPath_rel_rev Rvar rest hEnv hEval
+      · cases hEval
+  | _, _, .bindLet rhs rest, env₁, env₂, δ₂, hEnv, hEval => by
+      have hRhs : Rel Rvar (fun _ _ inner => inner) _ (denote (ρ := ρ₁) rhs env₁) (denote (ρ := ρ₂) rhs env₂) :=
+        fundamental_theorem Rvar (fun _ _ inner => inner) rhs (respectsRel_id Rvar rhs) env₁ env₂ hEnv
+      exact evalPath_rel_rev Rvar rest ⟨hRhs, hEnv⟩ hEval
+  | _, _, .assumeInl scrut rest, env₁, env₂, δ₂, hEnv, hEval => by
+      have hScrut := fundamental_theorem Rvar (fun _ _ inner => inner) scrut
+        (respectsRel_id Rvar scrut) env₁ env₂ hEnv
+      dsimp [evalPath] at hEval ⊢
+      cases h1 : denote (ρ := ρ₁) scrut env₁ <;> cases h2 : denote (ρ := ρ₂) scrut env₂ <;>
+        simp [h1, h2, Rel] at hScrut hEval
+      exact evalPath_rel_rev Rvar rest ⟨hScrut, hEnv⟩ hEval
+  | _, _, .assumeInr scrut rest, env₁, env₂, δ₂, hEnv, hEval => by
+      have hScrut := fundamental_theorem Rvar (fun _ _ inner => inner) scrut
+        (respectsRel_id Rvar scrut) env₁ env₂ hEnv
+      dsimp [evalPath] at hEval ⊢
+      cases h1 : denote (ρ := ρ₁) scrut env₁ <;> cases h2 : denote (ρ := ρ₂) scrut env₂ <;>
+        simp [h1, h2, Rel] at hScrut hEval
+      exact evalPath_rel_rev Rvar rest ⟨hScrut, hEnv⟩ hEval
+
+private theorem cast_relEnv_eq {ρ₁ ρ₂ : String → Type}
+    {Rvar : ∀ x, ρ₁ x → ρ₂ x → Prop} {Rbox : BoxRel (sig := tsPrimSig) ρ₁ ρ₂}
+    {Γ₁ Γ₂ : List (RTy tsPrimSig)} (hEq : Γ₁ = Γ₂)
+    {e₁ : SemEnv ρ₁ Γ₁} {e₂ : SemEnv ρ₂ Γ₁} (h : RelEnv Rvar Rbox e₁ e₂) :
+    RelEnv Rvar Rbox (hEq ▸ e₁) (hEq ▸ e₂) := by
+  subst hEq; exact h
+
+/-- **Effect-Interpretation `CallObl` Client Theorem (`VerifiedProject.callOblHolds_eff`)**:
+    closes the `ρ`-independence bridge end-to-end for `CallObl`s (including `callRequires` and
+    `refinement` obligations emitted from `Eff.do` bodies). Any `CallObl` proved at the pure
+    interpretation `p.evalDepEnv` (`ρ = Unit`, discharged by `frameTool` / `verifiedPipelineTool`)
+    holds unconditionally under the effectful interpretation `p.evalDepEnvEff` /
+    `p.resolveCalleeDepEnvEff?` (`ρ = tsEffTypeEnv`)! -/
+theorem VerifiedProject.callOblHolds_eff (p : VerifiedProject) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (h : p.callOblHolds i cobl) :
+    ∃ calleeDepEnvEff : SemEnv tsEffTypeEnv cobl.calleeImpTys,
+      p.resolveCalleeDepEnvEff? i cobl = some calleeDepEnvEff ∧
+      ∀ (paramEnvEff : SemEnv tsEffTypeEnv (cobl.paramTys.map DataTy.toRTy))
+        (δEff : SemEnv tsEffTypeEnv cobl.gateΓ),
+        cobl.paramRefs.allValidAt (p.resolvePredEnv i)
+          (transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit)
+            (dataTy_list_noVar cobl.paramTys) paramEnvEff) = true →
+        evalPath (ρ := tsEffTypeEnv) cobl.path (appendEnv paramEnvEff (p.evalDepEnvEff i)) = some δEff →
+        denote (ρ := tsEffTypeEnv) cobl.calleeReq
+          (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := tsEffTypeEnv) cobl.argsTerm δEff))
+            calleeDepEnvEff) = true := by
+  rcases h with ⟨calleeDepEnv, hRes, hHolds⟩
+  have hResPair :
+      ∃ calleeDepEnvEff : SemEnv tsEffTypeEnv cobl.calleeImpTys,
+        p.resolveCalleeDepEnvEff? i cobl = some calleeDepEnvEff ∧
+        RelEnv (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+          (fun _ _ _ => True) (fun _ _ inner => inner) calleeDepEnv calleeDepEnvEff := by
+    dsimp [VerifiedProject.resolveCalleeDepEnv?, VerifiedProject.resolveCalleeDepEnvEff?,
+      VerifiedProject.resolveCalleeDepEnvOf] at hRes ⊢
+    cases hTarget : (match cobl.calleeDepIdx? with
+      | none   => some i
+      | some k => if hLt : k < p.numMods then some ⟨k, hLt⟩ else none) with
+    | none => simp [hTarget] at hRes
+    | some calleeIdx =>
+        simp only [hTarget] at hRes ⊢
+        split at hRes
+        · rename_i hImp
+          simp only [hImp, ↓reduceDIte]
+          cases Option.some.inj hRes
+          refine ⟨hImp ▸ p.evalDepEnvEff calleeIdx, rfl, ?_⟩
+          exact cast_relEnv_eq hImp <|
+            (relEnv_iff_transportNoVar (fun _ _ _ => True)
+              (p.impTys_noVar calleeIdx) (p.evalDepEnv calleeIdx) (p.evalDepEnvEff calleeIdx)).mpr
+              (p.evalDepEnvEff_eq_transport_evalDepEnv calleeIdx)
+        · cases hRes
+  rcases hResPair with ⟨calleeDepEnvEff, hResEff, hCalleeRel⟩
+  refine ⟨calleeDepEnvEff, hResEff, fun paramEnvEff δEff hValid hPathEff => ?_⟩
+  let paramEnvUnit : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy) :=
+    transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit)
+      (dataTy_list_noVar cobl.paramTys) paramEnvEff
+  have hParamRel : RelEnv (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+      (fun _ _ _ => True) (fun _ _ inner => inner) paramEnvUnit paramEnvEff := by
+    apply (relEnv_iff_transportNoVar (fun _ _ _ => True) (dataTy_list_noVar cobl.paramTys) _ _).mpr
+    have hInv : ∀ {Γ : List (RTy tsPrimSig)} (hNV : ∀ σ ∈ Γ, σ.noVar = true)
+        (env : SemEnv tsEffTypeEnv Γ),
+        transportSemEnvNoVar (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv) hNV
+          (transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit) hNV env) = env := by
+      intro Γ hNV env
+      induction Γ with
+      | nil => cases env; rfl
+      | cons τ Γ ih =>
+          rcases env with ⟨v, r⟩
+          exact Prod.ext
+            (RTy.transportNoVar_inv τ (hNV τ (List.mem_cons_self ..)) v)
+            (ih (fun σ hσ => hNV σ (List.mem_cons_of_mem _ hσ)) r)
+    exact hInv (dataTy_list_noVar cobl.paramTys) paramEnvEff
+  have hCallerRel : RelEnv (ρ₁ := fun _ => Unit) (ρ₂ := tsEffTypeEnv)
+      (fun _ _ _ => True) (fun _ _ inner => inner) (p.evalDepEnv i) (p.evalDepEnvEff i) :=
+    (relEnv_iff_transportNoVar (fun _ _ _ => True) (p.impTys_noVar i) _ _).mpr
+      (p.evalDepEnvEff_eq_transport_evalDepEnv i)
+  rcases evalPath_rel_rev (fun _ _ _ => True) cobl.path
+      (relEnv_append hParamRel hCallerRel) hPathEff with ⟨δUnit, hPathUnit, hδRel⟩
+  have hUnitTrue := hHolds paramEnvUnit δUnit hValid hPathUnit
+  have hArgsRel := fundamental_theorem (fun _ _ _ => True) (fun _ _ inner => inner)
+    cobl.argsTerm (respectsRel_id _ cobl.argsTerm) δUnit δEff hδRel
+  have hReqEq :
+      denote (ρ := fun _ => Unit) cobl.calleeReq
+        (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := fun _ => Unit) cobl.argsTerm δUnit))
+          calleeDepEnv) =
+      denote (ρ := tsEffTypeEnv) cobl.calleeReq
+        (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := tsEffTypeEnv) cobl.argsTerm δEff))
+          calleeDepEnvEff) :=
+    fundamental_theorem (fun _ _ _ => True) (fun _ _ inner => inner) cobl.calleeReq
+      (respectsRel_id _ cobl.calleeReq) _ _
+      (relEnv_append (tupleToEnv_rel (fun _ _ _ => True) (fun _ _ inner => inner) cobl.calleeParams hArgsRel)
+        hCalleeRel)
+  exact hReqEq.symm.trans hUnitTrue
 
 private theorem buildSemEnvEff_rel_of_deps
     (Rvar : ∀ x, tsEffTypeEnv x → tsEffTypeEnv x → Prop)

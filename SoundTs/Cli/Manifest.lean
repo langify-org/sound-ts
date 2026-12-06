@@ -200,6 +200,7 @@ structure ClaimReportJson where
 structure ClaimCountsJson where
   proved  : Nat := 0
   tested  : Nat := 0
+  sparse  : Nat := 0
   vacuous : Nat := 0
   refuted : Nat := 0
   deriving Repr, ToJson
@@ -245,38 +246,68 @@ instance : ToJson ModuleManifestJson where
     ("obligations",     toJson m.obligations)
   ]
 
-structure SpecResidualJson where
+structure SpecItemJson where
   kind    : String
   modName : String
   fnName  : String
   detail  : String
-  defect  : Option String := none
-  span    : Option ContractSpanJson := none
-  deriving Repr
+  deriving Repr, ToJson
 
-instance : ToJson SpecResidualJson where
-  toJson s :=
-    Json.mkObj ([
-      ("kind",    toJson s.kind),
-      ("modName", toJson s.modName),
-      ("fnName",  toJson s.fnName),
-      ("detail",  toJson s.detail)
-    ] ++ optField "defect" s.defect ++ optField "span" s.span)
+structure SpecCountsJson where
+  total     : Nat := 0
+  contracts : Nat := 0
+  effects   : Nat := 0
+  deriving Repr, ToJson
 
-structure TestingResidualJson where
-  modName        : String
+structure SpecSurfaceJson where
+  counts : SpecCountsJson
+  items  : List SpecItemJson
+  deriving Repr, ToJson
+
+structure DefectResidualJson where
   kind           : String
+  stratum        : String
+  modName        : String
+  oblKind        : String
   fnName         : String
   calleeMod      : Option String := none
   calleeName     : Option String := none
-  verdict        : String
-  trials         : Nat
-  valid          : Nat
+  detail         : String
+  trials         : Nat := 0
+  valid          : Nat := 0
   span           : ContractSpanJson := {}
   abstractDetail : Option String := none
   deriving Repr
 
-instance : ToJson TestingResidualJson where
+instance : ToJson DefectResidualJson where
+  toJson d :=
+    Json.mkObj ([
+      ("kind",    toJson d.kind),
+      ("stratum", toJson d.stratum),
+      ("modName", toJson d.modName),
+      ("oblKind", toJson d.oblKind),
+      ("fnName",  toJson d.fnName),
+      ("detail",  toJson d.detail),
+      ("trials",  toJson d.trials),
+      ("valid",   toJson d.valid),
+      ("span",    toJson d.span)
+    ] ++ optField "calleeMod" d.calleeMod
+      ++ optField "calleeName" d.calleeName
+      ++ optField "abstractDetail" d.abstractDetail)
+
+structure KernelResidualJson where
+  modName    : String
+  kind       : String
+  fnName     : String
+  calleeMod  : Option String := none
+  calleeName : Option String := none
+  verdict    : String
+  trials     : Nat
+  valid      : Nat
+  span       : ContractSpanJson := {}
+  deriving Repr
+
+instance : ToJson KernelResidualJson where
   toJson t :=
     Json.mkObj ([
       ("modName", toJson t.modName),
@@ -287,10 +318,9 @@ instance : ToJson TestingResidualJson where
       ("valid",   toJson t.valid),
       ("span",    toJson t.span)
     ] ++ optField "calleeMod" t.calleeMod
-      ++ optField "calleeName" t.calleeName
-      ++ optField "abstractDetail" t.abstractDetail)
+      ++ optField "calleeName" t.calleeName)
 
-structure ExternalResidualJson where
+structure EnvResidualJson where
   kind    : String
   name    : String
   modules : List String := []
@@ -299,18 +329,19 @@ structure ExternalResidualJson where
   deriving Repr, ToJson
 
 structure ResidualCountsJson where
-  spec           : Nat := 0
-  specVacuous    : Nat := 0
-  testing        : Nat := 0
-  external       : Nat := 0
-  externalActive : Nat := 0
+  defects    : Nat := 0
+  vacuous    : Nat := 0
+  sparse     : Nat := 0
+  kernel     : Nat := 0
+  env        : Nat := 0
+  envChecked : Nat := 0
   deriving Repr, ToJson
 
 structure ResidualChecklistJson where
-  counts   : ResidualCountsJson
-  spec     : List SpecResidualJson
-  testing  : List TestingResidualJson
-  external : List ExternalResidualJson
+  counts  : ResidualCountsJson
+  defects : List DefectResidualJson
+  kernel  : List KernelResidualJson
+  env     : List EnvResidualJson
   deriving Repr, ToJson
 
 structure CheckReportJson where
@@ -322,6 +353,7 @@ structure CheckReportJson where
   totalWrapGates   : Nat
   refuted          : List OblReportJson
   abstractFailures : List OblReportJson
+  spec             : SpecSurfaceJson
   residual         : ResidualChecklistJson
   diagnostics      : List ContractDiagJson
   deriving Repr
@@ -337,6 +369,7 @@ instance : ToJson CheckReportJson where
       ("totalWrapGates",   toJson r.totalWrapGates),
       ("refuted",          toJson r.refuted),
       ("abstractFailures", toJson r.abstractFailures),
+      ("spec",             toJson r.spec),
       ("residual",         toJson r.residual)
     ]
     let withDiags :=
@@ -396,7 +429,8 @@ private def renderOblLine (o : OblReportJson) : String :=
     | some d => s!" ({d})"
     | none   => ""
   let vacPart :=
-    if o.verdict == "VACUOUS" then " [WARNING: vacuous/sparse precondition]"
+    if o.verdict == "VACUOUS" then " [WARNING: proved unsatisfiable precondition]"
+    else if o.verdict == "SPARSE" then " [WARNING: sparse precondition (< minValid PBT samples)]"
     else ""
   base ++ cexPart ++ absPart ++ vacPart
 
@@ -419,6 +453,7 @@ private def claimToJson (c : ClaimCheckResult) : ClaimReportJson := {
 private def claimCountsToJson (cc : ClaimCounts) : ClaimCountsJson := {
   proved  := cc.proved
   tested  := cc.tested
+  sparse  := cc.sparse
   vacuous := cc.vacuous
   refuted := cc.refuted
 }
@@ -442,12 +477,13 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
   let claimSummaryParts : List String :=
     (if mm.claimCounts.proved > 0 then [s!"{mm.claimCounts.proved} [P]"] else []) ++
     (if mm.claimCounts.tested > 0 then [s!"{mm.claimCounts.tested} [T]"] else []) ++
+    (if mm.claimCounts.sparse > 0 then [s!"{mm.claimCounts.sparse} [T] (sparse)"] else []) ++
     (if mm.claimCounts.vacuous > 0 then [s!"{mm.claimCounts.vacuous} [S] (vacuous)"] else []) ++
     (if mm.claimCounts.refuted > 0 then [s!"{mm.claimCounts.refuted} REFUTED"] else [])
   let showClaimSummary :=
     !mm.claims.isEmpty &&
     ((mm.claimCounts.proved > 0 &&
-        (mm.claimCounts.tested > 0 || mm.claimCounts.vacuous > 0 || mm.claimCounts.refuted > 0)) ||
+        (mm.claimCounts.tested > 0 || mm.claimCounts.sparse > 0 || mm.claimCounts.vacuous > 0 || mm.claimCounts.refuted > 0)) ||
       (mm.stratum != "[P]" && mm.claimCounts.proved > 0))
   let header :=
     if showClaimSummary then
@@ -499,55 +535,83 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
 
-private def buildResidualChecklist (modList : List ModuleManifestJson) : ResidualChecklistJson :=
-  let specItems : List SpecResidualJson :=
+private def buildSpecSurface (modList : List ModuleManifestJson) : SpecSurfaceJson :=
+  let items : List SpecItemJson :=
     modList.flatMap fun m =>
-      let contractSpecs : List SpecResidualJson := m.contracts.map fun c =>
+      let contractSpecs : List SpecItemJson := m.contracts.map fun c =>
         let parts :=
           (if c.hasReq then ["requires"] else []) ++
           (if c.hasEns then ["ensures"] else [])
         let tag := if parts.isEmpty then "contract" else String.intercalate " & " parts
         { kind := "contract", modName := m.modName, fnName := c.fnName,
           detail := s!"{c.sig} ({tag}; verify spec matches human intent)" }
-      let effSpecs : List SpecResidualJson := m.effects.map fun e =>
+      let effSpecs : List SpecItemJson := m.effects.map fun e =>
         let rowAll := e.allowedCaps ++ e.allowedRes
         let rowStr :=
           if rowAll.isEmpty then "never"
           else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
         { kind := "effect", modName := m.modName, fnName := e.fnName,
           detail := s!"Eff<{rowStr}, {e.retTy}> (verify capability/resource row matches human intent)" }
-      let vacDefects : List SpecResidualJson := m.obligations.filterMap fun o =>
-        if o.verdict == "VACUOUS" then
-          some {
-            kind    := "vacuous"
-            modName := m.modName
-            fnName  := o.fnName
-            detail  := s!"{oblDesc o} (valid={o.valid}/{o.trials}; vacuous/sparse precondition)"
-            defect  := some "vacuous"
-            span    := some o.span
-          }
-        else none
-      contractSpecs ++ effSpecs ++ vacDefects
-  let testingItems : List TestingResidualJson :=
+      contractSpecs ++ effSpecs
+  let nContracts := (items.filter fun s => s.kind == "contract").length
+  let nEffects := (items.filter fun s => s.kind == "effect").length
+  {
+    counts := { total := items.length, contracts := nContracts, effects := nEffects }
+    items  := items
+  }
+
+private def buildResidualChecklist (modList : List ModuleManifestJson) : ResidualChecklistJson :=
+  let defectItems : List DefectResidualJson :=
     modList.flatMap fun m =>
       m.obligations.filterMap fun o =>
-        if o.verdict == "TESTED" || o.verdict == "ABSTRACT_FAIL" then
+        if o.verdict == "REFUTED" then
           some {
-            modName        := m.modName
-            kind           := o.kind
-            fnName         := o.fnName
-            calleeMod      := o.calleeMod
-            calleeName     := o.calleeName
-            verdict        := o.verdict
-            trials         := o.trials
-            valid          := o.valid
-            span           := o.span
-            abstractDetail := o.abstractDetail
+            kind := "refuted", stratum := o.stratum, modName := m.modName,
+            oblKind := o.kind, fnName := o.fnName, calleeMod := o.calleeMod, calleeName := o.calleeName,
+            detail := s!"{oblDesc o} refuted by witness: {o.counterexample.getD "<unknown>"}",
+            trials := o.trials, valid := o.valid, span := o.span
+          }
+        else if o.verdict == "VACUOUS" then
+          some {
+            kind := "vacuous", stratum := "[S]", modName := m.modName,
+            oblKind := o.kind, fnName := o.fnName, calleeMod := o.calleeMod, calleeName := o.calleeName,
+            detail := s!"{oblDesc o} (proved unsatisfiable precondition; spec defect)",
+            trials := o.trials, valid := o.valid, span := o.span
+          }
+        else if o.verdict == "ABSTRACT_FAIL" then
+          some {
+            kind := "abstractFail", stratum := "[T]", modName := m.modName,
+            oblKind := o.kind, fnName := o.fnName, calleeMod := o.calleeMod, calleeName := o.calleeName,
+            detail := s!"{oblDesc o} ({o.abstractDetail.getD "undocumented implementation dependency"})",
+            trials := o.trials, valid := o.valid, span := o.span, abstractDetail := o.abstractDetail
+          }
+        else if o.verdict == "SPARSE" then
+          some {
+            kind := "sparse", stratum := "[T]", modName := m.modName,
+            oblKind := o.kind, fnName := o.fnName, calleeMod := o.calleeMod, calleeName := o.calleeName,
+            detail := s!"{oblDesc o} (valid={o.valid}/{o.trials}; PBT coverage starvation — precondition unreached)",
+            trials := o.trials, valid := o.valid, span := o.span
+          }
+        else none
+  let kernelItems : List KernelResidualJson :=
+    modList.flatMap fun m =>
+      m.obligations.filterMap fun o =>
+        if o.verdict == "TESTED" then
+          some {
+            modName    := m.modName
+            kind       := o.kind
+            fnName     := o.fnName
+            calleeMod  := o.calleeMod
+            calleeName := o.calleeName
+            verdict    := o.verdict
+            trials     := o.trials
+            valid      := o.valid
+            span       := o.span
           }
         else none
   let allCapNames : List String := dedupKeepFirst <|
     modList.flatMap fun m => m.effects.flatMap fun e => e.allowedCaps
-  let capExternals : List ExternalResidualJson := allCapNames.map fun capName =>
+  let capExternals : List EnvResidualJson := allCapNames.map fun capName =>
     let mods := dedupKeepFirst <|
       modList.filterMap fun m =>
         if m.effects.any (fun e => e.allowedCaps.contains capName) then some m.modName else none
@@ -558,7 +622,7 @@ private def buildResidualChecklist (modList : List ModuleManifestJson) : Residua
       detail  := "Runtime capability handler must implement external semantics & match Shape.cap" }
   let allResNames : List String := dedupKeepFirst <|
     modList.flatMap fun m => m.effects.flatMap fun e => e.allowedRes
-  let resExternals : List ExternalResidualJson := allResNames.map fun resName =>
+  let resExternals : List EnvResidualJson := allResNames.map fun resName =>
     let mods := dedupKeepFirst <|
       modList.filterMap fun m =>
         if m.effects.any (fun e => e.allowedRes.contains resName) then some m.modName else none
@@ -567,12 +631,12 @@ private def buildResidualChecklist (modList : List ModuleManifestJson) : Residua
       modules := mods
       status  := "external"
       detail  := "Runtime acquire/release handlers must preserve resource semantics & match Shape.res" }
-  let outerBoundaryExternals : List ExternalResidualJson := [
+  let outerBoundaryExternals : List EnvResidualJson := [
     { kind    := "outerBoundary"
       name    := "outer-boundary-imports"
       modules := []
       status  := "unchecked"
-      detail  := "Outer JS/TS must import only [boundary] exports, Shapes, Secrets, [value] constants, or types (run with --check-outer-imports to discharge)" },
+      detail  := "Outer JS/TS must import only [boundary] exports, Shapes, Secrets, [value] constants, or types (run with --check-outer-imports for static TS AST check)" },
     { kind    := "outerBoundary"
       name    := "eff-boundary-slot-parity"
       modules := []
@@ -589,50 +653,54 @@ private def buildResidualChecklist (modList : List ModuleManifestJson) : Residua
       status  := "external"
       detail  := "Never forge Brand/Opaque values outside their verified owner *.sound.ts module" }
   ]
-  let externalItems := capExternals ++ resExternals ++ outerBoundaryExternals
-  let vacCount := (specItems.filter fun s => s.defect.isSome).length
-  let activeExtCount := (externalItems.filter fun e => e.status != "discharged").length
+  let envItems := capExternals ++ resExternals ++ outerBoundaryExternals
+  let vacCount := (defectItems.filter fun d => d.kind == "vacuous").length
+  let sparseCount := (defectItems.filter fun d => d.kind == "sparse").length
+  let checkedEnvCount := (envItems.filter fun e => e.status == "checked").length
   {
     counts := {
-      spec           := specItems.length
-      specVacuous    := vacCount
-      testing        := testingItems.length
-      external       := externalItems.length
-      externalActive := activeExtCount
+      defects    := defectItems.length
+      vacuous    := vacCount
+      sparse     := sparseCount
+      kernel     := kernelItems.length
+      env        := envItems.length
+      envChecked := checkedEnvCount
     }
-    spec     := specItems
-    testing  := testingItems
-    external := externalItems
+    defects := defectItems
+    kernel  := kernelItems
+    env     := envItems
   }
 
+private def renderSpecSurfaceText (sp : SpecSurfaceJson) : String :=
+  let header :=
+    s!"// Semantic Surface Spec [S] (review once for human intent): {sp.counts.total} item(s) ({sp.counts.contracts} contract(s), {sp.counts.effects} effect(s))"
+  let lines := sp.items.map fun s =>
+    s!"//   - [S {s.kind}] {s.modName}.{s.fnName}: {s.detail}"
+  String.intercalate "\n" (header :: lines)
+
 private def renderResidualChecklistText (rc : ResidualChecklistJson) : String :=
-  let specHeader :=
-    s!"//   [S] Spec alignment & spec defects: {rc.counts.spec} item(s) ({rc.counts.specVacuous} vacuous defect(s))"
-  let specLines := rc.spec.map fun s =>
-    let tag := match s.defect with
-      | some _ => "S VACUOUS defect"
-      | none   => s!"S {s.kind}"
-    let loc := match s.span with
-      | some sp => if sp.line > 0 then s!" at {sp.line}:{sp.col}" else ""
-      | none    => ""
-    s!"//     - [{tag}] {s.modName}.{s.fnName}{loc}: {s.detail}"
-  let testingHeader :=
-    s!"//   [T] Empirical testing residuals: {rc.counts.testing} item(s)"
-  let testingLines := rc.testing.map fun t =>
+  let defectHeader :=
+    s!"//   defects (must be 0 in CI): {rc.counts.defects} item(s) ({rc.counts.vacuous} proved VACUOUS [S], {rc.counts.sparse} SPARSE [T])"
+  let defectLines := rc.defects.map fun d =>
+    let loc := if d.span.line > 0 then s!" at {d.span.line}:{d.span.col}" else ""
+    s!"//     - [{d.stratum} {d.kind}] {d.modName}.{d.fnName}{loc}: {d.detail}"
+  let kernelHeader :=
+    s!"//   [T] Kernel residuals (undischarged by frameTool): {rc.counts.kernel} item(s)"
+  let kernelLines := rc.kernel.map fun t =>
     let desc := match t.kind, t.calleeMod, t.calleeName with
       | "callRequires", some cm, some cn => s!"callRequires {t.fnName} -> {cm}.{cn}"
       | "refinement",   some cm, some cn => s!"refinement {t.fnName} -> {cm}.{cn}"
       | _, _, _ => s!"{t.kind} {t.fnName}"
     let loc := if t.span.line > 0 then s!" at {t.span.line}:{t.span.col}" else ""
     s!"//     - [T {t.verdict}] {t.modName}.{desc}{loc} (valid={t.valid}/{t.trials})"
-  let externalHeader :=
-    s!"//   [E] External & outer-caller obligations: {rc.counts.externalActive} active / {rc.counts.external} total"
-  let externalLines := rc.external.map fun e =>
+  let envHeader :=
+    s!"//   [E] External & outer-caller obligations: {rc.counts.env} total ({rc.counts.envChecked} statically checked, unproved)"
+  let envLines := rc.env.map fun e =>
     let modPart := if e.modules.isEmpty then "" else s!" (modules: {String.intercalate ", " e.modules})"
     s!"//     - [E {e.kind}:{e.status}] {e.name}{modPart}: {e.detail}"
   String.intercalate "\n"
-    (["// Residual Checklist Γ (stratified obligations not discharged at [P]):",
-      specHeader] ++ specLines ++ [testingHeader] ++ testingLines ++ [externalHeader] ++ externalLines)
+    (["// Residual Checklist Γ (obligations & trust boundaries outside [P]):",
+      defectHeader] ++ defectLines ++ [kernelHeader] ++ kernelLines ++ [envHeader] ++ envLines)
 
 def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckReportJson :=
   let pbtResults := verifyProjectContracts p
@@ -735,23 +803,26 @@ def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckRepor
             span     := o.span
           }
         else none
+  let specSurface := buildSpecSurface modList
   let residual := buildResidualChecklist modList
   let manifestHeader :=
     "// SoundTS Verified Manifest (generated directly from Residual.Term IR)\n" ++
-    "// [P] Machine-checked in Lean 4 (frameTool / projectWitnessTool / 2-bit boundary & Eff theorems; subject to TRUST.md TCB)\n" ++
-    "// [S] Human specification alignment (exported contracts/effects) & spec defects (VACUOUS preconditions)\n" ++
-    "// [T] Empirical testing residuals not discharged at [P] (Concrete + [P]-parametric Abstract PBT)\n" ++
+    "// [P] Machine-checked in Lean 4 via Layer-2 runFrameProject / frameTool / projectWitnessTool (subject to TRUST.md TCB)\n" ++
+    "// [S] Human specification surface (Spec) & proved unsatisfiable preconditions (VACUOUS [S])\n" ++
+    "// [T] Empirical testing residuals not discharged at [P] (TESTED [T] / SPARSE [T] coverage starvation)\n" ++
     "// [E] External IO/resource handlers & outer-caller boundary obligations (--check-outer-imports)\n"
   let manifestBody := String.intercalate "\n\n" (modList.map (renderModuleText dumpIr))
+  let specText := renderSpecSurfaceText specSurface
   let residualText := renderResidualChecklistText residual
   let totalGates := modList.foldl (fun acc m => acc + m.wrapGates.length) 0
   {
     ok               := allRefuted.isEmpty && allAbstractFails.isEmpty
-    manifest         := manifestHeader ++ manifestBody ++ "\n\n" ++ residualText
+    manifest         := manifestHeader ++ manifestBody ++ "\n\n" ++ specText ++ "\n\n" ++ residualText
     modules          := modList
     totalWrapGates   := totalGates
     refuted          := allRefuted
     abstractFailures := allAbstractFails
+    spec             := specSurface
     residual         := residual
     diagnostics      := diags
   }

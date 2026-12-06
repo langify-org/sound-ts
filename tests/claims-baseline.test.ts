@@ -56,6 +56,7 @@ function makeFakeModule(
     claimCounts: {
       proved: claims.filter((c) => resolveVerdict(c) === "PROVED").length,
       tested: claims.filter((c) => resolveVerdict(c) === "TESTED").length,
+      sparse: claims.filter((c) => resolveVerdict(c) === "SPARSE").length,
       vacuous: claims.filter((c) => resolveVerdict(c) === "VACUOUS").length,
       refuted: 0,
     },
@@ -153,7 +154,7 @@ export const useCover: Refined<
     const scopeMod = byName.get("scope")!;
     assert.equal(scopeMod.grade, "TESTED");
     assert.equal(scopeMod.stratum, "[T]");
-    assert.deepEqual(scopeMod.claimCounts, { proved: 1, tested: 1, vacuous: 0, refuted: 0 });
+    assert.deepEqual(scopeMod.claimCounts, { proved: 1, tested: 1, sparse: 0, vacuous: 0, refuted: 0 });
     assert.deepEqual(
       scopeMod.claims.map((c) => c.fnName),
       ["isScopeGrantableTo", "scopesCover"],
@@ -183,7 +184,7 @@ export const useCover: Refined<
     // Conservative whole-module grade remains TESTED [T] (backed by verifiedProject_transitive_contracts_gradedCert)
     assert.equal(mcpMod.grade, "TESTED");
     assert.equal(mcpMod.stratum, "[T]");
-    assert.deepEqual(mcpMod.claimCounts, { proved: 1, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(mcpMod.claimCounts, { proved: 1, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
     const policyClaim = mcpMod.claims.find((c) => c.fnName === "checkPolicy")!;
     assert.equal(policyClaim.verdict, "PROVED");
     assert.equal(policyClaim.stratum, "[P]");
@@ -198,7 +199,7 @@ export const useCover: Refined<
     const callerMod = byName.get("caller")!;
     assert.equal(callerMod.grade, "TESTED");
     assert.equal(callerMod.stratum, "[T]");
-    assert.deepEqual(callerMod.claimCounts, { proved: 0, tested: 1, vacuous: 0, refuted: 0 });
+    assert.deepEqual(callerMod.claimCounts, { proved: 0, tested: 1, sparse: 0, vacuous: 0, refuted: 0 });
     const useCoverClaim = callerMod.claims.find((c) => c.fnName === "useCover")!;
     assert.equal(useCoverClaim.localVerdict, "PROVED");
     assert.equal(useCoverClaim.localStratum, "[P]");
@@ -285,7 +286,7 @@ export const effTainted = boundary(
     assert.equal(res.ok, true, JSON.stringify(res));
 
     const appMod = res.modules.find((m) => m.modName === "app")!;
-    assert.deepEqual(appMod.claimCounts, { proved: 2, tested: 2, vacuous: 0, refuted: 0 });
+    assert.deepEqual(appMod.claimCounts, { proved: 2, tested: 2, sparse: 0, vacuous: 0, refuted: 0 });
     assert.deepEqual(
       appMod.claims.map((c) => c.fnName),
       ["usesPrivateRelay", "usesCleanAlias", "effClean", "effTainted"],
@@ -321,8 +322,9 @@ export const effTainted = boundary(
     assert.equal(stratumRank("[S]"), 2);
     assert.equal(stratumRank("[T]"), 1);
     assert.equal(stratumRank("[E]"), 0);
-    assert.equal(verdictRank("PROVED"), 4);
-    assert.equal(verdictRank("TESTED"), 3);
+    assert.equal(verdictRank("PROVED"), 5);
+    assert.equal(verdictRank("TESTED"), 4);
+    assert.equal(verdictRank("SPARSE"), 3);
     assert.equal(verdictRank("VACUOUS"), 2);
     assert.equal(verdictRank("ABSTRACT_FAIL"), 1);
     assert.equal(verdictRank("REFUTED"), 0);
@@ -381,7 +383,21 @@ export const effTainted = boundary(
     ];
     assert.deepEqual(compareGradeBaseline(baseline, improvedMods), []);
 
-    // Regressions (PROVED [P] -> TESTED [T], TESTED [T] -> VACUOUS [S], VACUOUS [S] -> VACUOUS [E], deleted claim) -> E_GRADE_REGRESSION
+    // Regressions (PROVED [P] -> TESTED [T], TESTED [T] -> SPARSE [T], TESTED [T] -> VACUOUS [S], VACUOUS [S] -> VACUOUS [E], deleted claim) -> E_GRADE_REGRESSION
+    const sparseReg = compareGradeBaseline(baseline, [
+      makeFakeModule("zmod", [
+        { fnName: "zeta", stratum: "[T]", verdict: "SPARSE" },
+        { fnName: "alpha", stratum: "[P]" },
+      ]),
+      makeFakeModule("amod", [
+        { fnName: "beta", stratum: "[E]" },
+        { fnName: "gamma", stratum: "[S]" },
+      ]),
+    ]);
+    assert.equal(sparseReg.length, 1, JSON.stringify(sparseReg));
+    assert.equal(sparseReg[0]?.code, "E_GRADE_REGRESSION");
+    assert.match(sparseReg[0]?.message ?? "", /TESTED \[T\] to SPARSE \[T\]/);
+
     const regressedMods: readonly ModuleManifest[] = [
       makeFakeModule("zmod", [
         { fnName: "zeta", stratum: "[S]", verdict: "VACUOUS" }, // TESTED [T] -> VACUOUS [S] MUST regress!
@@ -693,7 +709,7 @@ export const tryLaunderVac: Refined<
     const aMod = res.modules.find((m) => m.modName === "a")!;
     assert.equal(aMod.grade, "VACUOUS");
     assert.equal(aMod.stratum, "[T]");
-    assert.deepEqual(aMod.claimCounts, { proved: 1, tested: 2, vacuous: 1, refuted: 0 });
+    assert.deepEqual(aMod.claimCounts, { proved: 1, tested: 2, sparse: 0, vacuous: 1, refuted: 0 });
     const goodClaim = aMod.claims.find((c) => c.fnName === "goodHelper")!;
     assert.equal(goodClaim.verdict, "PROVED");
     assert.equal(goodClaim.stratum, "[P]");
@@ -714,7 +730,7 @@ export const tryLaunderVac: Refined<
     const bMod = res.modules.find((m) => m.modName === "b")!;
     assert.equal(bMod.grade, "VACUOUS");
     assert.equal(bMod.stratum, "[T]");
-    assert.deepEqual(bMod.claimCounts, { proved: 1, tested: 4, vacuous: 1, refuted: 0 });
+    assert.deepEqual(bMod.claimCounts, { proved: 1, tested: 4, sparse: 0, vacuous: 1, refuted: 0 });
 
     // useGood discharges BOTH callRequires and ensures at PROVED [P] with frameCertified=true
     // under the selective [P]-only table, even though module `a` has [T] and [E] siblings!
@@ -854,29 +870,36 @@ export const runFlow = boundary(
       assert.equal(withoutOuter.status, 0, withoutOuter.stderr);
       const report1 = JSON.parse(withoutOuter.stdout) as Extract<KernelCheckResult, { readonly ok: true }>;
       assert.equal(report1.ok, true);
-      // [S]: 3 exported contracts + 1 exported effect + 1 VACUOUS defect = 5 items (1 vacuous)
-      assert.equal(report1.residual.counts.spec, 5, JSON.stringify(report1.residual.spec));
-      assert.equal(report1.residual.counts.specVacuous, 1);
-      assert.ok(report1.residual.spec.some((s) => s.kind === "contract" && s.fnName === "incProved"));
-      assert.ok(report1.residual.spec.some((s) => s.kind === "effect" && s.fnName === "runFlow"));
+      // Semantic Surface Spec [S]: 3 exported contracts + 1 exported effect = 4 items (cleanly separated from Γ!)
+      assert.equal(report1.spec.counts.total, 4, JSON.stringify(report1.spec.items));
+      assert.equal(report1.spec.counts.contracts, 3);
+      assert.equal(report1.spec.counts.effects, 1);
+      assert.ok(report1.spec.items.some((s) => s.kind === "contract" && s.fnName === "incProved"));
+      assert.ok(report1.spec.items.some((s) => s.kind === "effect" && s.fnName === "runFlow"));
+      // Γ.defects: 1 machine-proved VACUOUS [S] defect (vacSpec)
+      assert.equal(report1.residual.counts.defects, 1, JSON.stringify(report1.residual.defects));
+      assert.equal(report1.residual.counts.vacuous, 1);
+      assert.equal(report1.residual.counts.sparse, 0);
       assert.ok(
-        report1.residual.spec.some((s) => s.kind === "vacuous" && s.defect === "vacuous" && s.fnName === "vacSpec"),
+        report1.residual.defects.some((d) => d.kind === "vacuous" && d.stratum === "[S]" && d.fnName === "vacSpec"),
+        JSON.stringify(report1.residual.defects),
       );
-      // [T]: ONLY sqTested remains residual (incProved discharged at [P] by frameTool, vacSpec is [S] defect)
-      assert.equal(report1.residual.counts.testing, 1, JSON.stringify(report1.residual.testing));
-      assert.equal(report1.residual.testing[0]?.fnName, "sqTested");
-      assert.equal(report1.residual.testing[0]?.verdict, "TESTED");
-      // [E]: 1 capability ("auditLog") + 1 resource ("dbTx") + 4 outer-caller boundary rules = 6 active
-      assert.equal(report1.residual.counts.external, 6, JSON.stringify(report1.residual.external));
-      assert.equal(report1.residual.counts.externalActive, 6);
-      assert.ok(report1.residual.external.some((e) => e.kind === "capability" && e.name === "auditLog"));
-      assert.ok(report1.residual.external.some((e) => e.kind === "resource" && e.name === "dbTx"));
-      const outerEntry1 = report1.residual.external.find((e) => e.name === "outer-boundary-imports")!;
+      // Γ.kernel [T]: ONLY sqTested remains residual (incProved discharged at [P] by runFrameProject, vacSpec is [S] defect)
+      assert.equal(report1.residual.counts.kernel, 1, JSON.stringify(report1.residual.kernel));
+      assert.equal(report1.residual.kernel[0]?.fnName, "sqTested");
+      assert.equal(report1.residual.kernel[0]?.verdict, "TESTED");
+      // Γ.env [E]: 1 capability ("auditLog") + 1 resource ("dbTx") + 4 outer-caller boundary rules = 6 total, 0 statically checked
+      assert.equal(report1.residual.counts.env, 6, JSON.stringify(report1.residual.env));
+      assert.equal(report1.residual.counts.envChecked, 0);
+      assert.ok(report1.residual.env.some((e) => e.kind === "capability" && e.name === "auditLog"));
+      assert.ok(report1.residual.env.some((e) => e.kind === "resource" && e.name === "dbTx"));
+      const outerEntry1 = report1.residual.env.find((e) => e.name === "outer-boundary-imports")!;
       assert.equal(outerEntry1.status, "unchecked");
+      assert.match(report1.manifest, /Semantic Surface Spec \[S\]/);
       assert.match(report1.manifest, /Residual Checklist Γ/);
       assert.match(report1.manifest, /\[E outerBoundary:unchecked\] outer-boundary-imports:/);
 
-      // 6b. With --check-outer-imports: outer-boundary-imports becomes "discharged" (active drops 6 -> 5)
+      // 6b. With --check-outer-imports: outer-boundary-imports becomes "checked" (unproved static TS AST scan; env stays 6, envChecked becomes 1)
       const withOuter = spawnSync(
         process.execPath,
         [CLI_DIST_ENTRY, "check", tmp, "--check-outer-imports", "--json"],
@@ -885,11 +908,11 @@ export const runFlow = boundary(
       assert.equal(withOuter.status, 0, withOuter.stderr);
       const report2 = JSON.parse(withOuter.stdout) as Extract<KernelCheckResult, { readonly ok: true }>;
       assert.equal(report2.ok, true);
-      assert.equal(report2.residual.counts.external, 6);
-      assert.equal(report2.residual.counts.externalActive, 5);
-      const outerEntry2 = report2.residual.external.find((e) => e.name === "outer-boundary-imports")!;
-      assert.equal(outerEntry2.status, "discharged");
-      assert.match(report2.manifest, /\[E outerBoundary:discharged\] outer-boundary-imports:/);
+      assert.equal(report2.residual.counts.env, 6);
+      assert.equal(report2.residual.counts.envChecked, 1);
+      const outerEntry2 = report2.residual.env.find((e) => e.name === "outer-boundary-imports")!;
+      assert.equal(outerEntry2.status, "checked");
+      assert.match(report2.manifest, /\[E outerBoundary:checked\] outer-boundary-imports:/);
 
       // 6c. Violating outer import marks outer-boundary-imports as "violated" and exits 1
       fs.writeFileSync(
@@ -905,7 +928,7 @@ export const runFlow = boundary(
       assert.equal(badOuter.status, 1, badOuter.stdout);
       const report3 = JSON.parse(badOuter.stdout) as KernelCheckResult;
       assert.equal(report3.ok, false);
-      const outerEntry3 = report3.residual?.external.find((e) => e.name === "outer-boundary-imports");
+      const outerEntry3 = report3.residual?.env.find((e) => e.name === "outer-boundary-imports");
       assert.equal(outerEntry3?.status, "violated");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

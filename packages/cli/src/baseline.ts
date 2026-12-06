@@ -1,9 +1,10 @@
 // CI Baseline Grade Ratchet (`--baseline` / `--write-baseline`)
 // Tracks per-claim verification strata (`[P]`, `[S]`, `[T]`, `[E]`) and verdicts
-// (`PROVED`, `TESTED`, `VACUOUS`, `ABSTRACT_FAIL`, `REFUTED`) in a deterministic sorted JSON
+// (`PROVED`, `TESTED`, `SPARSE`, `VACUOUS`, `ABSTRACT_FAIL`, `REFUTED`) in a deterministic sorted JSON
 // ledger so CI catches silent proof regressions (`PROVED [P] -> TESTED [T]`,
-// `TESTED [T] -> VACUOUS [S]`, stratum downgrades, or deleted claims) while allowing monotonic
-// improvements (`VACUOUS [S] -> TESTED [T] -> PROVED [P]`) and newly added claims.
+// `TESTED [T] -> SPARSE [T]`, `TESTED [T] -> VACUOUS [S]`, stratum downgrades, or deleted claims)
+// while allowing monotonic improvements (`VACUOUS [S] -> SPARSE [T] -> TESTED [T] -> PROVED [P]`)
+// and newly added claims.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,8 +26,9 @@ const STRATUM_RANK: Readonly<Record<TrustStratum, number>> = {
 };
 
 const VERDICT_RANK: Readonly<Record<OblVerdict, number>> = {
-  PROVED: 4,
-  TESTED: 3,
+  PROVED: 5,
+  TESTED: 4,
+  SPARSE: 3,
   VACUOUS: 2,
   ABSTRACT_FAIL: 1,
   REFUTED: 0,
@@ -48,6 +50,7 @@ function isOblVerdict(value: unknown): value is OblVerdict {
   return (
     value === "PROVED" ||
     value === "TESTED" ||
+    value === "SPARSE" ||
     value === "VACUOUS" ||
     value === "ABSTRACT_FAIL" ||
     value === "REFUTED"
@@ -159,7 +162,7 @@ export function parseGradeBaseline(rawJson: string, sourceLabel = "<baseline>"):
       const val = (rawVerdicts as Record<string, unknown>)[key];
       if (!isOblVerdict(val)) {
         throw new Error(
-          `Invalid verdict for claim '${key}' in '${sourceLabel}': expected one of PROVED, TESTED, VACUOUS, ABSTRACT_FAIL, REFUTED, got ${String(val)}.`,
+          `Invalid verdict for claim '${key}' in '${sourceLabel}': expected one of PROVED, TESTED, SPARSE, VACUOUS, ABSTRACT_FAIL, REFUTED, got ${String(val)}.`,
         );
       }
       verdicts[key] = val;

@@ -406,11 +406,12 @@ export function useImpossible(x: bigint): bigint {
     assert.equal(vacMod.obligations[0]?.valid, 0);
     assert.equal(downMod.grade, "VACUOUS");
     assert.equal(downMod.stratum, "[S]");
-    assert.match(res.manifest, /\[VACUOUS \[S\]\].*WARNING: vacuous\/sparse precondition/);
-    assert.equal(res.residual.counts.specVacuous, 1);
+    assert.match(res.manifest, /\[VACUOUS \[S\]\].*WARNING: proved unsatisfiable precondition/);
+    assert.equal(res.residual.counts.vacuous, 1);
+    assert.equal(res.residual.counts.sparse, 0);
     assert.ok(
-      res.residual.spec.some((s) => s.kind === "vacuous" && s.defect === "vacuous" && s.fnName === "impossible"),
-      JSON.stringify(res.residual.spec),
+      res.residual.defects.some((d) => d.kind === "vacuous" && d.stratum === "[S]" && d.fnName === "impossible"),
+      JSON.stringify(res.residual.defects),
     );
   });
 
@@ -758,7 +759,7 @@ export const mirrorClamp: Refined<
     assert.deepEqual(goodEns.refuted, []);
   });
 
-  it("11. Distinct-input vacuity check: linear singleton PROVED [P] via witness 42n, nonlinear singleton stays VACUOUS [S]", () => {
+  it("11. Distinct-input sparsity vs vacuity: linear singleton PROVED [P] via witness 42n, nonlinear singleton reports SPARSE [T] (not falsely VACUOUS [S])", () => {
     const linRes = checkSources({
       "singleton.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -777,7 +778,7 @@ export const only42: Refined<(x: bigint) => bigint, typeof out42, typeof is42> =
     assert.equal(linMod.obligations[0]?.verdict, "PROVED");
     assert.equal(linMod.obligations[0]?.stratum, "[P]");
 
-    // Nonlinear singleton cannot be discharged by linear arith -> PBT requires >= 16 distinct inputs -> VACUOUS [S]
+    // Nonlinear singleton cannot be discharged by linear arith -> PBT hits 1 < 16 distinct inputs -> SPARSE [T] (empirical coverage starvation, NOT a proved VACUOUS [S] spec defect)
     const nonlinRes = checkSources({
       "singleton_nl.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -790,12 +791,14 @@ export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42>
     });
     assert.equal(nonlinRes.ok, true, JSON.stringify(nonlinRes));
     const nlMod = nonlinRes.modules.find((m) => m.modName === "singleton_nl")!;
-    assert.equal(nlMod.grade, "VACUOUS");
-    assert.equal(nlMod.stratum, "[S]");
+    assert.equal(nlMod.grade, "SPARSE");
+    assert.equal(nlMod.stratum, "[T]");
     assert.equal(nlMod.obligations.length, 1);
-    assert.equal(nlMod.obligations[0]?.verdict, "VACUOUS");
-    assert.equal(nlMod.obligations[0]?.stratum, "[S]");
+    assert.equal(nlMod.obligations[0]?.verdict, "SPARSE");
+    assert.equal(nlMod.obligations[0]?.stratum, "[T]");
     assert.equal(nlMod.obligations[0]?.valid, 1);
+    assert.equal(nonlinRes.residual.counts.sparse, 1);
+    assert.equal(nonlinRes.residual.counts.vacuous, 0);
   });
 
   it("12. Multi-arg scraped literal refutation and non-starved Abstract Mode branch coverage", () => {
@@ -1189,10 +1192,11 @@ export const only42Sq: Refined<(x: bigint) => bigint, typeof sqPos, typeof is42>
     assert.equal(nlCallObl.valid, 1);
 
     const singleMod = res.modules.find((m) => m.modName === "singleton_ens")!;
-    assert.equal(singleMod.grade, "VACUOUS");
-    assert.equal(singleMod.stratum, "[S]");
+    assert.equal(singleMod.grade, "SPARSE");
+    assert.equal(singleMod.stratum, "[T]");
     assert.equal(singleMod.obligations[0]?.kind, "ensures");
-    assert.equal(singleMod.obligations[0]?.verdict, "VACUOUS");
+    assert.equal(singleMod.obligations[0]?.verdict, "SPARSE");
+    assert.equal(singleMod.obligations[0]?.stratum, "[T]");
     assert.equal(singleMod.obligations[0]?.valid, 1);
 
     const badPoint = checkSources({

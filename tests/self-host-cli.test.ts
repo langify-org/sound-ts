@@ -84,7 +84,9 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       JSON.stringify(exitObls),
     );
     assert.ok(mod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
-    assert.deepEqual(mod.claimCounts, { proved: 2, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(mod.claimCounts, { proved: 2, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(res.residual.defects, []);
+    assert.deepEqual(res.residual.kernel, []);
     assert.deepEqual(
       mod.claims.map((c) => c.fnName),
       ["exitCodeFor", "runCli"],

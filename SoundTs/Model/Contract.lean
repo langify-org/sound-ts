@@ -529,17 +529,17 @@ def ExportContract.ensuresObl {pol : BoundaryPolicy} {m : Mod}
 
 /-! ## 4. Module `ensures` (`ModObl`), Unified `CallObl`, & `ModContractInfo` -/
 
-/-- Convert a right-nested argument tuple of type `SemTy _ (paramsTupleRTy ps)` into an
-    argument telescope `SemEnv _ (ps.map DataTy.toRTy)`. -/
-def tupleToEnv :
-    (ps : List DataTy) → SemTy (fun _ => Unit) (paramsTupleRTy ps) →
-    SemEnv (fun _ => Unit) (ps.map DataTy.toRTy)
+/-- Convert a right-nested argument tuple of type `SemTy ρ (paramsTupleRTy ps)` into an
+    argument telescope `SemEnv ρ (ps.map DataTy.toRTy)`. -/
+def tupleToEnv {ρ : String → Type} :
+    (ps : List DataTy) → SemTy ρ (paramsTupleRTy ps) →
+    SemEnv ρ (ps.map DataTy.toRTy)
   | [],      ()      => ()
   | _ :: ps, (a, rs) => (a, tupleToEnv ps rs)
 
 /-- Module-scoped `ensures` postcondition obligation packaging `Residual.ScopedObl` with
     human-readable parameter metadata and parameter refinements `paramRefs` (1-to-1 with
-    `ModContractInfo.SoundFor`). -/
+    `ModContractInfo.SoundPerExport`). -/
 structure ModObl (pol : BoundaryPolicy) (impTys : List (RTy tsPrimSig)) where
   fnName     : String
   paramNames : List String
@@ -711,7 +711,7 @@ theorem CallObl.holdsAt_iff_eval {pol : BoundaryPolicy} {callerImpTys : List (RT
 
 /-- Parallel contract metadata aligned with `surface.exports`, completely invisible to `Types.toRTy`:
     - `exportContracts`: per-export syntactic `req`/`ens` & `paramRefs`/`retRef` contracts;
-    - `localObls`: 100% `ensures`-only postcondition obligations (matching `SoundFor` 1-to-1);
+    - `localObls`: 100% `ensures`-only postcondition obligations (matching `SoundPerExport` 1-to-1);
     - `callObls`: unified `callRequires` & `refinement` intro obligations;
     - `specDepNames`: upstream sound modules depended on via `import type` refined types
       (kept strictly out of runtime `depNames`/`impTys` while enabling DAG grade propagation

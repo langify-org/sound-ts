@@ -2092,10 +2092,46 @@ theorem arithDischargeEnsuresPrefix_selective_sound (p : VerifiedProject)
     (SelectiveModularProjectEnv.ofReal p trusted i.val hUp) mobl maxBranches h
   exact hGen
 
+/-- Certified symbolic unsatisfiability prover for an `ensures` obligation's parameter refinements
+    and path guards: runs `arithDischargeEnsuresWithTable` with postcondition replaced by `.litBool false`,
+    proving `∀ γ, mobl.evalAt ... γ = none` (genuine machine-checked `VACUOUS [S]` spec defect!). -/
+def arithProveUnsatEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches) : Bool :=
+  arithDischargeEnsuresWithTable p tbl i
+    { mobl with obl := { mobl.obl with check := .litBool false } } maxBranches
+
+theorem arithProveUnsatEnsuresPrefix_selective_vacuous (p : VerifiedProject)
+    (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
+    (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (maxBranches : Nat := arithMaxBranches)
+    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
+    (h : arithProveUnsatEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl maxBranches = true) :
+    ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
+      mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ = none := by
+  have hFalse := arithDischargeEnsuresPrefix_selective_sound p trusted i
+    { mobl with obl := { mobl.obl with check := .litBool false } } maxBranches hUp h
+  intro γ
+  have hγ := hFalse γ
+  dsimp [ModObl.evalAt] at hγ ⊢
+  cases hVal : mobl.paramRefs.allValidAt (p.resolvePredEnv i) γ with
+  | false => rfl
+  | true =>
+      simp only [hVal, ↓reduceIte] at hγ ⊢
+      cases hp : evalPath (ρ := fun _ => Unit) mobl.obl.path
+          (appendEnv (mobl.hParamΓ.symm ▸ γ) (p.evalDepEnv i)) with
+      | none => rfl
+      | some δ =>
+          simp only [hp, Option.map_some, denote] at hγ
+          cases hγ
+
 /-- Vacuity-guarded certified modular `ensures` discharger: executes symbolic discharge ONCE and
     invokes the lazy reachability proposer `findReachWitness ()` ONLY when symbolic discharge
-    succeeds, returning `.proved` ONLY when `γ₀` evaluates to `some true` (guaranteeing
-    contradictory preconditions like `x > 10 && x < 5` can NEVER launder to `[P]`). -/
+    succeeds:
+    - returns `.proved` ONLY when `γ₀` evaluates to `some true` (non-vacuity witness);
+    - returns `.vacuous` ONLY when `arithProveUnsatEnsuresWithTable` machine-proves `∀ γ, evalAt γ = none`;
+    - otherwise returns `.unknown` (leaving empirical PBT to report `TESTED [T]` or `SPARSE [T]`). -/
 def arithCertifyEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (findReachWitness : Unit → Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
@@ -2106,9 +2142,15 @@ def arithCertifyEnsuresWithTable (p : VerifiedProject) (tbl : ProjectSymTable p)
     | some γ₀ =>
         if mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ₀ == some true then
           .proved
+        else if arithProveUnsatEnsuresWithTable p tbl i mobl maxBranches then
+          .vacuous
         else
           .unknown
-    | none => .unknown
+    | none =>
+        if arithProveUnsatEnsuresWithTable p tbl i mobl maxBranches then
+          .vacuous
+        else
+          .unknown
   else
     .unknown
 
@@ -2130,13 +2172,48 @@ theorem arithCertifyEnsuresPrefix_selective_proved (p : VerifiedProject)
   | true =>
     simp only [hd, ↓reduceIte] at h
     cases hr : findReachWitness () with
-    | none => simp [hr] at h
+    | none =>
+        simp only [hr] at h
+        split at h <;> cases h
     | some γ₀ =>
       simp only [hr] at h
       split at h
       · rename_i hw
         exact ⟨arithDischargeEnsuresPrefix_selective_sound p trusted i mobl maxBranches hUp hd, γ₀, eq_of_beq hw⟩
-      · cases h
+      · split at h <;> cases h
+
+theorem arithCertifyEnsuresPrefix_selective_vacuous (p : VerifiedProject)
+    (trusted : (j : Fin p.numMods) → String → Bool) (i : Fin p.numMods)
+    (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (findReachWitness : Unit → Option (SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)))
+    (maxBranches : Nat := arithMaxBranches)
+    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
+    (h : arithCertifyEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl
+      findReachWitness maxBranches = .vacuous) :
+    ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
+      mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ = none := by
+  dsimp [arithCertifyEnsuresWithTable] at h
+  cases hd : arithDischargeEnsuresWithTable p
+      (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl maxBranches with
+  | false => simp [hd] at h
+  | true =>
+    simp only [hd, ↓reduceIte] at h
+    cases hr : findReachWitness () with
+    | none =>
+        simp only [hr] at h
+        split at h
+        · rename_i hUnsat
+          exact arithProveUnsatEnsuresPrefix_selective_vacuous p trusted i mobl maxBranches hUp hUnsat
+        · cases h
+    | some γ₀ =>
+        simp only [hr] at h
+        split at h
+        · cases h
+        · split at h
+          · rename_i hUnsat
+            exact arithProveUnsatEnsuresPrefix_selective_vacuous p trusted i mobl maxBranches hUp hUnsat
+          · cases h
 
 /-- Convert a symbolic argument tuple `SymVal _ (paramsTupleRTy ps)` into a symbolic environment
     `SymEnv _ (ps.map DataTy.toRTy)`, mirroring `tupleToEnv`. -/
@@ -2497,8 +2574,9 @@ def evalFrameEnsures (p : VerifiedProject) (tbl : ProjectSymTable p)
   | .vacuous   => .vacuous
   | .unknown   =>
       match arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches with
-      | .proved => .proved
-      | _       => .residual
+      | .proved  => .proved
+      | .vacuous => .vacuous
+      | _        => .residual
 
 theorem evalFrameEnsures_proved (p : VerifiedProject)
     (trusted : (j : Fin p.numMods) → String → Bool)
@@ -2538,10 +2616,13 @@ theorem evalFrameEnsures_refuted (p : VerifiedProject) (tbl : ProjectSymTable p)
       cases hc : arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches <;>
         simp [hc] at h
 
-theorem evalFrameEnsures_vacuous (p : VerifiedProject) (tbl : ProjectSymTable p)
+theorem evalFrameEnsures_vacuous (p : VerifiedProject)
+    (trusted : (j : Fin p.numMods) → String → Bool)
     (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
-    (h : evalFrameEnsures p tbl i mobl proposeReach maxBranches = .vacuous) :
+    (hUp : SelectiveUpstreamContractsHold p trusted i.val)
+    (h : evalFrameEnsures p (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt))
+      i mobl proposeReach maxBranches = .vacuous) :
     ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
       mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ = none := by
   dsimp [evalFrameEnsures] at h
@@ -2550,8 +2631,13 @@ theorem evalFrameEnsures_vacuous (p : VerifiedProject) (tbl : ProjectSymTable p)
   | vacuous => exact dischargeEnsures_vacuous p i mobl hd
   | unknown =>
       simp only [hd] at h
-      cases hc : arithCertifyEnsuresWithTable p tbl i mobl (fun () => proposeReach i mobl) maxBranches <;>
-        simp [hc] at h
+      cases hc : arithCertifyEnsuresWithTable p
+          (buildSelectiveSymTablePrefix p trusted i.val (Nat.le_of_lt i.isLt)) i mobl
+          (fun () => proposeReach i mobl) maxBranches with
+      | vacuous =>
+          exact arithCertifyEnsuresPrefix_selective_vacuous p trusted i mobl
+            (fun () => proposeReach i mobl) maxBranches hUp hc
+      | proved | refuted _ | unknown => simp [hc] at h
 
 /-- Single-pass Layer-2 frame evaluator for a unified `CallObl` against prefix table `tbl`. -/
 def evalFrameCall (p : VerifiedProject) (tbl : ProjectSymTable p)
@@ -2776,6 +2862,133 @@ theorem evalFrameObl_refuted (p : VerifiedProject) (proposeReach : ReachProposer
   | ensures i mobl => exact evalFrameEnsures_refuted p _ i mobl proposeReach maxBranches h
   | call i cobl    => exact evalFrameCall_refuted p _ i cobl maxBranches h
 
+theorem evalFrameObl_vacuous (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches)
+    (i : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl i).impTys)
+    (h : evalFrameObl p proposeReach maxBranches (.ensures i mobl) = .vacuous) :
+    ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
+      mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i) γ = none := by
+  dsimp [evalFrameObl] at h
+  rcases buildFramePrefix_inv p proposeReach maxBranches i.val (Nat.le_of_lt i.isLt) with ⟨hTbl, hUp⟩
+  rw [hTbl] at h
+  exact evalFrameEnsures_vacuous p _ i mobl proposeReach maxBranches hUp h
+
+/-- Per-module certified outcomes produced by the single-pass O(n) Layer-2 driver `runFrameProject`. -/
+structure ModFrameOutcomes (p : VerifiedProject) (i : Fin p.numMods) where
+  ensures : List (Σ mobl : ModObl p.pol (p.dag.impl i).impTys, FrameOutcome p (.ensures i mobl))
+  calls   : List (Σ cobl : CallObl p.pol (p.dag.impl i).impTys, FrameOutcome p (.call i cobl))
+
+/-- Single-pass O(n) selective-frame execution over modules `0 .. k - 1`, calling `frameStep`
+    once per module and evaluating each module's `callObls` against the SAME certified `stPrev.tbl`. -/
+def runFramePrefixAux (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (k : Nat) → k ≤ p.numMods →
+      FramePrefix p × Array (Σ i : Fin p.numMods, ModFrameOutcomes p i)
+  | 0, _ => ({ tbl := ⟨#[], [], 0⟩, trusted := fun _ _ => false }, Array.mkEmpty p.numMods)
+  | k + 1, hk =>
+      let (stPrev, accPrev) := runFramePrefixAux p proposeReach maxBranches k (Nat.le_of_succ_le hk)
+      let i : Fin p.numMods := ⟨k, hk⟩
+      let (stNext, ensOuts) := frameStep p proposeReach maxBranches i stPrev
+      let callOuts := (p.dag.impl i).contracts.callObls.map fun cobl =>
+        ⟨cobl, evalFrameCall p stPrev.tbl i cobl maxBranches⟩
+      (stNext, accPrev.push ⟨i, { ensures := ensOuts, calls := callOuts }⟩)
+
+theorem runFramePrefixAux_fst_eq_buildFramePrefix (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods),
+      (runFramePrefixAux p proposeReach maxBranches k hk).1 =
+        buildFramePrefix p proposeReach maxBranches k hk
+  | 0, _ => rfl
+  | k + 1, hk => by
+      dsimp [runFramePrefixAux, buildFramePrefix]
+      rw [runFramePrefixAux_fst_eq_buildFramePrefix p proposeReach maxBranches k (Nat.le_of_succ_le hk)]
+
+theorem runFramePrefixAux_size (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods),
+      (runFramePrefixAux p proposeReach maxBranches k hk).2.size = k
+  | 0, _ => rfl
+  | k + 1, hk => by
+      dsimp [runFramePrefixAux]
+      rw [Array.size_push, runFramePrefixAux_size p proposeReach maxBranches k (Nat.le_of_succ_le hk)]
+
+theorem runFramePrefixAux_getElem?_eq (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches) :
+    ∀ (k : Nat) (hk : k ≤ p.numMods) (idx : Nat) (hIdx : idx < k),
+      let i : Fin p.numMods := ⟨idx, Nat.lt_of_lt_of_le hIdx hk⟩
+      (runFramePrefixAux p proposeReach maxBranches k hk).2[idx]? =
+        some ⟨i, {
+          ensures := (p.dag.impl i).contracts.localObls.map fun mobl =>
+            ⟨mobl, evalFrameObl p proposeReach maxBranches (.ensures i mobl)⟩
+          calls := (p.dag.impl i).contracts.callObls.map fun cobl =>
+            ⟨cobl, evalFrameObl p proposeReach maxBranches (.call i cobl)⟩
+        }⟩
+  | 0, _, _, hIdx => absurd hIdx (Nat.not_lt_zero _)
+  | k + 1, hk, idx, hIdx => by
+      have hPrevSz : (runFramePrefixAux p proposeReach maxBranches k (Nat.le_of_succ_le hk)).2.size = k :=
+        runFramePrefixAux_size p proposeReach maxBranches k (Nat.le_of_succ_le hk)
+      by_cases hlt : idx < k
+      · simp only [runFramePrefixAux, Array.getElem?_push, hPrevSz, Nat.ne_of_lt hlt, ↓reduceIte]
+        exact runFramePrefixAux_getElem?_eq p proposeReach maxBranches k (Nat.le_of_succ_le hk) idx hlt
+      · have hEq : idx = k := Nat.le_antisymm (Nat.lt_succ_iff.mp hIdx) (Nat.not_lt.mp hlt)
+        subst hEq
+        simp only [runFramePrefixAux, Array.getElem?_push, hPrevSz, ↓reduceIte]
+        have hFst := runFramePrefixAux_fst_eq_buildFramePrefix p proposeReach maxBranches idx (Nat.le_of_succ_le hk)
+        dsimp only [frameStep, evalModEnsuresFrame, evalFrameObl]
+        rw [hFst]
+
+/-- **Canonical O(n) Layer-2 Selective-Frame Project Runner (`runFrameProject`)**:
+    consumed directly by `SoundTs/Cli/Pbt.lean` so every `[P]`, `REFUTED [P]`, and `VACUOUS [S]`
+    verdict in the CLI comes unconditionally from Layer 2's certified `frameStep` / `frameTool`! -/
+def runFrameProject (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    Array (Σ i : Fin p.numMods, ModFrameOutcomes p i) :=
+  (runFramePrefixAux p proposeReach maxBranches p.numMods (Nat.le_refl _)).2
+
+theorem runFrameProject_size (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    (runFrameProject p proposeReach maxBranches).size = p.numMods :=
+  runFramePrefixAux_size p proposeReach maxBranches p.numMods (Nat.le_refl _)
+
+theorem runFrameProject_getElem?_eq_evalFrameObl (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
+    (i : Fin p.numMods) :
+    (runFrameProject p proposeReach maxBranches)[i.val]? =
+      some ⟨i, {
+        ensures := (p.dag.impl i).contracts.localObls.map fun mobl =>
+          ⟨mobl, evalFrameObl p proposeReach maxBranches (.ensures i mobl)⟩
+        calls := (p.dag.impl i).contracts.callObls.map fun cobl =>
+          ⟨cobl, evalFrameObl p proposeReach maxBranches (.call i cobl)⟩
+      }⟩ :=
+  runFramePrefixAux_getElem?_eq p proposeReach maxBranches p.numMods (Nat.le_refl _) i.val i.isLt
+
+theorem runFrameProject_proved_sound (p : VerifiedProject)
+    (proposeReach : ReachProposer p) (maxBranches : Nat := arithMaxBranches)
+    (i : Fin p.numMods) (entry : Σ j : Fin p.numMods, ModFrameOutcomes p j)
+    (hGet : (runFrameProject p proposeReach maxBranches)[i.val]? = some entry) :
+    (∀ mobl, ⟨mobl, .proved⟩ ∈ entry.2.ensures →
+        ProjectObl.holds p (.ensures entry.1 mobl)) ∧
+    (∀ cobl, ⟨cobl, .proved⟩ ∈ entry.2.calls →
+        ProjectObl.holds p (.call entry.1 cobl)) := by
+  have hEq : entry =
+      ⟨i, {
+        ensures := (p.dag.impl i).contracts.localObls.map fun mobl =>
+          ⟨mobl, evalFrameObl p proposeReach maxBranches (.ensures i mobl)⟩
+        calls := (p.dag.impl i).contracts.callObls.map fun cobl =>
+          ⟨cobl, evalFrameObl p proposeReach maxBranches (.call i cobl)⟩
+      }⟩ :=
+    Option.some.inj (hGet.symm.trans (runFrameProject_getElem?_eq_evalFrameObl p proposeReach maxBranches i))
+  subst hEq
+  constructor
+  · intro mobl hMem
+    rcases List.mem_map.mp hMem with ⟨m', _, hSig⟩
+    rcases Sigma.mk.inj hSig with ⟨rfl, hHeq⟩
+    exact evalFrameObl_proved p proposeReach maxBranches (.ensures i m') (eq_of_heq hHeq)
+  · intro cobl hMem
+    rcases List.mem_map.mp hMem with ⟨c', _, hSig⟩
+    rcases Sigma.mk.inj hSig with ⟨rfl, hHeq⟩
+    exact evalFrameObl_proved p proposeReach maxBranches (.call i c') (eq_of_heq hHeq)
+
 /-- **Unified Selective-Frame `Residual.Tool` (`frameTool`)**:
     genuine `Residual.Tool (ProjectObl.holds p)` unifying finite-domain discharge, syntactic
     discharge, vacuity-guarded arithmetic discharge, and selective Symbolic Contract Cut across
@@ -2818,6 +3031,27 @@ theorem frameTool_sound_discharged (p : VerifiedProject) (proposeReach : ReachPr
     (h : (frameTool p proposeReach maxBranches).run o = .exact []) :
     ProjectObl.holds p o :=
   ((frameTool p proposeReach maxBranches).sound_exact o [] h).mp (fun _ hx => nomatch hx)
+
+/-- End-to-end Layer-2 → Effect-Interpretation corollary: every `CallObl` discharged by `frameTool`
+    at `ρ = Unit` holds unconditionally under the effectful interpretation `p.evalDepEnvEff`
+    (`ρ = tsEffTypeEnv`) via `VerifiedProject.callOblHolds_eff`! -/
+theorem frameTool_callObl_eff_sound (p : VerifiedProject) (proposeReach : ReachProposer p)
+    (maxBranches : Nat := arithMaxBranches) (i : Fin p.numMods)
+    (cobl : CallObl p.pol (p.dag.impl i).impTys)
+    (h : (frameTool p proposeReach maxBranches).run (.call i cobl) = .exact []) :
+    ∃ calleeDepEnvEff : SemEnv tsEffTypeEnv cobl.calleeImpTys,
+      p.resolveCalleeDepEnvEff? i cobl = some calleeDepEnvEff ∧
+      ∀ (paramEnvEff : SemEnv tsEffTypeEnv (cobl.paramTys.map DataTy.toRTy))
+        (δEff : SemEnv tsEffTypeEnv cobl.gateΓ),
+        cobl.paramRefs.allValidAt (p.resolvePredEnv i)
+          (transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit)
+            (fun σ hσ => by rcases List.mem_map.mp hσ with ⟨d, _, rfl⟩; exact DataTy.toRTy_noVar d)
+            paramEnvEff) = true →
+        evalPath (ρ := tsEffTypeEnv) cobl.path (appendEnv paramEnvEff (p.evalDepEnvEff i)) = some δEff →
+        denote (ρ := tsEffTypeEnv) cobl.calleeReq
+          (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := tsEffTypeEnv) cobl.argsTerm δEff))
+            calleeDepEnvEff) = true :=
+  p.callOblHolds_eff i cobl (frameTool_sound_discharged p proposeReach maxBranches (.call i cobl) h)
 
 theorem frameTool_sound_refuted (p : VerifiedProject) (proposeReach : ReachProposer p)
     (maxBranches : Nat := arithMaxBranches) (o : ProjectObl p)

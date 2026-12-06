@@ -127,7 +127,7 @@ export interface BrandManifest {
   readonly carrier: string;
 }
 
-export type OblVerdict = "PROVED" | "TESTED" | "VACUOUS" | "ABSTRACT_FAIL" | "REFUTED";
+export type OblVerdict = "PROVED" | "TESTED" | "SPARSE" | "VACUOUS" | "ABSTRACT_FAIL" | "REFUTED";
 export type TrustStratum = "[P]" | "[S]" | "[T]" | "[E]";
 
 export interface ContractManifest {
@@ -190,6 +190,7 @@ export interface ClaimReport {
 export interface ClaimCounts {
   readonly proved: number;
   readonly tested: number;
+  readonly sparse: number;
   readonly vacuous: number;
   readonly refuted: number;
 }
@@ -226,49 +227,73 @@ export interface KernelCheckOptions {
   readonly dumpIr?: boolean;
 }
 
-export interface SpecResidual {
-  readonly kind: "contract" | "effect" | "vacuous";
+export interface SpecItem {
+  readonly kind: "contract" | "effect";
   readonly modName: string;
   readonly fnName: string;
   readonly detail: string;
-  readonly defect?: "vacuous";
-  readonly span?: { readonly line: number; readonly col: number };
 }
 
-export interface TestingResidual {
+export interface SpecCounts {
+  readonly total: number;
+  readonly contracts: number;
+  readonly effects: number;
+}
+
+export interface SpecSurface {
+  readonly counts: SpecCounts;
+  readonly items: readonly SpecItem[];
+}
+
+export interface DefectResidual {
+  readonly kind: "refuted" | "vacuous" | "abstractFail" | "sparse";
+  readonly stratum: TrustStratum;
   readonly modName: string;
-  readonly kind: "ensures" | "callRequires" | "refinement";
+  readonly oblKind: "ensures" | "callRequires" | "refinement";
   readonly fnName: string;
   readonly calleeMod?: string;
   readonly calleeName?: string;
-  readonly verdict: "TESTED" | "ABSTRACT_FAIL";
+  readonly detail: string;
   readonly trials: number;
   readonly valid: number;
   readonly span: { readonly line: number; readonly col: number };
   readonly abstractDetail?: string;
 }
 
-export interface ExternalResidual {
+export interface KernelResidual {
+  readonly modName: string;
+  readonly kind: "ensures" | "callRequires" | "refinement";
+  readonly fnName: string;
+  readonly calleeMod?: string;
+  readonly calleeName?: string;
+  readonly verdict: "TESTED";
+  readonly trials: number;
+  readonly valid: number;
+  readonly span: { readonly line: number; readonly col: number };
+}
+
+export interface EnvResidual {
   readonly kind: "capability" | "resource" | "outerBoundary";
   readonly name: string;
   readonly modules: readonly string[];
-  readonly status: "external" | "unchecked" | "discharged" | "violated";
+  readonly status: "external" | "unchecked" | "checked" | "violated";
   readonly detail: string;
 }
 
 export interface ResidualCounts {
-  readonly spec: number;
-  readonly specVacuous: number;
-  readonly testing: number;
-  readonly external: number;
-  readonly externalActive: number;
+  readonly defects: number;
+  readonly vacuous: number;
+  readonly sparse: number;
+  readonly kernel: number;
+  readonly env: number;
+  readonly envChecked: number;
 }
 
 export interface ResidualChecklist {
   readonly counts: ResidualCounts;
-  readonly spec: readonly SpecResidual[];
-  readonly testing: readonly TestingResidual[];
-  readonly external: readonly ExternalResidual[];
+  readonly defects: readonly DefectResidual[];
+  readonly kernel: readonly KernelResidual[];
+  readonly env: readonly EnvResidual[];
 }
 
 export type KernelCheckResult =
@@ -281,6 +306,7 @@ export type KernelCheckResult =
       readonly manifest: string;
       readonly refuted: readonly OblReport[];
       readonly abstractFailures: readonly OblReport[];
+      readonly spec: SpecSurface;
       readonly residual: ResidualChecklist;
     }
   | {
@@ -294,6 +320,7 @@ export type KernelCheckResult =
       readonly manifest?: string;
       readonly refuted?: readonly OblReport[];
       readonly abstractFailures?: readonly OblReport[];
+      readonly spec?: SpecSurface;
       readonly residual?: ResidualChecklist;
     };
 
@@ -711,38 +738,62 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   };
 }
 
+const RESIDUAL_SECTION_MARKER = "\n\n// Residual Checklist Γ";
+
+function formatResidualChecklistText(rc: ResidualChecklist): string {
+  const lines: string[] = [
+    "// Residual Checklist Γ (obligations & trust boundaries outside [P]):",
+    `//   defects (must be 0 in CI): ${rc.counts.defects} item(s) (${rc.counts.vacuous} proved VACUOUS [S], ${rc.counts.sparse} SPARSE [T])`,
+  ];
+  for (const d of rc.defects) {
+    const loc = d.span.line > 0 ? ` at ${d.span.line}:${d.span.col}` : "";
+    lines.push(`//     - [${d.stratum} ${d.kind}] ${d.modName}.${d.fnName}${loc}: ${d.detail}`);
+  }
+  lines.push(`//   [T] Kernel residuals (undischarged by frameTool): ${rc.counts.kernel} item(s)`);
+  for (const t of rc.kernel) {
+    const desc =
+      (t.kind === "callRequires" || t.kind === "refinement") && t.calleeMod && t.calleeName
+        ? `${t.kind} ${t.fnName} -> ${t.calleeMod}.${t.calleeName}`
+        : `${t.kind} ${t.fnName}`;
+    const loc = t.span.line > 0 ? ` at ${t.span.line}:${t.span.col}` : "";
+    lines.push(`//     - [T ${t.verdict}] ${t.modName}.${desc}${loc} (valid=${t.valid}/${t.trials})`);
+  }
+  lines.push(
+    `//   [E] External & outer-caller obligations: ${rc.counts.env} total (${rc.counts.envChecked} statically checked, unproved)`,
+  );
+  for (const e of rc.env) {
+    const modPart = e.modules.length > 0 ? ` (modules: ${e.modules.join(", ")})` : "";
+    lines.push(`//     - [E ${e.kind}:${e.status}] ${e.name}${modPart}: ${e.detail}`);
+  }
+  return lines.join("\n");
+}
+
 function applyOuterImportsStatus(
   res: Extract<KernelCheckResult, { readonly ok: true }>,
   outerDiags: readonly Diagnostic[],
 ): Extract<KernelCheckResult, { readonly ok: true }> {
   const passed = outerDiags.length === 0;
-  const newStatus: ExternalResidual["status"] = passed ? "discharged" : "violated";
+  const newStatus: EnvResidual["status"] = passed ? "checked" : "violated";
   const newDetail = passed
-    ? "Discharged by --check-outer-imports (0 outer non-boundary import violations)"
+    ? "Checked by --check-outer-imports static TS AST scan (0 violations; unproved outer scan)"
     : `Violated (${outerDiags.length} outer non-boundary import diagnostic(s))`;
-  const external = res.residual.external.map((entry) =>
+  const env = res.residual.env.map((entry) =>
     entry.kind === "outerBoundary" && entry.name === "outer-boundary-imports"
       ? { ...entry, status: newStatus, detail: newDetail }
       : entry,
   );
-  const externalActive = external.filter((e) => e.status !== "discharged").length;
+  const envChecked = env.filter((e) => e.status === "checked").length;
   const residual: ResidualChecklist = {
     ...res.residual,
     counts: {
       ...res.residual.counts,
-      externalActive,
+      envChecked,
     },
-    external,
+    env,
   };
-  const manifest = res.manifest
-    .replace(
-      `//   [E] External & outer-caller obligations: ${res.residual.counts.externalActive} active / ${res.residual.counts.external} total`,
-      `//   [E] External & outer-caller obligations: ${externalActive} active / ${res.residual.counts.external} total`,
-    )
-    .replace(
-      /\/\/     - \[E outerBoundary:unchecked\] outer-boundary-imports: .*/,
-      `//     - [E outerBoundary:${newStatus}] outer-boundary-imports: ${newDetail}`,
-    );
+  const markerIdx = res.manifest.indexOf(RESIDUAL_SECTION_MARKER);
+  const prefix = markerIdx >= 0 ? res.manifest.slice(0, markerIdx) : res.manifest;
+  const manifest = `${prefix}\n\n${formatResidualChecklistText(residual)}`;
   return { ...res, residual, manifest };
 }
 

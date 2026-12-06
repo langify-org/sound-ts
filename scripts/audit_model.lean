@@ -25,10 +25,11 @@ import Lean
      (zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
   3. Asserts all executable `Model` and `Verify` entrypoints (`VerifiedProject.eval`,
      `VerifiedProject.evalDepEnv`, `VerifiedProject.resolveCalleeDepEnv?`,
-     `VerifiedProject.callOblEval`, `CallObl.evalAt`, `tsBaseEnum?`, `dischargeTool`,
-     `dischargeEnsures`, `dischargeCall`, `checkFixedWitness`, `checkProjectWitness`,
-     `checkScopedWitness`, `checkScopedCallWitness`, `checkCallWitness`, and
-     `projectWitnessTool`) are computable (`!Lean.isNoncomputable`).
+     `VerifiedProject.resolveCalleeDepEnvEff?`, `VerifiedProject.callOblEval`, `CallObl.evalAt`,
+     `tsBaseEnum?`, `dischargeEnsures`, `dischargeCall`, `checkProjectWitness`,
+     `checkScopedWitness`, `checkScopedCallWitness`, `checkCallWitness`, `checkProjectOblWitness`,
+     `projectWitnessTool`, `arithProveUnsatEnsuresWithTable`, `runFrameProject`, `frameTool`, and
+     `verifiedPipelineTool`) are computable (`!Lean.isNoncomputable`).
 -/
 
 open Lean
@@ -101,6 +102,8 @@ private def auditedModelDecls : List Name := [
   `SoundTs.VerifiedProject.evalDepEnv_transport,
   `SoundTs.VerifiedProject.evalDepEnvEff_eq_transport_evalDepEnv,
   `SoundTs.VerifiedProject.evalEffMod_export_fn_eq,
+  `SoundTs.VerifiedProject.resolveCalleeDepEnvEff?,
+  `SoundTs.VerifiedProject.callOblHolds_eff,
   `SoundTs.VerifiedProject.findBrandMeta_of_mem,
   `SoundTs.verifiedProject_non_owner_zero_wrap_gates,
   `SoundTs.verifiedProject_noninterference,
@@ -204,7 +207,10 @@ private def auditedArithDecls : List Name := [
   `SoundTs.symTupleToEnv_rel,
   `SoundTs.arithDischargeEnsuresPrefix_selective_general,
   `SoundTs.arithDischargeEnsuresPrefix_selective_sound,
+  `SoundTs.arithProveUnsatEnsuresWithTable,
+  `SoundTs.arithProveUnsatEnsuresPrefix_selective_vacuous,
   `SoundTs.arithCertifyEnsuresPrefix_selective_proved,
+  `SoundTs.arithCertifyEnsuresPrefix_selective_vacuous,
   `SoundTs.arithDischargeCallPrefix_selective_general,
   `SoundTs.arithDischargeCallPrefix_selective_sound,
   `SoundTs.arithSelectivePrefix_contracts_hold,
@@ -222,9 +228,15 @@ private def auditedArithDecls : List Name := [
   `SoundTs.evalFrameObl,
   `SoundTs.evalFrameObl_proved,
   `SoundTs.evalFrameObl_refuted,
+  `SoundTs.evalFrameObl_vacuous,
+  `SoundTs.runFrameProject,
+  `SoundTs.runFrameProject_size,
+  `SoundTs.runFrameProject_getElem?_eq_evalFrameObl,
+  `SoundTs.runFrameProject_proved_sound,
   `SoundTs.frameTool,
   `SoundTs.frameTool_isExact,
   `SoundTs.frameTool_sound_discharged,
+  `SoundTs.frameTool_callObl_eff_sound,
   `SoundTs.frameTool_sound_refuted,
   `SoundTs.frameTool_apply_transitive_cert,
   `SoundTs.frameTool_apply_all_cert,
@@ -329,6 +341,7 @@ def main : IO Unit := do
     (modelEnv,     `SoundTs.VerifiedProject.evalDepEnv),
     (modelEnv,     `SoundTs.VerifiedProject.resolvePredEnv),
     (modelEnv,     `SoundTs.VerifiedProject.resolveCalleeDepEnv?),
+    (modelEnv,     `SoundTs.VerifiedProject.resolveCalleeDepEnvEff?),
     (modelEnv,     `SoundTs.VerifiedProject.callOblEval),
     (modelEnv,     `SoundTs.encodeDataVal),
     (modelEnv,     `SoundTs.decodeDataVal),
@@ -356,6 +369,7 @@ def main : IO Unit := do
     (arithEnv,     `SoundTs.buildSelectiveSymTableStep),
     (arithEnv,     `SoundTs.buildSelectiveSymTablePrefix),
     (arithEnv,     `SoundTs.arithDischargeEnsuresWithTable),
+    (arithEnv,     `SoundTs.arithProveUnsatEnsuresWithTable),
     (arithEnv,     `SoundTs.arithCertifyEnsuresWithTable),
     (arithEnv,     `SoundTs.arithDischargeCallWithTable),
     (arithEnv,     `SoundTs.evalFrameEnsures),
@@ -365,6 +379,7 @@ def main : IO Unit := do
     (arithEnv,     `SoundTs.frameStep),
     (arithEnv,     `SoundTs.buildFramePrefix),
     (arithEnv,     `SoundTs.evalFrameObl),
+    (arithEnv,     `SoundTs.runFrameProject),
     (arithEnv,     `SoundTs.frameTool),
     (arithEnv,     `SoundTs.verifiedPipelineTool)
   ]

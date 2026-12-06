@@ -26,7 +26,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(stateMod.stratum, "[P]");
     assert.equal(stateMod.obligations.length, 1);
     assert.ok(stateMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
-    assert.deepEqual(stateMod.claimCounts, { proved: 1, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(stateMod.claimCounts, { proved: 1, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
     assert.deepEqual(
       stateMod.claims.map((c) => c.fnName),
       ["transition"],
@@ -39,7 +39,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.ok(moneyMod.brands.some((b) => b.name === "Money" && b.mode === "opaque"));
     assert.ok(moneyMod.obligations.some((o) => o.kind === "refinement" && o.calleeName === "isMoney"));
     assert.ok(moneyMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
-    assert.deepEqual(moneyMod.claimCounts, { proved: 4, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(moneyMod.claimCounts, { proved: 4, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
     assert.deepEqual(
       moneyMod.claims.map((c) => c.fnName),
       ["mkMoney", "addMoney", "debitMoney", "getCents"],
@@ -54,7 +54,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.equal(authMod.wrapGates.length, 1);
     assert.ok(authMod.obligations.some((o) => o.kind === "refinement" && o.calleeName === "isApprovedPayment"));
     assert.ok(authMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
-    assert.deepEqual(authMod.claimCounts, { proved: 2, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(authMod.claimCounts, { proved: 2, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
     const approveClaim = authMod.claims.find((c) => c.fnName === "approvePayment")!;
     assert.equal(approveClaim.verdict, "PROVED");
     assert.equal(approveClaim.stratum, "[P]");
@@ -69,7 +69,7 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.ok(checkoutMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
     // Zero redundant refinement checks inside checkout (validated once at boundary via Shape.refined!)
     assert.ok(checkoutMod.obligations.every((o) => o.kind !== "refinement"));
-    assert.deepEqual(checkoutMod.claimCounts, { proved: 2, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(checkoutMod.claimCounts, { proved: 2, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
     assert.deepEqual(
       checkoutMod.claims.map((c) => c.fnName),
       ["runCheckout", "advanceOrder"],
@@ -82,7 +82,13 @@ describe("Example Mini-App: examples/order-flow", () => {
     assert.deepEqual(serviceMod.secrets, ["PaymentApiKey"]);
     assert.equal(serviceMod.wrapGates.length, 0);
     assert.ok(serviceMod.obligations.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"));
-    assert.deepEqual(serviceMod.claimCounts, { proved: 1, tested: 0, vacuous: 0, refuted: 0 });
+    assert.deepEqual(serviceMod.claimCounts, { proved: 1, tested: 0, sparse: 0, vacuous: 0, refuted: 0 });
+    // Pure [P] project reaches genuinely empty Γ.defects and Γ.kernel (`Spec` lives separately in `res.spec`)!
+    assert.deepEqual(res.residual.defects, []);
+    assert.deepEqual(res.residual.kernel, []);
+    assert.equal(res.residual.counts.defects, 0);
+    assert.equal(res.residual.counts.kernel, 0);
+    assert.ok(res.spec.counts.total >= 6, JSON.stringify(res.spec));
     const procClaim = serviceMod.claims.find((c) => c.fnName === "processOrder")!;
     assert.equal(procClaim.isEffect, true);
     assert.equal(procClaim.verdict, "PROVED");

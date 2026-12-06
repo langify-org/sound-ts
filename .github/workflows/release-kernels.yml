@@ -58,6 +58,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: langify-org/residual-verification
+          ref: df659b5d53e2a88e23e01d99f1d23493b6364f97
           path: residual-verification
           token: ${{ secrets.RESIDUAL_VERIFICATION_TOKEN || github.token }}
 
