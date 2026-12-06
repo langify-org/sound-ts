@@ -2,7 +2,9 @@ import SoundTs.Model.Contract
 import SoundTs.Model.Effect
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.TypeRes
+import SoundTs.Frontend.Typing
 import SoundTs.Frontend.Narrow
+import SoundTs.Frontend.EffCtx
 import SoundTs.Frontend.ElabExpr
 
 /-!

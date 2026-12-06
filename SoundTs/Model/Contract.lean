@@ -6,7 +6,7 @@ import SoundTs.Model.Types
   SoundTs/Model/Contract.lean
   ============================
   Trusted formal contract & structural refinement model for SoundTS (Layer 1 — imports ONLY
-  `Residual.Kernel.RefTy`, `Residual.Bridge.ContractBridge`, and `SoundTs.Model.Types`;
+  `Residual.Kernel.RefTy`, `Toolkit.Obligation`, and `SoundTs.Model.Types`;
   `Types.lean` MUST NOT import `Contract.lean` so contracts and refinements remain completely
   erasure-invisible to `Types.toRTy` and intensional 2-bit abstract types):
 

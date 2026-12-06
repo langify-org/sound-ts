@@ -3,7 +3,7 @@
   =========================
   Pure syntax-validated SoundTS intermediate representation between
   `SoundTs.Frontend.Extract` (CST → Ir) and `SoundTs.Frontend.Elaborate`
-  (Ir → `VerifiedProject`).
+  (Ir → `LinkedProject`).
 
   Imports NOTHING (only `Init`). ZERO `.bad` constructors, ZERO `Json` imports.
 -/

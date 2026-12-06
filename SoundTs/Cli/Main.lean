@@ -10,7 +10,7 @@ import SoundTs.Cli.Oracle
   =====================================================
   JSON-over-stdin/stdout kernel executing:
   - `check`: `decodeTsProjectSnapshot` → `extractProject` → `checkProject` + manifest report.
-  - `eval`: `SoundTs.evalProjectExport` (Term-seam & Non-Interference oracle via `VerifiedProject.eval`).
+  - `eval`: `SoundTs.evalProjectExport` (Term-seam & Non-Interference oracle via `LinkedProject.eval`).
 -/
 
 open Lean (Json ToJson toJson)

@@ -1,7 +1,9 @@
 import SoundTs.Model.Project
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.TypeRes
+import SoundTs.Frontend.Typing
 import SoundTs.Frontend.Narrow
+import SoundTs.Frontend.EffCtx
 import SoundTs.Frontend.ElabExpr
 import SoundTs.Frontend.ElabEff
 
@@ -9,14 +11,14 @@ import SoundTs.Frontend.ElabEff
   SoundTs/Frontend/Elaborate.lean
   ================================
   Thin top-level two-pass project driver from syntax-validated `RawProject` (`*.sound.ts` files)
-  into a policy-checked `VerifiedProject` (defined in `SoundTs.Model.Project`):
+  into a policy-checked `LinkedProject` (defined in `SoundTs.Model.Project`):
   - Pass 1 (`pass1File`): Collect unique `BrandMeta`s (`Brand` / `Opaque`), unified `TagInfo`
             scopes (`brand owner mode` | `secret`), & type aliases in topological order using
             the unified erased mode (`predRes? := none`) of `SoundTs.Frontend.TypeRes`.
   - Pass 2 (`elabModule` / `elabDecls`): Drive `SoundTs.Frontend.ElabExpr` (`checkExpr` /
             `checkStmts` via indexed `RefTerm`s & `coerceRefTerm`) and `SoundTs.Frontend.ElabEff`
             (`elabEffStmts`), assemble `ensures`-only `ModObl`s, unified `CallObl`s, and
-            machine-checked `ModContractInfo.SoundFor` proofs → `CheckedMod` → well-linked
+            machine-checked `ModContractInfo.SoundFor` proofs → `TypedMod` → well-linked
             `ModuleDAG` (`checkProject`).
 
   Frontend DAG (strictly one-way, machine-checked by `scripts/audit_model.lean`):
@@ -1352,7 +1354,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
 
 private structure Pass2ModInfo (pol : BoundaryPolicy) where
   modIdx            : Nat
-  cm                : CheckedMod pol
+  cm                : TypedMod pol
   exportedRefTypes  : List (String × RefDataTy pol)
   exportedShapes    : List (String × ShapeInfo pol)
   exportedCapShapes : List (String × CapShapeInfo pol) := []
@@ -1585,7 +1587,7 @@ private def elabModule {brands : List BrandMeta}
     callObls        := res.callObls
     specDepNames    := specDepNames
   }
-  let cm : CheckedMod (projectPol brands) := {
+  let cm : TypedMod (projectPol brands) := {
     surface    := surface
     impTys     := impTys
     body       := res.body
@@ -1608,7 +1610,7 @@ private def elabModule {brands : List BrandMeta}
 
 /-! ## 3. Entrypoint `checkProject` -/
 
-def checkProject (req : RawProject) : ElabM VerifiedProject := do
+def checkProject (req : RawProject) : ElabM LinkedProject := do
   if req.files.isEmpty then
     elabFail "<project>" "E_EMPTY_PROJECT" "No '*.sound.ts' files provided."
   if hasDuplicateNames (req.files.map (·.modName)) then
@@ -1636,7 +1638,7 @@ def checkProject (req : RawProject) : ElabM VerifiedProject := do
     for pm in p1Mods do
       let info ← elabModule pass2List.length pass2List pm
       pass2List := pass2List ++ [info]
-    match VerifiedProject.assemble allBrands hUniq (pass2List.map (·.cm)) with
+    match LinkedProject.assemble allBrands hUniq (pass2List.map (·.cm)) with
     | .ok vp   => pure vp
     | .error e => elabFail "<project>" "E_LINK_MISMATCH" e
   else

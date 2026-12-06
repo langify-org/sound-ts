@@ -1,6 +1,7 @@
 import SoundTs.Model.Contract
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.TypeRes
+import SoundTs.Frontend.Typing
 import SoundTs.Frontend.Narrow
 
 /-!

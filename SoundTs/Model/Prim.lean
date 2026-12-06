@@ -1,7 +1,7 @@
 import Residual.Kernel.Boundary
 
 /-!
-  SoundTs/Prim.lean
+  SoundTs/Model/Prim.lean
   ==================
   Minimal `Residual.PrimSig` instantiation for SoundTS v0.1:
   - `str`:  UTF-16 well-formed JS strings (`String`; lone surrogates rejected at JS boundary)

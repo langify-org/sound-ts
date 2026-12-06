@@ -6,8 +6,8 @@ import SoundTs.Model.Contract
 /-!
   SoundTs/Model/Effect.lean
   ==========================
-  Layer 1 pure structured algebraic effects model (imports ONLY `Residual.Bridge.ValueEffect`,
-  `SoundTs.Model.Types`, and `SoundTs.Model.Contract`; `Types.lean` MUST NOT import `Effect.lean`):
+  Layer 1 pure structured algebraic effects model (imports ONLY `Toolkit.ValEff`,
+  `Toolkit.Transport`, `SoundTs.Model.Types`, and `SoundTs.Model.Contract`; `Types.lean` MUST NOT import `Effect.lean`):
 
   - Universe-0 value carrier `TsVal : Type`, `TsEff := ValEff String String TsVal`, and
     `tsEffTypeEnv := valEffTypeEnv String String TsVal (fun _ => Unit)`.

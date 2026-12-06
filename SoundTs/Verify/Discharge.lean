@@ -4,7 +4,7 @@ import SoundTs.Model.Cert
 /-!
   SoundTs/Verify/Discharge.lean
   ==============================
-  Layer 2 trusted exact `[P]` finite-domain & syntactic discharger over `VerifiedProject`
+  Layer 2 trusted exact `[P]` finite-domain & syntactic discharger over `LinkedProject`
   obligations (imports ONLY `Residual.Algebra.Tool` and `SoundTs.Model.Cert` — ZERO `Frontend`,
   `Ts`, `Cli`, `Lean`, or `Std`):
   - `tsBaseEnum?` / `tsBaseEnum?_complete`: complete finite-domain enumerator for `tsPrimSig`
@@ -13,7 +13,7 @@ import SoundTs.Model.Cert
     (`ensures`: vacuity stays `.vacuous`), and `dischargeCall`
     (`callRequires` & `refinement`: unreachable/dead-code sites discharge to `.proved` `[P]`)
     with exact soundness proofs over parameter-refined obligations.
-    (Composed into the unified `Residual.Tool (ProjectObl.holds p)` `frameTool` in `Verify/Arith.lean`.)
+    (Composed into the unified `Residual.Tool (ProjectObl.holds p)` `frameTool` in `Verify/Frame.lean`.)
 
   ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
 -/
@@ -142,19 +142,19 @@ private theorem modObl_evalAt_of_isLitTrue {pol : BoundaryPolicy} {impTys : List
 /-! ## 2. Unified Vacuity-Guarded `[P]` Discharge (`dischargeEnsures`, `dischargeCall`) -/
 
 /-- Computable exact `[P]` discharger for a project-linked `ensures` `ModObl` in module `i`. -/
-def dischargeEnsures (p : VerifiedProject) (i : Fin p.numMods)
+def dischargeEnsures (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys) :
     DischargeOutcome (mobl.paramTys.map DataTy.toRTy) :=
   dischargeWithEval mobl.obl.check (mobl.evalAt (p.resolvePredEnv i) (p.evalDepEnv i))
 
-theorem dischargeEnsures_proved (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeEnsures_proved (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (h : dischargeEnsures p i mobl = .proved) :
     mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
   dischargeWithEval_proved
     (modObl_evalAt_of_isLitTrue mobl (p.resolvePredEnv i) (p.evalDepEnv i)) h
 
-theorem dischargeEnsures_refuted (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeEnsures_refuted (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     {w : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)}
     (h : dischargeEnsures p i mobl = .refuted w) :
@@ -162,7 +162,7 @@ theorem dischargeEnsures_refuted (p : VerifiedProject) (i : Fin p.numMods)
     ¬ mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i) :=
   dischargeWithEval_refuted h
 
-theorem dischargeEnsures_vacuous (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeEnsures_vacuous (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (h : dischargeEnsures p i mobl = .vacuous) :
     ∀ γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy),
@@ -174,7 +174,7 @@ theorem dischargeEnsures_vacuous (p : VerifiedProject) (i : Fin p.numMods)
     A call/refinement site that is statically unreachable (`cobl.path.isStaticallyUnreachable`)
     or exhaustively unreachable over its finite parameter domain (`checkFiniteDomain = .vacuous`)
     is dead code that can never violate the obligation, proving `p.callOblHolds i cobl` at `[P]`. -/
-def dischargeCall (p : VerifiedProject) (i : Fin p.numMods)
+def dischargeCall (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     DischargeOutcome (cobl.paramTys.map DataTy.toRTy) :=
   match p.resolveCalleeDepEnv? i cobl with
@@ -190,7 +190,7 @@ def dischargeCall (p : VerifiedProject) (i : Fin p.numMods)
         | .refuted w => .refuted w
         | .unknown   => .unknown
 
-theorem dischargeCall_proved (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeCall_proved (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (h : dischargeCall p i cobl = .proved) :
     p.callOblHolds i cobl := by
@@ -227,7 +227,7 @@ theorem dischargeCall_proved (p : VerifiedProject) (i : Fin p.numMods)
           | refuted _ | unknown =>
               rw [hc] at h; cases h
 
-theorem dischargeCall_refuted (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeCall_refuted (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     {w : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)}
     (h : dischargeCall p i cobl = .refuted w) :
@@ -249,11 +249,11 @@ theorem dischargeCall_refuted (p : VerifiedProject) (i : Fin p.numMods)
               cases DischargeOutcome.refuted.inj h
               rcases dischargeWithEval_refuted hc with ⟨hFalse, hNotEval⟩
               refine ⟨?_, fun hHolds => hNotEval ((p.callOblHolds_of_resolve i cobl hRes).mp hHolds)⟩
-              dsimp [VerifiedProject.callOblEval]
+              dsimp [LinkedProject.callOblEval]
               rw [hRes]
               exact hFalse
 
-theorem dischargeCall_ne_vacuous (p : VerifiedProject) (i : Fin p.numMods)
+theorem dischargeCall_ne_vacuous (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     dischargeCall p i cobl ≠ .vacuous := by
   intro h

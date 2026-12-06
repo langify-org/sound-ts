@@ -31,14 +31,14 @@ open Residual
 
 /-- Computable counterexample witness checker for a module's `ModObl` evaluated under a
     caller-supplied `(resolveEnv, depEnv)` (enables Abstract-mode callee mutation). -/
-def checkScopedWitness (p : VerifiedProject) (i : Fin p.numMods)
+def checkScopedWitness (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (resolveEnv : PredEnvResolver)
     (depEnv : SemEnv (fun _ => Unit) (p.dag.impl i).impTys)
     (γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)) : Bool :=
   mobl.evalAt resolveEnv depEnv γ == some false
 
-theorem checkScopedWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
+theorem checkScopedWitness_sound (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (resolveEnv : PredEnvResolver)
     (depEnv : SemEnv (fun _ => Unit) (p.dag.impl i).impTys)
@@ -51,7 +51,7 @@ theorem checkScopedWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
   rw [hFalse] at hγ
   cases hγ
 
-theorem checkScopedWitness_refutes_holdsUnder (p : VerifiedProject) (i : Fin p.numMods)
+theorem checkScopedWitness_refutes_holdsUnder (p : LinkedProject) (i : Fin p.numMods)
     (resolveEnv : PredEnvResolver)
     (P_dep : SemEnv (fun _ => Unit) (p.dag.impl i).impTys → Prop)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
@@ -64,14 +64,14 @@ theorem checkScopedWitness_refutes_holdsUnder (p : VerifiedProject) (i : Fin p.n
 
 /-- Computable counterexample witness checker for a module's `ModObl` bound to its linked
     predicate resolver `p.resolvePredEnv i` and dependency environment `p.evalDepEnv i`. -/
-def checkProjectWitness (p : VerifiedProject) (i : Fin p.numMods)
+def checkProjectWitness (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy)) : Bool :=
   checkScopedWitness p i mobl (p.resolvePredEnv i) (p.evalDepEnv i) γ
 
 /-- Soundness of `checkProjectWitness`: a verified counterexample witness refutes
     `mobl.holdsAt (p.resolvePredEnv i) (p.evalDepEnv i)`. -/
-theorem checkProjectWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
+theorem checkProjectWitness_sound (p : LinkedProject) (i : Fin p.numMods)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (γ : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy))
     (h : checkProjectWitness p i mobl γ = true) :
@@ -107,7 +107,7 @@ theorem checkScopedCallWitness_sound {pol : BoundaryPolicy} {callerImpTys : List
 
 /-- Computable counterexample witness checker for a project-linked unified `CallObl` in module `i`
     (covering both same-module and cross-module `callRequires` & `refinement` obligations). -/
-def checkCallWitness (p : VerifiedProject) (i : Fin p.numMods)
+def checkCallWitness (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy)) : Bool :=
   match p.resolveCalleeDepEnv? i cobl with
@@ -115,7 +115,7 @@ def checkCallWitness (p : VerifiedProject) (i : Fin p.numMods)
   | none => false
 
 /-- Soundness of `checkCallWitness`: returning `true` proves `¬ p.callOblHolds i cobl`. -/
-theorem checkCallWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
+theorem checkCallWitness_sound (p : LinkedProject) (i : Fin p.numMods)
     (cobl : CallObl p.pol (p.dag.impl i).impTys)
     (γ : SemEnv (fun _ => Unit) (cobl.paramTys.map DataTy.toRTy))
     (h : checkCallWitness p i cobl γ = true) :
@@ -128,12 +128,12 @@ theorem checkCallWitness_sound (p : VerifiedProject) (i : Fin p.numMods)
 /-! ## 3. Unified `ProjectObl` Witness Checker & `Residual.Tool` (`projectWitnessTool`) -/
 
 /-- Unified computable witness checker over `ProjectObl p` (`ensures` and `callRequires`/`refinement`). -/
-def checkProjectOblWitness (p : VerifiedProject) :
+def checkProjectOblWitness (p : LinkedProject) :
     (o : ProjectObl p) → SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy) → Bool
   | .ensures i mobl, γ => checkProjectWitness p i mobl γ
   | .call    i cobl, γ => checkCallWitness p i cobl γ
 
-theorem checkProjectOblWitness_sound (p : VerifiedProject) (o : ProjectObl p)
+theorem checkProjectOblWitness_sound (p : LinkedProject) (o : ProjectObl p)
     (γ : SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy))
     (h : checkProjectOblWitness p o γ = true) :
     ¬ ProjectObl.holds p o := by
@@ -142,16 +142,16 @@ theorem checkProjectOblWitness_sound (p : VerifiedProject) (o : ProjectObl p)
   | call    i cobl => exact checkCallWitness_sound p i cobl γ h
 
 /-- Untrusted counterexample witness proposer for `projectWitnessTool`. -/
-abbrev ProjectWitnessProposer (p : VerifiedProject) :=
+abbrev ProjectWitnessProposer (p : LinkedProject) :=
   (o : ProjectObl p) → List (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy))
 
 /-- Find the first candidate witness verified by `checkProjectOblWitness`. -/
-def findProjectOblWitness? (p : VerifiedProject) (o : ProjectObl p)
+def findProjectOblWitness? (p : LinkedProject) (o : ProjectObl p)
     (cs : List (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy))) :
     Option (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy)) :=
   cs.find? (checkProjectOblWitness p o)
 
-theorem findProjectOblWitness?_sound (p : VerifiedProject) (o : ProjectObl p)
+theorem findProjectOblWitness?_sound (p : LinkedProject) (o : ProjectObl p)
     (cs : List (SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy)))
     (γ : SemEnv (fun _ => Unit) (o.paramTys.map DataTy.toRTy))
     (h : findProjectOblWitness? p o cs = some γ) :
@@ -163,7 +163,7 @@ theorem findProjectOblWitness?_sound (p : VerifiedProject) (o : ProjectObl p)
     theorem-backed concrete refutation pass over BOTH `ensures` and `callRequires`/`refinement`
     obligations. Returns `.refuted` iff some proposed witness passes `checkProjectOblWitness`,
     and `.exact [o]` otherwise. -/
-def projectWitnessTool (p : VerifiedProject) (propose : ProjectWitnessProposer p) :
+def projectWitnessTool (p : LinkedProject) (propose : ProjectWitnessProposer p) :
     Tool (ProjectObl.holds p) where
   run o :=
     match findProjectOblWitness? p o (propose o) with
@@ -184,14 +184,14 @@ def projectWitnessTool (p : VerifiedProject) (propose : ProjectWitnessProposer p
     | none => simp [hf] at h
     | some γ => exact (findProjectOblWitness?_sound p o (propose o) γ hf).2
 
-theorem projectWitnessTool_isExact (p : VerifiedProject) (propose : ProjectWitnessProposer p) :
+theorem projectWitnessTool_isExact (p : LinkedProject) (propose : ProjectWitnessProposer p) :
     (projectWitnessTool p propose).IsExact := by
   intro o Δ h
   dsimp [projectWitnessTool] at h
   cases hf : findProjectOblWitness? p o (propose o) <;> simp [hf] at h
 
 /-- `projectWitnessTool` returns `.refuted` iff some proposed witness passes `checkProjectOblWitness`. -/
-theorem projectWitnessTool_refuted_iff (p : VerifiedProject) (propose : ProjectWitnessProposer p)
+theorem projectWitnessTool_refuted_iff (p : LinkedProject) (propose : ProjectWitnessProposer p)
     (o : ProjectObl p) :
     (projectWitnessTool p propose).run o = .refuted ↔
       ∃ γ ∈ propose o, checkProjectOblWitness p o γ = true := by
@@ -207,7 +207,7 @@ theorem projectWitnessTool_refuted_iff (p : VerifiedProject) (propose : ProjectW
       simp only [true_iff]
       exact ⟨γ, List.mem_of_find?_eq_some hf, List.find?_some hf⟩
 
-theorem projectWitnessTool_sound_refute (p : VerifiedProject) (propose : ProjectWitnessProposer p)
+theorem projectWitnessTool_sound_refute (p : LinkedProject) (propose : ProjectWitnessProposer p)
     (o : ProjectObl p)
     (h : (projectWitnessTool p propose).run o = .refuted) :
     ¬ ProjectObl.holds p o :=

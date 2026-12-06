@@ -1,11 +1,11 @@
 import Lean.Data.Json
-import SoundTs.Model.Cert
+import SoundTs.Model.Project
 
 /-!
   SoundTs/Cli/Oracle.lean
   ========================
   Differential test oracle (JS↔JSON wire format):
-  - `evalProjectExport`: Term-seam & Non-Interference oracle running computable `VerifiedProject.eval`.
+  - `evalProjectExport`: Term-seam & Non-Interference oracle running computable `LinkedProject.eval`.
 -/
 
 namespace SoundTs
@@ -188,7 +188,7 @@ private def applySemFn (ret : DataTy) :
       applySemFn ret ps (f a) rest
   | _, _, _ => .error "Argument count mismatch."
 
-def evalProjectExport (p : VerifiedProject) (rootMod exportName : String) (args : List Json) :
+def evalProjectExport (p : LinkedProject) (rootMod exportName : String) (args : List Json) :
     Except String Json := do
   let some i := (List.finRange p.numMods).find? (fun i => (p.dag.impl i).base.modName == rootMod)
     | .error s!"Sound module '{rootMod}' not found."
@@ -308,7 +308,7 @@ private def encodeEffEvent (capSpecs : List CapSpec) (resSpecs : List ResSpec) :
         ("handle",   hJ)
       ]
 
-def runProjectEff (p : VerifiedProject) (rootMod fnName : String)
+def runProjectEff (p : LinkedProject) (rootMod fnName : String)
     (args : List Json) (extHandlers resHandlers : Json) :
     Except String Json := do
   let some i := (List.finRange p.numMods).find? (fun i => (p.dag.impl i).base.modName == rootMod)

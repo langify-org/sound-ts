@@ -1,6 +1,6 @@
 import Lean.Data.Json
 import SoundTs.Model.Cert
-import SoundTs.Cli.Pbt
+import SoundTs.Cli.Check
 
 /-!
   SoundTs/Cli/Manifest.lean
@@ -389,7 +389,7 @@ private def renderWrapGateLine (dumpIr : Bool) (g : WrapGateJson) : String :=
   else
     s!"    - [wrap] {g.ownerMod}.{g.tag} ({g.envTys.length} env binding(s))"
 
-private def collectUnownedTags (p : VerifiedProject) : RTy tsPrimSig → List String
+private def collectUnownedTags (p : LinkedProject) : RTy tsPrimSig → List String
   | .int | .bool | .base _ | .tvar _ => []
   | .pair a b | .sum a b | .arr a b  => collectUnownedTags p a ++ collectUnownedTags p b
   | .list a                          => collectUnownedTags p a
@@ -702,7 +702,7 @@ private def renderResidualChecklistText (rc : ResidualChecklistJson) : String :=
     (["// Residual Checklist Γ (obligations & trust boundaries outside [P]):",
       defectHeader] ++ defectLines ++ [kernelHeader] ++ kernelLines ++ [envHeader] ++ envLines)
 
-def buildCheckReport (p : VerifiedProject) (dumpIr : Bool := false) : CheckReportJson :=
+def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJson :=
   let pbtResults := verifyProjectContracts p
   let modList : List ModuleManifestJson := (List.finRange p.numMods).map fun i =>
     let cm := p.dag.impl i
