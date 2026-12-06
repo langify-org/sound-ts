@@ -306,16 +306,17 @@ structure CanonicalEffSpecJson where
   deriving Repr, ToJson
 
 structure CanonicalModSpecJson where
-  modName         : String
-  depNames        : List String
-  exports         : List (String × String)
-  exportedShapes  : List String
-  exportedSecrets : List String
-  brands          : List CanonicalBrandSpecJson
-  secrets         : List String
-  wrapGateTags    : List String
-  contracts       : List CanonicalContractSpecJson
-  effects         : List CanonicalEffSpecJson
+  modName               : String
+  depNames              : List String
+  exports               : List (String × String)
+  exportedShapes        : List String
+  exportedSecrets       : List String
+  brands                : List CanonicalBrandSpecJson
+  secrets               : List String
+  wrapGateTags          : List String
+  contracts             : List CanonicalContractSpecJson
+  effects               : List CanonicalEffSpecJson
+  specReferencedExports : List (String × String)
   deriving Repr, ToJson
 
 structure CanonicalProjectSpecJson where
@@ -618,8 +619,8 @@ private def projectSpecToJson (ps : ProjectSpec) : CanonicalProjectSpecJson := {
     exportedSecrets := m.exportedSecrets
     brands          := m.brands.map brandSpecToJson
     secrets         := m.secrets
-    wrapGateTags    := m.wrapGateTags
-    contracts       := m.contracts.map fun c => {
+    wrapGateTags          := m.wrapGateTags
+    contracts             := m.contracts.map fun c => {
       fnName      := c.fnName
       sig         := canonicalFnSig c.sig
       hasReq      := c.hasReq
@@ -629,7 +630,7 @@ private def projectSpecToJson (ps : ProjectSpec) : CanonicalProjectSpecJson := {
       paramRefsIr := c.paramRefsIr
       retRefIr    := c.retRefIr
     }
-    effects         := m.effects.map fun e => {
+    effects               := m.effects.map fun e => {
       fnName        := e.fnName
       isBoundary    := e.isBoundary
       params        := e.params.map canonicalDataTy
@@ -650,6 +651,7 @@ private def projectSpecToJson (ps : ProjectSpec) : CanonicalProjectSpecJson := {
       }
       allPurePublic := e.allPurePublic
     }
+    specReferencedExports := m.specReferencedExports
   }
 }
 

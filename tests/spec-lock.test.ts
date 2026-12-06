@@ -74,6 +74,10 @@ export function getCents(m: Money): NonNeg {
   return Money.unwrap(m);
 }
 
+export function isWithinCap(n: bigint): boolean {
+  return n <= 1000000n;
+}
+
 const addReq = (a: Money, b: Money): boolean =>
   Money.unwrap(a) + Money.unwrap(b) <= 1000000n;
 
@@ -88,7 +92,14 @@ export const addMoney: Refined<(a: Money, b: Money) => Money, typeof addEns, typ
 
 const BASE_SERVICE_TS = `
 import { Eff, Shape, boundary, type Capability, type Refined } from "sound-ts";
-import { addMoney, getCents, mkMoney, type Money, type NonNeg } from "./money.sound.ts";
+import {
+  addMoney,
+  getCents,
+  isWithinCap,
+  mkMoney,
+  type Money,
+  type NonNeg,
+} from "./money.sound.ts";
 
 const isPositive = (n: bigint): boolean => n > 0n && n <= 1000n;
 export type Pos = Refined<bigint, typeof isPositive>;
@@ -98,7 +109,9 @@ const feeFloor = (n: bigint): boolean => n >= 1n;
 const chargeReq = (base: Money, fee: Pos): boolean => getCents(base) + fee <= 1000000n;
 
 const chargeEns = (base: Money, fee: Pos, total: Money): boolean =>
-  feeFloor(getCents(total)) && getCents(total) === getCents(base) + fee;
+  feeFloor(getCents(total)) &&
+  isWithinCap(getCents(total)) &&
+  getCents(total) === getCents(base) + fee;
 
 export const chargeTotal: Refined<
   (base: Money, fee: Pos) => Money,
@@ -168,6 +181,10 @@ export function getCents(m: Money): NonNeg {
   return raw;
 }
 
+export function isWithinCap(value: bigint): boolean {
+  return value <= 1000000n;
+}
+
 const addReq = (lhs: Money, rhs: Money): boolean =>
   Money.unwrap(lhs) + Money.unwrap(rhs) <= 1000000n;
 
@@ -184,7 +201,14 @@ export const addMoney: Refined<(a: Money, b: Money) => Money, typeof addEns, typ
 `;
         const refactoredService = `
 import { Eff, Shape, boundary, type Capability, type Refined } from "sound-ts";
-import { addMoney, getCents, mkMoney, type Money, type NonNeg } from "./money.sound.ts";
+import {
+  addMoney,
+  getCents,
+  isWithinCap,
+  mkMoney,
+  type Money,
+  type NonNeg,
+} from "./money.sound.ts";
 
 const isPositive = (k: bigint): boolean => k > 0n && k <= 1000n;
 export type Pos = Refined<bigint, typeof isPositive>;
@@ -199,7 +223,7 @@ const feeFloor = (v: bigint): boolean => v >= 1n;
 const chargeReq = (b: Money, f: Pos): boolean => getCents(b) + f <= 1000000n;
 
 const chargeEns = (b: Money, f: Pos, t: Money): boolean =>
-  feeFloor(getCents(t)) && getCents(t) === getCents(b) + f;
+  feeFloor(getCents(t)) && isWithinCap(getCents(t)) && getCents(t) === getCents(b) + f;
 
 export const chargeTotal: Refined<
   (base: Money, fee: Pos) => Money,
@@ -229,8 +253,9 @@ export const submitCharge = boundary(
 
         const textRes = runCliSubprocess(["check", dir, "--lock-spec", lockPath]);
         assert.equal(textRes.status, 0, textRes.stderr);
-        assert.match(textRes.stdout, /SpecLock: re-review needed: no/);
+        assert.match(textRes.stdout, /SpecLock: re-review needed: no \(for locked Spec/);
         assert.match(textRes.stdout, /linkedProject_proved_fiber_refactor_no_rereview/);
+        assert.match(textRes.stdout, /unspecified behavior & Eff call counts remain outside Spec/);
 
         const jsonRes = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockPath]);
         assert.equal(jsonRes.status, 0, jsonRes.stderr);
@@ -239,6 +264,7 @@ export const submitCharge = boundary(
         if (parsed.ok) {
           assert.ok(parsed.specLock);
           assert.equal(parsed.specLock.ok, true);
+          assert.equal(parsed.specLock.status, "proved");
           assert.equal(parsed.specLock.reReviewNeeded, false);
           assert.equal(parsed.specLock.theorem, "linkedProject_proved_fiber_refactor_no_rereview");
           assert.equal(parsed.specLock.projectSpecHash, lock.projectSpecHash);
@@ -361,6 +387,95 @@ export const submitCharge = boundary(
             .replaceAll("Money.unwrap(", "("),
           /Brand\/Opaque/,
         );
+
+        // Attack H (Mythos cross-module helper laundering!): weaken upstream `money.isWithinCap`
+        // (called inside `service.chargeEns`) to `return true;` — every module stays 100% PROVED [P]
+        // (fooling `--baseline`), yet `--lock-spec` catches it via cross-module spec closure!
+        assertDrift(
+          "Attack H (cross-module helper laundering on money.isWithinCap)",
+          "money.sound.ts",
+          BASE_MONEY_TS.replace(
+            "export function isWithinCap(n: bigint): boolean {\n  return n <= 1000000n;\n}",
+            "export function isWithinCap(_n: bigint): boolean {\n  return true;\n}",
+          ),
+          /spec-referenced export 'isWithinCap' body changed \(cross-module spec closure\)/,
+        );
+      },
+    );
+
+    // Attack I: Transitive 3-module cross-module helper laundering (`base -> mid -> top._Ens`):
+    // weakening `base.floorCheck` to `true` stays PROVED [P] on every module, yet MUST fail
+    // --lock-spec with E_FIBER_DRIFT; refactoring an UNREFERENCED sibling `base.unusedHelper`
+    // MUST still pass with `re-review needed: no (for locked Spec)`.
+    const baseMod = `
+export function floorCheck(n: bigint): boolean {
+  return n >= 1n;
+}
+export function unusedHelper(n: bigint): bigint {
+  return n + 1n;
+}
+`;
+    const midMod = `
+import { floorCheck } from "./base.sound.ts";
+export function checkCharge(n: bigint): boolean {
+  return floorCheck(n);
+}
+`;
+    const topMod = `
+import type { Refined } from "sound-ts";
+import { checkCharge } from "./mid.sound.ts";
+const posReq = (x: bigint): boolean => x >= 1n;
+const topEns = (_x: bigint, r: bigint): boolean => checkCharge(r);
+export const runTop: Refined<(x: bigint) => bigint, typeof topEns, typeof posReq> = (x) => x;
+`;
+    withTempProject(
+      {
+        "base.sound.ts": baseMod,
+        "mid.sound.ts": midMod,
+        "top.sound.ts": topMod,
+      },
+      (dir) => {
+        const lockPath = path.join(dir, "transitive.lock.json");
+        assert.equal(runCliSubprocess(["check", dir, "--write-lock", lockPath]).status, 0);
+
+        // Benign refactor of UNREFERENCED sibling `unusedHelper` -> still re-review needed: no!
+        fs.writeFileSync(
+          path.join(dir, "base.sound.ts"),
+          baseMod.replace("return n + 1n;", "const k = 1n; return n + k;"),
+          "utf8",
+        );
+        const benign = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockPath]);
+        assert.equal(benign.status, 0, benign.stderr);
+        const benignRep = JSON.parse(benign.stdout) as KernelCheckResult;
+        assert.equal(benignRep.ok, true);
+        if (benignRep.ok) {
+          assert.equal(benignRep.specLock?.status, "proved");
+          assert.equal(benignRep.specLock?.reReviewNeeded, false);
+        }
+
+        // Cross-module transitive laundering of `base.floorCheck` -> MUST fail E_FIBER_DRIFT!
+        fs.writeFileSync(
+          path.join(dir, "base.sound.ts"),
+          baseMod.replace("return n >= 1n;", "return true;"),
+          "utf8",
+        );
+        const launder = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockPath]);
+        assert.equal(launder.status, 1, launder.stdout);
+        const launderRep = JSON.parse(launder.stdout) as KernelCheckResult;
+        assert.equal(launderRep.ok, false);
+        if (!launderRep.ok) {
+          assert.equal(launderRep.specLock?.status, "drift");
+          assert.equal(launderRep.specLock?.reReviewNeeded, true);
+          assert.equal(launderRep.specLock?.theorem, null);
+          assert.ok(
+            launderRep.diagnostics?.some(
+              (d) =>
+                d.code === "E_FIBER_DRIFT" &&
+                d.message.includes("spec-referenced export 'floorCheck' body changed"),
+            ),
+            JSON.stringify(launderRep.diagnostics),
+          );
+        }
       },
     );
   });
@@ -389,13 +504,27 @@ export const compute: Refined<(x: bigint) => bigint, typeof sqEns, typeof sqReq>
       const parsedLockT = parseSpecLock(fs.readFileSync(lockT, "utf8"), lockT);
       assert.deepEqual(parsedLockT.residual.kernel, ["math.ensures:compute"]);
 
-      // Improve [T] -> [P] while preserving exact Spec fiber: Γ_new = [] ⊆ Γ_locked → PASS!
+      // Honest [T] lock check: when [T] residuals remain, SpecLock does NOT claim `re-review needed: no`
+      // and NEVER cites a Lean fiber theorem (`status: "retested"`, `reReviewNeeded: true`, `theorem: null`)!
+      const stayT = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockT]);
+      assert.equal(stayT.status, 0, stayT.stderr);
+      const stayTRep = JSON.parse(stayT.stdout) as KernelCheckResult;
+      assert.equal(stayTRep.ok, true);
+      if (stayTRep.ok) {
+        assert.equal(stayTRep.specLock?.status, "retested");
+        assert.equal(stayTRep.specLock?.reReviewNeeded, true);
+        assert.equal(stayTRep.specLock?.theorem, null);
+        assert.match(stayTRep.manifest, /re-tested, not formally proved/);
+      }
+
+      // Improve [T] -> [P] while preserving exact Spec fiber: Γ_new = [] ⊆ Γ_locked → upgrades to theorem-backed PROVED!
       fs.writeFileSync(path.join(dir, "math.sound.ts"), linSrc, "utf8");
       const upgrade = runCliSubprocess(["check", dir, "--json", "--lock-spec", lockT]);
       assert.equal(upgrade.status, 0, upgrade.stderr);
       const upReport = JSON.parse(upgrade.stdout) as KernelCheckResult;
       assert.equal(upReport.ok, true);
       if (upReport.ok) {
+        assert.equal(upReport.specLock?.status, "proved");
         assert.equal(upReport.specLock?.reReviewNeeded, false);
         assert.equal(upReport.specLock?.theorem, "linkedProject_proved_fiber_refactor_no_rereview");
       }
@@ -570,7 +699,10 @@ export function effAuditListOk(
       const lock = buildSpecLock(okRes.spec.canonical, okRes.residual);
       const evalRes = compareSpecLock(lock, okRes.spec.canonical, okRes.residual, okRes.modules);
       assert.equal(evalRes.ok, true);
-      assert.equal(evalRes.reReviewNeeded, false);
+      // Caller module has 2 [T] List callObls -> honestly reported as `retested` (`reReviewNeeded: true`, `theorem: null`)!
+      assert.equal(evalRes.status, "retested");
+      assert.equal(evalRes.reReviewNeeded, true);
+      assert.equal(evalRes.theorem, null);
     }
 
     // B) Mutating ANY single call site to pass `0n` MUST emit a REFUTED [P] callRequires obligation!

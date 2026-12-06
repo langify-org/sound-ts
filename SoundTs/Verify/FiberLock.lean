@@ -122,7 +122,9 @@ private def canonicalTermAux {pol : BoundaryPolicy} {m : Mod} (liveMask : List B
   | _, _, .lam body          => s!"lam({canonicalTermAux (true :: liveMask) body})"
   | _, _, .app (.lam body) a =>
       if termUsesVar 0 body then
-        s!"let({canonicalTermAux liveMask a},{canonicalTermAux (true :: liveMask) body})"
+        match body with
+        | .var .here => canonicalTermAux liveMask a
+        | _          => s!"let({canonicalTermAux liveMask a},{canonicalTermAux (true :: liveMask) body})"
       else
         canonicalTermAux (false :: liveMask) body
   | _, _, .app f a           => s!"app({canonicalTermAux liveMask f},{canonicalTermAux liveMask a})"
@@ -236,7 +238,197 @@ def canonicalExportSig : ExportSig → String
   | .val d => s!"val({canonicalDataTy d})"
   | .fn f  => canonicalFnSig f
 
-/-! ## 2. Forgetful `ProjectSpec` Extraction (Shared by Lean Fiber Theorem & CLI `--lock-spec`) -/
+/-! ## 2. Cross-Module Spec-Closure & Forgetful `ProjectSpec` Extraction -/
+
+/-- Push `.fst` through let-bindings and reduce `.fst (.pair x _) ↦ x` so projecting export `#r`
+    from a module's `body` exposes only that export's body (with unused siblings pruned by
+    `canonicalTerm`). -/
+private def pushFst {pol : BoundaryPolicy} {m : Mod} :
+    ∀ {Γ a b}, Term tsPrimSig pol m Γ (.pair a b) → Term tsPrimSig pol m Γ a
+  | _, _, _, .pair x _          => x
+  | _, _, _, .app (.lam body) v => .app (.lam (pushFst body)) v
+  | _, _, _, other              => .fst other
+
+/-- Push `.snd` through let-bindings and reduce `.snd (.pair _ y) ↦ y`. -/
+private def pushSnd {pol : BoundaryPolicy} {m : Mod} :
+    ∀ {Γ a b}, Term tsPrimSig pol m Γ (.pair a b) → Term tsPrimSig pol m Γ b
+  | _, _, _, .pair _ y          => y
+  | _, _, _, .app (.lam body) v => .app (.lam (pushSnd body)) v
+  | _, _, _, other              => .snd other
+
+/-- Project export `#r` from a module body `Term ... (exportsToRTy es)`, peeling enclosing
+    `.pair` spines and pushing projections through `let`s. -/
+private def projectExportBodyTerm {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)} :
+    (r : Nat) → (es : List (String × ExportSig)) →
+    Term tsPrimSig pol m Γ (exportsToRTy es) →
+    Option (String × Σ τ : RTy tsPrimSig, Term tsPrimSig pol m Γ τ)
+  | _,     [],             _ => none
+  | 0,     (name, s) :: _, e => some (name, ⟨s.toRTy, pushFst e⟩)
+  | r + 1, _ :: rest,      e => projectExportBodyTerm r rest (pushSnd e)
+
+/-- Recognize `.snd^r (.var x)` pointing into `impTys` at `idx ≥ baseDepth`, returning
+    `(depOffset, sndCount)`. -/
+private def matchImpSndChain (baseDepth : Nat) :
+    ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ}, Term tsPrimSig pol m Γ τ → Option (Nat × Nat)
+  | _, _, _, _, .var x =>
+      let idx := canonicalMemIdx x
+      if idx ≥ baseDepth then some (idx - baseDepth, 0) else none
+  | _, _, _, _, .snd e =>
+      (matchImpSndChain baseDepth e).map fun (d, r) => (d, r + 1)
+  | _, _, _, _, _ => none
+
+/-- Collect all `(depOffset, Option exportIdx)` references into `impTys` (variables at de Bruijn
+    index `≥ baseDepth`) that occur live inside a `Residual.Term` (skipping dead `let` bindings).
+    `some r` records a direct projection `.fst (.snd^r (.var dep))`; `none` conservatively marks
+    every export of `dep`. -/
+private def collectImpRefs (baseDepth : Nat) :
+    ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ}, Term tsPrimSig pol m Γ τ → List (Nat × Option Nat)
+  | _, _, _, _, .litInt _          => []
+  | _, _, _, _, .litBool _         => []
+  | _, _, _, _, .lit _             => []
+  | _, _, _, _, .prim1 _ e         => collectImpRefs baseDepth e
+  | _, _, _, _, .prim2 _ e₁ e₂     => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .pred1 op _        => Empty.elim op
+  | _, _, _, _, .pred2 _ e₁ e₂     => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .addInt e₁ e₂      => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .eqInt e₁ e₂       => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .ltInt e₁ e₂       => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .var x =>
+      let idx := canonicalMemIdx x
+      if idx ≥ baseDepth then [(idx - baseDepth, none)] else []
+  | _, _, _, _, .pair e₁ e₂        => collectImpRefs baseDepth e₁ ++ collectImpRefs baseDepth e₂
+  | _, _, _, _, .fst e =>
+      match matchImpSndChain baseDepth e with
+      | some (d, r) => [(d, some r)]
+      | none        => collectImpRefs baseDepth e
+  | _, _, _, _, .snd e             => collectImpRefs baseDepth e
+  | _, _, _, _, .inl e             => collectImpRefs baseDepth e
+  | _, _, _, _, .inr e             => collectImpRefs baseDepth e
+  | _, _, _, _, .caseSum e l r     =>
+      collectImpRefs baseDepth e ++ collectImpRefs (baseDepth + 1) l ++ collectImpRefs (baseDepth + 1) r
+  | _, _, _, _, .nil               => []
+  | _, _, _, _, .cons h t          => collectImpRefs baseDepth h ++ collectImpRefs baseDepth t
+  | _, _, _, _, .foldr s z xs      =>
+      collectImpRefs baseDepth s ++ collectImpRefs baseDepth z ++ collectImpRefs baseDepth xs
+  | _, _, _, _, .lam body          => collectImpRefs (baseDepth + 1) body
+  | _, _, _, _, .app (.lam body) a =>
+      if termUsesVar 0 body then
+        collectImpRefs baseDepth a ++ collectImpRefs (baseDepth + 1) body
+      else
+        collectImpRefs (baseDepth + 1) body
+  | _, _, _, _, .app f a           => collectImpRefs baseDepth f ++ collectImpRefs baseDepth a
+  | _, _, _, _, .ite c t f         =>
+      collectImpRefs baseDepth c ++ collectImpRefs baseDepth t ++ collectImpRefs baseDepth f
+  | _, _, _, _, .wrap _ _ e        => collectImpRefs baseDepth e
+  | _, _, _, _, .trySeal _ _ _ e   => collectImpRefs baseDepth e
+  | _, _, _, _, .unwrap _ _ e      => collectImpRefs baseDepth e
+
+private def collectPredRefImpRefs (p : LinkedProject) {c : RTy tsPrimSig}
+    (pr : PredRef p.pol c) : List (Fin p.numMods × Nat × Option Nat) :=
+  match (List.finRange p.numMods).find? fun k => (p.dag.impl k).surface.modName == pr.predMod with
+  | some k => (collectImpRefs 1 pr.predTerm).map fun (d, r?) => (k, d, r?)
+  | none   => []
+
+mutual
+  private def collectRefBaseImpRefs (p : LinkedProject) :
+      ∀ {b : BaseTy}, RefBaseTy p.pol b → List (Fin p.numMods × Nat × Option Nat)
+    | .str,        .str rs          => rs.flatMap (collectPredRefImpRefs p)
+    | .big,        .big rs          => rs.flatMap (collectPredRefImpRefs p)
+    | .bool,       .bool rs         => rs.flatMap (collectPredRefImpRefs p)
+    | .strEnum _,  .strEnum _ rs    => rs.flatMap (collectPredRefImpRefs p)
+    | .list opt _, .list _ eb eo rs =>
+        collectRefOptImpRefs p opt eb eo ++ rs.flatMap (collectPredRefImpRefs p)
+    | .brand _ _,  .brand _ inn rs  =>
+        collectRefBaseImpRefs p inn ++ rs.flatMap (collectPredRefImpRefs p)
+    | .record _,   .record fs rs    =>
+        collectRefFieldsImpRefs p fs ++ rs.flatMap (collectPredRefImpRefs p)
+    | .union _ _,  .union _ vs rs   =>
+        collectRefVariantsImpRefs p vs ++ rs.flatMap (collectPredRefImpRefs p)
+  termination_by b _ => (sizeOf b, 0)
+
+  private def collectRefFieldsImpRefs (p : LinkedProject) :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields p.pol fs → List (Fin p.numMods × Nat × Option Nat)
+    | [], .nil => []
+    | (_, opt, _) :: _, .cons _ _ hb ho rest =>
+        collectRefOptImpRefs p opt hb ho ++ collectRefFieldsImpRefs p rest
+  termination_by fs _ => (sizeOf fs, 0)
+
+  private def collectRefVariantsImpRefs (p : LinkedProject) :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants p.pol vs → List (Fin p.numMods × Nat × Option Nat)
+    | [], .nil => []
+    | (_, _) :: _, .cons _ rfs rest =>
+        collectRefFieldsImpRefs p rfs ++ collectRefVariantsImpRefs p rest
+  termination_by vs _ => (sizeOf vs, 0)
+
+  private def collectRefOptImpRefs (p : LinkedProject) :
+      ∀ (opt : Bool) {b : BaseTy}, RefBaseTy p.pol b → List (PredRef p.pol (optRTy opt b.toRTy)) →
+      List (Fin p.numMods × Nat × Option Nat)
+    | _, _, rb, o => collectRefBaseImpRefs p rb ++ o.flatMap (collectPredRefImpRefs p)
+  termination_by _ b _ _ => (sizeOf b, 1)
+end
+
+private def collectRefOfImpRefs (p : LinkedProject) {d : DataTy} (r : RefOf p.pol d) :
+    List (Fin p.numMods × Nat × Option Nat) :=
+  collectRefOptImpRefs p d.opt r.base r.optRefs
+
+private def collectRefParamsImpRefs (p : LinkedProject) :
+    ∀ {ps : List DataTy}, RefParams p.pol ps → List (Fin p.numMods × Nat × Option Nat)
+  | [],     .nil         => []
+  | _ :: _, .cons r rest => collectRefOfImpRefs p r ++ collectRefParamsImpRefs p rest
+
+private def insertNatUnique (xs : List Nat) (n : Nat) : List Nat :=
+  if xs.contains n then xs else xs ++ [n]
+
+private def recordDepMark (p : LinkedProject) (marks : Array (List Nat))
+    (src : Fin p.numMods) (depOffset : Nat) (expIdx? : Option Nat) : Array (List Nat) :=
+  match (p.dag.deps src)[depOffset]? with
+  | none => marks
+  | some depMod =>
+      let cur := marks.getD depMod.val []
+      let updated := match expIdx? with
+        | some r => insertNatUnique cur r
+        | none   =>
+            (List.range (p.dag.impl depMod).surface.exports.length).foldl insertNatUnique cur
+      marks.setIfInBounds depMod.val updated
+
+/-- Compute the transitive cross-module spec-reference closure across `p.dag` in reverse
+    topological order (`numMods - 1` down to `0`). Whenever ANY contract (`_Req`, `_Ens`,
+    `PredRef` in pure or `Eff` exports) invokes an imported helper from an upstream module `j`
+    (directly or transitively through another spec-referenced helper), that export index is
+    marked in `marks[j]` so its canonical body is locked inside `ProjectSpec`. -/
+private def computeSpecRefMarks (p : LinkedProject) : Array (List Nat) := Id.run do
+  let mut marks : Array (List Nat) := Array.replicate p.numMods []
+  -- Pass 1: seed direct cross-module references from every contract & PredRef across all modules
+  for i in List.finRange p.numMods do
+    let cm := p.dag.impl i
+    for (_, ⟨sig, ec⟩) in cm.contracts.exportContracts do
+      for (d, r?) in collectImpRefs sig.params.length ec.req do
+        marks := recordDepMark p marks i d r?
+      for (d, r?) in collectImpRefs (1 + sig.params.length) ec.ens do
+        marks := recordDepMark p marks i d r?
+      for (srcMod, d, r?) in collectRefParamsImpRefs p ec.paramRefs do
+        marks := recordDepMark p marks srcMod d r?
+      for (srcMod, d, r?) in collectRefOfImpRefs p ec.retRef do
+        marks := recordDepMark p marks srcMod d r?
+    for fn in cm.effFns.filter (·.isExported) do
+      for (srcMod, d, r?) in collectRefParamsImpRefs p fn.paramRefs do
+        marks := recordDepMark p marks srcMod d r?
+      for (srcMod, d, r?) in collectRefOfImpRefs p fn.retRef do
+        marks := recordDepMark p marks srcMod d r?
+  -- Pass 2: transitive closure down topological order (deps always have strictly smaller Fin index)
+  for step in List.range p.numMods do
+    let idx := p.numMods - 1 - step
+    if h : idx < p.numMods then
+      let i : Fin p.numMods := ⟨idx, h⟩
+      let cm := p.dag.impl i
+      let markedExps := marks.getD i.val []
+      for expIdx in markedExps do
+        match projectExportBodyTerm expIdx cm.surface.exports cm.body with
+        | some (_, ⟨_, bodyT⟩) =>
+            for (d, r?) in collectImpRefs 0 bodyT do
+              marks := recordDepMark p marks i d r?
+        | none => pure ()
+  return marks
 
 /-- Canonical extracted specification of one exported function contract (including Σ-refinements
     on parameters and return type, plus closed canonical IR of `_Req` and `_Ens`). -/
@@ -268,19 +460,21 @@ structure EffSpec where
   deriving DecidableEq
 
 /-- Canonical extracted specification of one verified SoundTS module. Internal unexported helper
-    implementations are forgotten: refactoring module internals without altering exports, brands,
-    secrets, contracts, or effects stays in the exact same `ModSpec` fiber. -/
+    implementations are forgotten, while any exported helper transitively referenced by a contract
+    or refinement predicate (`specReferencedExports`) is locked by its dead-let-pruned canonical
+    body to close cross-module helper laundering. -/
 structure ModSpec where
-  modName         : Mod
-  depNames        : List Mod
-  exports         : List (String × ExportSig)
-  exportedShapes  : List String
-  exportedSecrets : List String
-  brands          : List BrandMeta
-  secrets         : List Tag
-  wrapGateTags    : List Tag
-  contracts       : List ContractSpec
-  effects         : List EffSpec
+  modName               : Mod
+  depNames              : List Mod
+  exports               : List (String × ExportSig)
+  exportedShapes        : List String
+  exportedSecrets       : List String
+  brands                : List BrandMeta
+  secrets               : List Tag
+  wrapGateTags          : List Tag
+  contracts             : List ContractSpec
+  effects               : List EffSpec
+  specReferencedExports : List (String × String)
   deriving DecidableEq
 
 /-- Canonical extracted specification of an entire `LinkedProject`. -/
@@ -305,8 +499,10 @@ private def wrapGateTag? {pol : BoundaryPolicy} : MultiOwnerGate tsPrimSig pol �
   | .wrapSite tag _ => some tag
   | .trySealPred .. => none
 
-/-- Extract the canonical `ModSpec` fiber of module `i` in `p`. -/
-def extractModSpec (p : LinkedProject) (i : Fin p.numMods) : ModSpec :=
+/-- Extract the canonical `ModSpec` fiber of module `i` in `p` given precomputed transitive
+    spec-reference marks `specMarks`. -/
+private def extractModSpecWithMarks (p : LinkedProject) (specMarks : Array (List Nat))
+    (i : Fin p.numMods) : ModSpec :=
   let cm := p.dag.impl i
   let sm := cm.surface
   let localBrands := p.brands.filter (fun b => b.owner == sm.modName)
@@ -341,24 +537,41 @@ def extractModSpec (p : LinkedProject) (i : Fin p.numMods) : ModSpec :=
     allPurePublic := fn.allPurePublic p.isOwnedTag
   }
   let wrapGateTags := dedupTagsAux [] ((p.localWrapGates i).filterMap wrapGateTag?)
+  let markedExps := specMarks.getD i.val []
+  let specRefExports : List (String × String) :=
+    (List.range sm.exports.length).filterMap fun r =>
+      if markedExps.contains r then
+        match projectExportBodyTerm r sm.exports cm.body with
+        | some (expName, ⟨_, bodyT⟩) => some (expName, canonicalTerm bodyT)
+        | none                       => none
+      else none
   {
-    modName         := sm.modName
-    depNames        := sm.depNames
-    exports         := sm.exports
-    exportedShapes  := dedupTagsAux [] sm.exportedShapes
-    exportedSecrets := dedupTagsAux [] sm.exportedSecrets
-    brands          := localBrands
-    secrets         := secrets
-    wrapGateTags    := wrapGateTags
-    contracts       := contracts
-    effects         := effects
+    modName               := sm.modName
+    depNames              := sm.depNames
+    exports               := sm.exports
+    exportedShapes        := dedupTagsAux [] sm.exportedShapes
+    exportedSecrets       := dedupTagsAux [] sm.exportedSecrets
+    brands                := localBrands
+    secrets               := secrets
+    wrapGateTags          := wrapGateTags
+    contracts             := contracts
+    effects               := effects
+    specReferencedExports := specRefExports
   }
 
-/-- Forgetful specification extraction `LinkedProject → ProjectSpec`. -/
-def extractProjectSpec (p : LinkedProject) : ProjectSpec := {
-  brands  := p.brands
-  modules := (List.finRange p.numMods).map (extractModSpec p)
-}
+/-- Extract the canonical `ModSpec` fiber of module `i` in `p` (closing over cross-module
+    spec-referenced exports). -/
+def extractModSpec (p : LinkedProject) (i : Fin p.numMods) : ModSpec :=
+  extractModSpecWithMarks p (computeSpecRefMarks p) i
+
+/-- Forgetful specification extraction `LinkedProject → ProjectSpec` closed over all
+    cross-module helpers transitively referenced by contracts or refinements. -/
+def extractProjectSpec (p : LinkedProject) : ProjectSpec :=
+  let marks := computeSpecRefMarks p
+  {
+    brands  := p.brands
+    modules := (List.finRange p.numMods).map (extractModSpecWithMarks p marks)
+  }
 
 /-! ## 3. Whole-Project Semantic Guarantees & `Residual.SoundExtractor` Instantiation -/
 

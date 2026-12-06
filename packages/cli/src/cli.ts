@@ -64,6 +64,7 @@ import {
   type LockedResidualSet,
   type SpecLock,
   type SpecLockEvaluation,
+  type SpecLockStatus,
 } from "./spec-lock.ts";
 import { checkOuterImports } from "./outer-imports.ts";
 import {
@@ -129,6 +130,7 @@ export type {
   OutputFormat,
   SpecLock,
   SpecLockEvaluation,
+  SpecLockStatus,
   TargetFiles,
   TsCstNode,
   TsFileSnapshot,
@@ -328,6 +330,7 @@ export interface CanonicalModSpec {
   readonly wrapGateTags: readonly string[];
   readonly contracts: readonly CanonicalContractSpec[];
   readonly effects: readonly CanonicalEffSpec[];
+  readonly specReferencedExports?: readonly (readonly [string, string])[];
 }
 
 export interface CanonicalProjectSpec {
@@ -394,10 +397,9 @@ export interface ResidualChecklist {
 
 export interface SpecLockReport {
   readonly ok: boolean;
+  readonly status: SpecLockStatus;
   readonly reReviewNeeded: boolean;
-  readonly theorem:
-    | "linkedProject_proved_fiber_refactor_no_rereview"
-    | "linkedProject_fiber_refactor_no_rereview";
+  readonly theorem: "linkedProject_proved_fiber_refactor_no_rereview" | null;
   readonly projectSpecHash: string;
   readonly lockedProjectSpecHash: string;
   readonly summary: string;
@@ -960,6 +962,7 @@ export async function main(argv: readonly string[]): Promise<number> {
           );
           specLockReport = {
             ok: evalRes.ok,
+            status: evalRes.status,
             reReviewNeeded: evalRes.reReviewNeeded,
             theorem: evalRes.theorem,
             projectSpecHash: evalRes.projectSpecHash,

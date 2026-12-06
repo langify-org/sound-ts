@@ -46,12 +46,13 @@ export interface SpecLock {
   readonly residual: LockedResidualSet;
 }
 
+export type SpecLockStatus = "proved" | "retested" | "drift";
+
 export interface SpecLockEvaluation {
   readonly ok: boolean;
+  readonly status: SpecLockStatus;
   readonly reReviewNeeded: boolean;
-  readonly theorem:
-    | "linkedProject_proved_fiber_refactor_no_rereview"
-    | "linkedProject_fiber_refactor_no_rereview";
+  readonly theorem: "linkedProject_proved_fiber_refactor_no_rereview" | null;
   readonly projectSpecHash: string;
   readonly lockedProjectSpecHash: string;
   readonly summary: string;
@@ -324,6 +325,21 @@ function describeModuleSpecDiff(locked: CanonicalModSpec, actual: CanonicalModSp
       diffs.push(`effect '${fnName}' was added`);
     }
   }
+  const lockedRefs = new Map(locked.specReferencedExports ?? []);
+  const actualRefs = new Map(actual.specReferencedExports ?? []);
+  for (const [expName, lBody] of lockedRefs) {
+    const aBody = actualRefs.get(expName);
+    if (aBody === undefined) {
+      diffs.push(`spec-referenced export '${expName}' is no longer in closure`);
+    } else if (lBody !== aBody) {
+      diffs.push(`spec-referenced export '${expName}' body changed (cross-module spec closure)`);
+    }
+  }
+  for (const expName of actualRefs.keys()) {
+    if (!lockedRefs.has(expName)) {
+      diffs.push(`spec-referenced export '${expName}' entered cross-module spec closure`);
+    }
+  }
   return diffs.length > 0 ? diffs : ["canonical module Spec digest changed"];
 }
 
@@ -453,18 +469,29 @@ export function compareSpecLock(
     });
   }
 
-  const theorem =
-    residual.kernel.length === 0
-      ? ("linkedProject_proved_fiber_refactor_no_rereview" as const)
-      : ("linkedProject_fiber_refactor_no_rereview" as const);
   const shortHash = actualProjectHash.slice(0, 19);
 
   if (diagnostics.length === 0) {
-    const summary = `re-review needed: no (Spec unchanged [${shortHash}...], 0 defects, Γ_new ⊆ Γ_locked [${residual.kernel.length} [T] kernel, ${residual.env.length} [E] env] — backed by ${theorem})`;
+    if (residual.kernel.length === 0) {
+      const theorem = "linkedProject_proved_fiber_refactor_no_rereview" as const;
+      const summary = `re-review needed: no (for locked Spec [${shortHash}...]; 0 defects, 0 [T] kernel residuals, Γ_new.env ⊆ Γ_locked.env [${residual.env.length} [E] env] — backed by ${theorem}; unspecified behavior & Eff call counts remain outside Spec)`;
+      return {
+        ok: true,
+        status: "proved",
+        reReviewNeeded: false,
+        theorem,
+        projectSpecHash: actualProjectHash,
+        lockedProjectSpecHash: lock.projectSpecHash,
+        summary,
+        diagnostics: [],
+      };
+    }
+    const summary = `re-review needed: yes (Spec unchanged [${shortHash}...], 0 defects, Γ_new ⊆ Γ_locked, but ${residual.kernel.length} [T] kernel residual(s) were re-tested, not formally proved — review required for [T] bodies)`;
     return {
       ok: true,
-      reReviewNeeded: false,
-      theorem,
+      status: "retested",
+      reReviewNeeded: true,
+      theorem: null,
       projectSpecHash: actualProjectHash,
       lockedProjectSpecHash: lock.projectSpecHash,
       summary,
@@ -475,8 +502,9 @@ export function compareSpecLock(
   const summary = `re-review needed: yes (${diagnostics.length} E_FIBER_DRIFT violation(s); actual=${shortHash}..., locked=${lock.projectSpecHash.slice(0, 19)}...)`;
   return {
     ok: false,
+    status: "drift",
     reReviewNeeded: true,
-    theorem,
+    theorem: null,
     projectSpecHash: actualProjectHash,
     lockedProjectSpecHash: lock.projectSpecHash,
     summary,
