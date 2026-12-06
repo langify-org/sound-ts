@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import SoundTs.Model.Cert
+import SoundTs.Verify.FiberLock
 import SoundTs.Cli.Check
 
 /-!
@@ -259,9 +260,73 @@ structure SpecCountsJson where
   effects   : Nat := 0
   deriving Repr, ToJson
 
+structure CanonicalBrandSpecJson where
+  localName : String
+  tag       : String
+  owner     : String
+  mode      : String
+  carrier   : String
+  deriving Repr, ToJson
+
+structure CanonicalCapSpecJson where
+  capName : String
+  argTy   : String
+  resTy   : String
+  deriving Repr, ToJson
+
+structure CanonicalResSpecJson where
+  resName  : String
+  argTy    : String
+  handleTy : String
+  deriving Repr, ToJson
+
+structure CanonicalContractSpecJson where
+  fnName      : String
+  sig         : String
+  hasReq      : Bool
+  hasEns      : Bool
+  reqIr       : String
+  ensIr       : String
+  paramRefsIr : List String
+  retRefIr    : String
+  deriving Repr, ToJson
+
+structure CanonicalEffSpecJson where
+  fnName        : String
+  isBoundary    : Bool
+  params        : List String
+  paramRefsIr   : List String
+  retTy         : String
+  retRefIr      : String
+  allowedCaps   : List String
+  allowedRes    : List String
+  capSpecs      : List CanonicalCapSpecJson
+  resSpecs      : List CanonicalResSpecJson
+  allPurePublic : Bool
+  deriving Repr, ToJson
+
+structure CanonicalModSpecJson where
+  modName         : String
+  depNames        : List String
+  exports         : List (String × String)
+  exportedShapes  : List String
+  exportedSecrets : List String
+  brands          : List CanonicalBrandSpecJson
+  secrets         : List String
+  wrapGateTags    : List String
+  contracts       : List CanonicalContractSpecJson
+  effects         : List CanonicalEffSpecJson
+  deriving Repr, ToJson
+
+structure CanonicalProjectSpecJson where
+  brands  : List CanonicalBrandSpecJson
+  modules : List CanonicalModSpecJson
+  deriving Repr, ToJson
+
 structure SpecSurfaceJson where
-  counts : SpecCountsJson
-  items  : List SpecItemJson
+  counts    : SpecCountsJson
+  items     : List SpecItemJson
+  canonical : CanonicalProjectSpecJson
   deriving Repr, ToJson
 
 structure DefectResidualJson where
@@ -535,7 +600,60 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
 
-private def buildSpecSurface (modList : List ModuleManifestJson) : SpecSurfaceJson :=
+private def brandSpecToJson (b : BrandMeta) : CanonicalBrandSpecJson := {
+  localName := b.localName
+  tag       := b.tag
+  owner     := b.owner
+  mode      := b.mode.pretty
+  carrier   := canonicalBaseTy b.carrier
+}
+
+private def projectSpecToJson (ps : ProjectSpec) : CanonicalProjectSpecJson := {
+  brands  := ps.brands.map brandSpecToJson
+  modules := ps.modules.map fun m => {
+    modName         := m.modName
+    depNames        := m.depNames
+    exports         := m.exports.map fun (n, s) => (n, canonicalExportSig s)
+    exportedShapes  := m.exportedShapes
+    exportedSecrets := m.exportedSecrets
+    brands          := m.brands.map brandSpecToJson
+    secrets         := m.secrets
+    wrapGateTags    := m.wrapGateTags
+    contracts       := m.contracts.map fun c => {
+      fnName      := c.fnName
+      sig         := canonicalFnSig c.sig
+      hasReq      := c.hasReq
+      hasEns      := c.hasEns
+      reqIr       := c.reqIr
+      ensIr       := c.ensIr
+      paramRefsIr := c.paramRefsIr
+      retRefIr    := c.retRefIr
+    }
+    effects         := m.effects.map fun e => {
+      fnName        := e.fnName
+      isBoundary    := e.isBoundary
+      params        := e.params.map canonicalDataTy
+      paramRefsIr   := e.paramRefsIr
+      retTy         := canonicalDataTy e.retTy
+      retRefIr      := e.retRefIr
+      allowedCaps   := e.allowedCaps
+      allowedRes    := e.allowedRes
+      capSpecs      := e.capSpecs.map fun s => {
+        capName := s.capName
+        argTy   := canonicalDataTy s.argTy
+        resTy   := canonicalDataTy s.resTy
+      }
+      resSpecs      := e.resSpecs.map fun s => {
+        resName  := s.resName
+        argTy    := canonicalDataTy s.argTy
+        handleTy := canonicalDataTy s.handleTy
+      }
+      allPurePublic := e.allPurePublic
+    }
+  }
+}
+
+private def buildSpecSurface (p : LinkedProject) (modList : List ModuleManifestJson) : SpecSurfaceJson :=
   let items : List SpecItemJson :=
     modList.flatMap fun m =>
       let contractSpecs : List SpecItemJson := m.contracts.map fun c =>
@@ -556,8 +674,9 @@ private def buildSpecSurface (modList : List ModuleManifestJson) : SpecSurfaceJs
   let nContracts := (items.filter fun s => s.kind == "contract").length
   let nEffects := (items.filter fun s => s.kind == "effect").length
   {
-    counts := { total := items.length, contracts := nContracts, effects := nEffects }
-    items  := items
+    counts    := { total := items.length, contracts := nContracts, effects := nEffects }
+    items     := items
+    canonical := projectSpecToJson (extractProjectSpec p)
   }
 
 private def buildResidualChecklist (modList : List ModuleManifestJson) : ResidualChecklistJson :=
@@ -803,7 +922,7 @@ def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJ
             span     := o.span
           }
         else none
-  let specSurface := buildSpecSurface modList
+  let specSurface := buildSpecSurface p modList
   let residual := buildResidualChecklist modList
   let manifestHeader :=
     "// SoundTS Verified Manifest (generated directly from Residual.Term IR)\n" ++

@@ -48,6 +48,23 @@ import {
   writeGradeBaseline,
   type GradeBaseline,
 } from "./baseline.ts";
+import {
+  SPEC_LOCK_SCHEMA_VERSION,
+  buildSpecLock,
+  canonicalJsonString,
+  compareSpecLock,
+  envResidualKey,
+  formatSpecLock,
+  kernelResidualKey,
+  parseSpecLock,
+  readSpecLock,
+  sha256Canonical,
+  writeSpecLock,
+  type LockedModuleSpec,
+  type LockedResidualSet,
+  type SpecLock,
+  type SpecLockEvaluation,
+} from "./spec-lock.ts";
 import { checkOuterImports } from "./outer-imports.ts";
 import {
   snapshotFiles,
@@ -71,18 +88,29 @@ export {
   IoAckShape,
   IoChannelShape,
   NonEmptyTargetsShape,
+  SPEC_LOCK_SCHEMA_VERSION,
   TargetFilesShape,
   buildGradeBaseline,
+  buildSpecLock,
+  canonicalJsonString,
   checkOuterImports,
   compareGradeBaseline,
+  compareSpecLock,
+  envResidualKey,
   formatGradeBaseline,
+  formatSpecLock,
   formatVersionJson,
+  kernelResidualKey,
   parseGradeBaseline,
+  parseSpecLock,
   readGradeBaseline,
+  readSpecLock,
   runCli,
+  sha256Canonical,
   stratumRank,
   verdictRank,
   writeGradeBaseline,
+  writeSpecLock,
 };
 export type {
   CliCaps,
@@ -95,8 +123,12 @@ export type {
   IoChannel,
   IoMsg,
   KernelReq,
+  LockedModuleSpec,
+  LockedResidualSet,
   NonEmptyTargets,
   OutputFormat,
+  SpecLock,
+  SpecLockEvaluation,
   TargetFiles,
   TsCstNode,
   TsFileSnapshot,
@@ -240,9 +272,73 @@ export interface SpecCounts {
   readonly effects: number;
 }
 
+export interface CanonicalBrandSpec {
+  readonly localName: string;
+  readonly tag: string;
+  readonly owner: string;
+  readonly mode: "transparent" | "opaque";
+  readonly carrier: string;
+}
+
+export interface CanonicalCapSpec {
+  readonly capName: string;
+  readonly argTy: string;
+  readonly resTy: string;
+}
+
+export interface CanonicalResSpec {
+  readonly resName: string;
+  readonly argTy: string;
+  readonly handleTy: string;
+}
+
+export interface CanonicalContractSpec {
+  readonly fnName: string;
+  readonly sig: string;
+  readonly hasReq: boolean;
+  readonly hasEns: boolean;
+  readonly reqIr: string;
+  readonly ensIr: string;
+  readonly paramRefsIr: readonly string[];
+  readonly retRefIr: string;
+}
+
+export interface CanonicalEffSpec {
+  readonly fnName: string;
+  readonly isBoundary: boolean;
+  readonly params: readonly string[];
+  readonly paramRefsIr: readonly string[];
+  readonly retTy: string;
+  readonly retRefIr: string;
+  readonly allowedCaps: readonly string[];
+  readonly allowedRes: readonly string[];
+  readonly capSpecs: readonly CanonicalCapSpec[];
+  readonly resSpecs: readonly CanonicalResSpec[];
+  readonly allPurePublic: boolean;
+}
+
+export interface CanonicalModSpec {
+  readonly modName: string;
+  readonly depNames: readonly string[];
+  readonly exports: readonly (readonly [string, string])[];
+  readonly exportedShapes: readonly string[];
+  readonly exportedSecrets: readonly string[];
+  readonly brands: readonly CanonicalBrandSpec[];
+  readonly secrets: readonly string[];
+  readonly wrapGateTags: readonly string[];
+  readonly contracts: readonly CanonicalContractSpec[];
+  readonly effects: readonly CanonicalEffSpec[];
+}
+
+export interface CanonicalProjectSpec {
+  readonly brands: readonly CanonicalBrandSpec[];
+  readonly modules: readonly CanonicalModSpec[];
+}
+
 export interface SpecSurface {
   readonly counts: SpecCounts;
   readonly items: readonly SpecItem[];
+  readonly canonical: CanonicalProjectSpec;
 }
 
 export interface DefectResidual {
@@ -296,6 +392,17 @@ export interface ResidualChecklist {
   readonly env: readonly EnvResidual[];
 }
 
+export interface SpecLockReport {
+  readonly ok: boolean;
+  readonly reReviewNeeded: boolean;
+  readonly theorem:
+    | "linkedProject_proved_fiber_refactor_no_rereview"
+    | "linkedProject_fiber_refactor_no_rereview";
+  readonly projectSpecHash: string;
+  readonly lockedProjectSpecHash: string;
+  readonly summary: string;
+}
+
 export type KernelCheckResult =
   | {
       readonly schemaVersion: number;
@@ -308,6 +415,7 @@ export type KernelCheckResult =
       readonly abstractFailures: readonly OblReport[];
       readonly spec: SpecSurface;
       readonly residual: ResidualChecklist;
+      readonly specLock?: SpecLockReport;
     }
   | {
       readonly schemaVersion?: number;
@@ -322,6 +430,7 @@ export type KernelCheckResult =
       readonly abstractFailures?: readonly OblReport[];
       readonly spec?: SpecSurface;
       readonly residual?: ResidualChecklist;
+      readonly specLock?: SpecLockReport;
     };
 
 export type KernelEvalResult =
@@ -600,7 +709,7 @@ export const CLI_COMMANDS = {
   check: {
     summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
     usage:
-      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>]",
+      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>] [--lock-spec <path>] [--write-lock <path>]",
   },
   help: {
     summary: "Show CLI usage information",
@@ -625,6 +734,8 @@ export const CLI_OPTIONS = {
   format: { type: "string", short: "f" },
   baseline: { type: "string" },
   "write-baseline": { type: "string" },
+  "lock-spec": { type: "string" },
+  "write-lock": { type: "string" },
 } as const;
 
 function isOutputFormat(value: string): value is OutputFormat {
@@ -666,7 +777,9 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
       values["check-outer-imports"] ||
       values.format !== undefined ||
       values.baseline !== undefined ||
-      values["write-baseline"] !== undefined
+      values["write-baseline"] !== undefined ||
+      values["lock-spec"] !== undefined ||
+      values["write-lock"] !== undefined
     ) {
       return {
         cmd: "usageError",
@@ -718,6 +831,18 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
       message: "Option --write-baseline requires a non-empty file path.",
     };
   }
+  if (values["lock-spec"] !== undefined && values["lock-spec"].trim() === "") {
+    return {
+      cmd: "usageError",
+      message: "Option --lock-spec requires a non-empty file path.",
+    };
+  }
+  if (values["write-lock"] !== undefined && values["write-lock"].trim() === "") {
+    return {
+      cmd: "usageError",
+      message: "Option --write-lock requires a non-empty file path.",
+    };
+  }
 
   const targets = positionals.slice(1);
   if (targets.length === 0) {
@@ -735,6 +860,8 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     checkOuterImports: values["check-outer-imports"],
     baselinePath: values.baseline,
     writeBaselinePath: values["write-baseline"],
+    lockSpecPath: values["lock-spec"],
+    writeLockPath: values["write-lock"],
   };
 }
 
@@ -822,6 +949,34 @@ export async function main(argv: readonly string[]): Promise<number> {
           const baseline = readGradeBaseline(req.baselinePath);
           postDiags.push(...compareGradeBaseline(baseline, finalRes.modules));
         }
+        let specLockReport: SpecLockReport | undefined;
+        if (req.lockSpecPath !== undefined) {
+          const lock = readSpecLock(req.lockSpecPath);
+          const evalRes = compareSpecLock(
+            lock,
+            finalRes.spec.canonical,
+            finalRes.residual,
+            finalRes.modules,
+          );
+          specLockReport = {
+            ok: evalRes.ok,
+            reReviewNeeded: evalRes.reReviewNeeded,
+            theorem: evalRes.theorem,
+            projectSpecHash: evalRes.projectSpecHash,
+            lockedProjectSpecHash: evalRes.lockedProjectSpecHash,
+            summary: evalRes.summary,
+          };
+          if (evalRes.ok) {
+            finalRes = {
+              ...finalRes,
+              specLock: specLockReport,
+              manifest: `${finalRes.manifest}\n\n// SpecLock: ${evalRes.summary}`,
+            };
+          } else {
+            finalRes = { ...finalRes, specLock: specLockReport };
+            postDiags.push(...evalRes.diagnostics);
+          }
+        }
         if (postDiags.length > 0) {
           const failedReport = { ...finalRes, ok: false as const, diagnostics: postDiags };
           const diagnostics: CliDiagnostic[] = postDiags.map((d) => ({
@@ -839,6 +994,29 @@ export async function main(argv: readonly string[]): Promise<number> {
         }
         if (req.writeBaselinePath !== undefined) {
           writeGradeBaseline(req.writeBaselinePath, finalRes.modules);
+        }
+        if (req.writeLockPath !== undefined) {
+          if (finalRes.residual.defects.length > 0) {
+            const defectDiags: Diagnostic[] = finalRes.residual.defects.map((d) => ({
+              filePath: finalRes.modules.find((m) => m.modName === d.modName)?.filePath ?? "",
+              code: "E_FIBER_DRIFT",
+              message: `Cannot --write-lock while residual defect [${d.stratum} ${d.kind}] remains in '${d.modName}.${d.fnName}': ${d.detail}`,
+              span: d.span.line > 0 ? d.span : { line: 1, col: 1 },
+            }));
+            const failedReport = { ...finalRes, ok: false as const, diagnostics: defectDiags };
+            return {
+              kind: "fail",
+              error: undefined,
+              diagnostics: defectDiags.map((d) => ({
+                filePath: d.filePath,
+                lineCol: `${d.span.line}:${d.span.col}`,
+                code: d.code,
+                message: d.message,
+              })),
+              jsonReport: JSON.stringify(failedReport, null, 2),
+            };
+          }
+          writeSpecLock(req.writeLockPath, finalRes.spec.canonical, finalRes.residual);
         }
         return {
           kind: "ok",

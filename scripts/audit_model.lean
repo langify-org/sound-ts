@@ -4,32 +4,24 @@ import Lean
   scripts/audit_model.lean
   =========================
   Machine-checked `.olean` layer-isolation, axiom, and computability audit run by `pnpm run test:formal`:
-  1. Verifies all 8 strict one-way architectural layer rule groups (17 module closures) over transitive
+  1. Verifies all 9 strict one-way architectural layer rule groups (25 module closures) over transitive
      `.olean` closures loaded with `trustLevel := 0`:
-     - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `SoundTs.Model` only)
+     - Rule 0a/0b/0c: `Toolkit.Grade` (Algebra-only), `Toolkit.Transport` (Effect-free), `Toolkit` (TS-agnostic)
+     - Rule 1a: `SoundTs.Model.Cert` isolated (`Init` + `Residual` + `Toolkit` + `SoundTs.Model` only)
      - Rule 1b: `SoundTs.Model.Types` MUST NOT import `SoundTs.Model.Contract` or `SoundTs.Model.Effect`
-     - Rule 1c: `SoundTs.Model.Effect` isolated (`Init` + `Residual` + `SoundTs.Model`, below `Project`/`Cert`)
-     - Rule 2a/2b/2c: `SoundTs.Verify.Discharge`, `SoundTs.Verify.Witness`, & `SoundTs.Verify.Arith` isolated
-       (`Init` + `Residual` + `SoundTs.Model` + `SoundTs.Verify` only)
+     - Rule 1c: `SoundTs.Model.Effect` isolated (`Init` + `Residual` + `Toolkit` + `SoundTs.Model`, below `Project`/`Cert`)
+     - Rule 2a–2e: `SoundTs.Verify.{Discharge,Witness,SymPrim,Frame,FiberLock}` isolated
+       (`Init` + `Residual` + `Toolkit` + `SoundTs.Model` + `SoundTs.Verify` only)
      - Rule 3: `SoundTs.Ts.Cst` SoundTS-agnostic
      - Rule 4: `SoundTs.Frontend.Ir` Init-only
-     - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor (NO Model/TypeRes/Narrow/ElabExpr/ElabEff/Elaborate)
-     - Rule 6a: `SoundTs.Frontend.TypeRes` Model + Ir ONLY
-     - Rule 6b: `SoundTs.Frontend.Narrow` Model + Ir + TypeRes ONLY
-     - Rule 6c: `SoundTs.Frontend.ElabExpr` Model + Ir + TypeRes + Narrow ONLY (isolated from `ElabEff`)
-     - Rule 6d: `SoundTs.Frontend.ElabEff` Model + Ir + TypeRes + Narrow + ElabExpr ONLY
-     - Rule 6e: `SoundTs.Frontend.Elaborate` pure Ir → LinkedProject driver (NO Ts/Extract/Verify/Cli)
-     - Rule 7/7c/8: `SoundTs.Cli.Manifest`, `SoundTs.Cli.Pbt`, & `SoundTs.Cli.Oracle` isolated from `Frontend` / `Ts`
+     - Rule 5: `SoundTs.Frontend.Extract` pure CST → Ir extractor
+     - Rule 6a–6d: Pure Frontend (`TypeRes`, `Typing`, `Narrow`, `ElabExpr`) strictly Effect-free
+     - Rule 6e–6g: Effect Frontend & Driver (`EffCtx`, `ElabEff`, `Elaborate`) isolated from `Ts`/`Extract`/`Verify`/`Cli`
+     - Rule 7a–7c & 8: `SoundTs.Cli.{Manifest,Check,Pbt}` isolated from `Frontend`/`Ts`; `Cli.Oracle` also `Model.Cert`-free
   2. Runs `Lean.collectAxioms` on every core `SoundTs.Model` and `SoundTs.Verify` theorem & key
      executable definition, asserting axioms ⊆ `{propext, Quot.sound, Classical.choice}`
      (zero `sorryAx`, `Lean.ofReduceBool`, or custom axioms).
-  3. Asserts all executable `Model` and `Verify` entrypoints (`LinkedProject.eval`,
-     `LinkedProject.evalDepEnv`, `LinkedProject.resolveCalleeDepEnv?`,
-     `LinkedProject.resolveCalleeDepEnvEff?`, `LinkedProject.callOblEval`, `CallObl.evalAt`,
-     `tsBaseEnum?`, `dischargeEnsures`, `dischargeCall`, `checkProjectWitness`,
-     `checkScopedWitness`, `checkScopedCallWitness`, `checkCallWitness`, `checkProjectOblWitness`,
-     `projectWitnessTool`, `arithProveUnsatEnsuresWithTable`, `runFrameProject`, `frameTool`, and
-     `verifiedPipelineTool`) are computable (`!Lean.isNoncomputable`).
+  3. Asserts all 60 executable `Model` and `Verify` entrypoints are computable (`!Lean.isNoncomputable`).
 -/
 
 open Lean
@@ -246,6 +238,21 @@ private def auditedArithDecls : List Name := [
   `SoundTs.verifiedPipelineTool_gradedCert
 ]
 
+private def auditedFiberDecls : List Name := [
+  `SoundTs.canonicalTerm,
+  `SoundTs.canonicalPredRef,
+  `SoundTs.canonicalRefOf,
+  `SoundTs.canonicalRefParams,
+  `SoundTs.extractModSpec,
+  `SoundTs.extractProjectSpec,
+  `SoundTs.linkedProject_allGuarantees_of_contracts_and_calls,
+  `SoundTs.projectResidualObls,
+  `SoundTs.projectSpecExtractor,
+  `SoundTs.linkedProject_fiber_refactor_no_rereview,
+  `SoundTs.runFrameProject_all_proved_implies_pipeline_nil,
+  `SoundTs.linkedProject_proved_fiber_refactor_no_rereview
+]
+
 def main : IO Unit := do
   initSearchPath (← findSysroot)
 
@@ -280,6 +287,8 @@ def main : IO Unit := do
   let _ ← checkRule "Rule 2c (Verify.SymPrim isolation)" `SoundTs.Verify.SymPrim fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
   let arithEnv ← checkRule "Rule 2d (Verify.Frame isolation)" `SoundTs.Verify.Frame fun s =>
+    inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
+  let fiberEnv ← checkRule "Rule 2e (Verify.FiberLock isolation)" `SoundTs.Verify.FiberLock fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
 
   -- Rule 3: SoundTs.Ts.Cst — SoundTS-agnostic TS CST SDK
@@ -410,7 +419,13 @@ def main : IO Unit := do
     (arithEnv,     `SoundTs.evalFrameObl),
     (arithEnv,     `SoundTs.runFrameProject),
     (arithEnv,     `SoundTs.frameTool),
-    (arithEnv,     `SoundTs.verifiedPipelineTool)
+    (arithEnv,     `SoundTs.verifiedPipelineTool),
+    (fiberEnv,     `SoundTs.canonicalTerm),
+    (fiberEnv,     `SoundTs.canonicalRefOf),
+    (fiberEnv,     `SoundTs.canonicalRefParams),
+    (fiberEnv,     `SoundTs.extractModSpec),
+    (fiberEnv,     `SoundTs.extractProjectSpec),
+    (fiberEnv,     `SoundTs.projectResidualObls)
   ]
   for (env, decl) in compTargets do
     checkComputable env decl
@@ -421,6 +436,7 @@ def main : IO Unit := do
   let nDischarge ← checkAxioms dischargeEnv "SoundTs.Verify.Discharge" auditedDischargeDecls
   let nWitness   ← checkAxioms witnessEnv   "SoundTs.Verify.Witness"   auditedWitnessDecls
   let nArith     ← checkAxioms arithEnv     "SoundTs.Verify.Frame"     auditedArithDecls
-  let nTotal := nModel + nDischarge + nWitness + nArith
+  let nFiber     ← checkAxioms fiberEnv     "SoundTs.Verify.FiberLock" auditedFiberDecls
+  let nTotal := nModel + nDischarge + nWitness + nArith + nFiber
 
-  IO.println s!"AUDIT PASSED: 9/9 layer rule groups (24 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."
+  IO.println s!"AUDIT PASSED: 9/9 layer rule groups (25 closures), {nComp}/{nComp} computability checks, and {nTotal}/{nTotal} axiom checks clean."

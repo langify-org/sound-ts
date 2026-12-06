@@ -1086,6 +1086,7 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
               allowedCaps   := allowedCaps
               allowedRes    := allowedRes
               retTy         := retRef.erased
+              retRef        := retRef.ref
               capSpecs      := capSpecs
               resSpecs      := resSpecs
               slots         := effRes.slots

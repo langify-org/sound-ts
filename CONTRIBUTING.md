@@ -61,6 +61,10 @@ node examples/order-flow/demo.ts
 node packages/cli/dist/cli.js check examples/order-flow --write-baseline .sound-ts-baseline.json
 node packages/cli/dist/cli.js check examples/order-flow --baseline .sound-ts-baseline.json
 
+# Record and enforce a CI SpecLock fiber gate (re-review needed: no on body refactors; E_FIBER_DRIFT on spec weakening)
+node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports --write-lock .sound-ts-spec.lock.json
+node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports --lock-spec .sound-ts-spec.lock.json
+
 # Deep Lean ≡ V8 differential fuzzing (pure & effect programs)
 SOUND_TS_FUZZ_PURE=200 SOUND_TS_FUZZ_EFF=100 node --test tests/fuzz-differential.test.ts
 
@@ -70,7 +74,7 @@ node --test tests/kernel-packaging.test.ts
 
 ## 3. Pull Request Checklist
 
-- **Formal integrity**: `SoundTs/Model/` and `SoundTs/Verify/` must remain free of `sorry`, `partial def`, `unsafe`, `native_decide`, `Lean.ofReduceBool`, and custom axioms; `pnpm run test:formal` (`scripts/audit_model.lean`) must pass cleanly.
+- **Formal integrity**: `Toolkit/`, `SoundTs/Model/`, and `SoundTs/Verify/` must remain free of `sorry`, `partial def`, `unsafe`, `native_decide`, `Lean.ofReduceBool`, and custom axioms; `pnpm run test:formal` (`scripts/audit_model.lean`) must pass cleanly.
 - **Erasable TypeScript**: All `*.sound.ts` code and tests must stay compatible with `erasableSyntaxOnly` and direct Node.js execution (`pnpm run test:ts` passing with 0 typecheck errors).
 - **No build artifacts**: Do not commit `.lake/`, `dist/`, `dist-kernels/`, or `*.tgz` tarballs.
 

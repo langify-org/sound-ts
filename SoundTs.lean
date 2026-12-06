@@ -13,6 +13,7 @@ import SoundTs.Verify.Discharge
 import SoundTs.Verify.Witness
 import SoundTs.Verify.SymPrim
 import SoundTs.Verify.Frame
+import SoundTs.Verify.FiberLock
 import SoundTs.Ts.Cst
 import SoundTs.Frontend.Ir
 import SoundTs.Frontend.Extract

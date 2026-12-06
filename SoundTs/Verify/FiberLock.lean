@@ -1,0 +1,586 @@
+import Residual.Algebra.SpecGraph
+import SoundTs.Model.Cert
+import SoundTs.Verify.Frame
+
+/-!
+  SoundTs/Verify/FiberLock.lean
+  ==============================
+  Layer 2 specification-fiber extraction and formal instantiation of
+  `Residual.SpecGraph.fiber_refactor_no_rereview` over `LinkedProject` + `verifiedPipelineTool`
+  (imports ONLY `Residual.Algebra.SpecGraph`, `SoundTs.Model.Cert`, and `SoundTs.Verify.Frame` —
+  ZERO `Frontend`, `Ts`, `Cli`, `Lean`, or `Std`):
+
+  1. Canonical de Bruijn alpha-normalized IR serializer (`canonicalTerm`, `canonicalPredRef`,
+     `canonicalRefOf`, `canonicalRefParams`) over `Residual.Term` and structural `RefOf` types.
+     Because SoundTS elaborates contracts and refinement predicates to closed `Residual.Term`s
+     over `(params ++ impTys)`, canonical IR equality is invariant to local variable renamings
+     while catching ANY weakening of `_Ens`, `_Req`, `Refined<T, pred>`, or helper predicates
+     called inside them.
+  2. Forgetful project specification extraction (`ProjectSpec`, `ModSpec`, `ContractSpec`,
+     `EffSpec`, `extractProjectSpec`) consumed identically by both the Lean `SoundExtractor`
+     theorem and `SoundTs/Cli/Manifest.lean` / `@sound-ts/cli --lock-spec`.
+  3. Whole-project semantic guarantee bundle (`LinkedProject.allGuaranteesHold`) combining:
+     - All exported contracts (`allExportContractsHold`),
+     - All call-site & refinement-intro `CallObl`s at BOTH `ρ = Unit` (`callOblHolds`) and
+       `ρ = tsEffTypeEnv` (`callOblHolds_eff`),
+     - All `EffFnDecl` execution soundness (`ValBalanced ∧ ValPrefixSafe ∧ UsesOnly`),
+     - Non-owner zero `.wrap` gate localization, and
+     - Project-level `Secret` non-interference.
+  4. Direct instantiation of frozen `Residual.SoundExtractor` (`projectSpecExtractor`) and
+     `Residual.fiber_refactor_no_rereview` (`linkedProject_fiber_refactor_no_rereview`,
+     `runFrameProject_all_proved_implies_pipeline_nil`, and
+     `linkedProject_proved_fiber_refactor_no_rereview`), formally certifying that staying in the
+     same `ProjectSpec` fiber with zero remaining `runFrameProject` residuals requires ZERO
+     re-review of implementation bodies (`re-review needed: no`).
+
+  ZERO `partial def`, ZERO `sorry`, ZERO `native_decide`, ZERO custom axioms.
+-/
+
+namespace SoundTs
+
+open Residual
+
+/-! ## 1. Canonical De Bruijn IR Serializer for `Residual.Term` & Structural Refinements -/
+
+private def canonicalMemIdx : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem (sig := tsPrimSig) τ Γ → Nat
+  | _, _, .here    => 0
+  | _, _, .there x => 1 + canonicalMemIdx x
+
+private def canonicalLit : ∀ {b : TsBase}, TsLit b → String
+  | .str,  .str s => s!"str({reprStr s})"
+  | .big,  .big n => s!"big({n})"
+  | .unit, .unit  => "unit"
+
+/-- Check whether free de Bruijn index `k` occurs in a `Residual.Term` after pruning dead
+    let-bindings (`app (lam body) rhs` where index 0 does not occur in `body`). -/
+private def termUsesVar : ∀ {pol : BoundaryPolicy} {m : Mod} {Γ τ},
+    Nat → Term tsPrimSig pol m Γ τ → Bool
+  | _, _, _, _, _, .litInt _          => false
+  | _, _, _, _, _, .litBool _         => false
+  | _, _, _, _, _, .lit _             => false
+  | _, _, _, _, k, .prim1 _ e         => termUsesVar k e
+  | _, _, _, _, k, .prim2 _ e₁ e₂     => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, _, .pred1 op _        => Empty.elim op
+  | _, _, _, _, k, .pred2 _ e₁ e₂     => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, k, .addInt e₁ e₂      => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, k, .eqInt e₁ e₂       => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, k, .ltInt e₁ e₂       => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, k, .var x             => canonicalMemIdx x == k
+  | _, _, _, _, k, .pair e₁ e₂        => termUsesVar k e₁ || termUsesVar k e₂
+  | _, _, _, _, k, .fst e             => termUsesVar k e
+  | _, _, _, _, k, .snd e             => termUsesVar k e
+  | _, _, _, _, k, .inl e             => termUsesVar k e
+  | _, _, _, _, k, .inr e             => termUsesVar k e
+  | _, _, _, _, k, .caseSum e l r     =>
+      termUsesVar k e || termUsesVar (k + 1) l || termUsesVar (k + 1) r
+  | _, _, _, _, _, .nil               => false
+  | _, _, _, _, k, .cons h t          => termUsesVar k h || termUsesVar k t
+  | _, _, _, _, k, .foldr s z xs      => termUsesVar k s || termUsesVar k z || termUsesVar k xs
+  | _, _, _, _, k, .lam body          => termUsesVar (k + 1) body
+  | _, _, _, _, k, .app (.lam body) a =>
+      if termUsesVar 0 body then termUsesVar (k + 1) body || termUsesVar k a
+      else termUsesVar (k + 1) body
+  | _, _, _, _, k, .app f a           => termUsesVar k f || termUsesVar k a
+  | _, _, _, _, k, .ite c t f         => termUsesVar k c || termUsesVar k t || termUsesVar k f
+  | _, _, _, _, k, .wrap _ _ e        => termUsesVar k e
+  | _, _, _, _, k, .trySeal _ _ _ e   => termUsesVar k e
+  | _, _, _, _, k, .unwrap _ _ e      => termUsesVar k e
+
+/-- Map a raw de Bruijn index through a binder liveness mask (`true` = kept, `false` = pruned dead let),
+    compacting indices so unused `LetChain` bindings never perturb canonical term equality. -/
+private def compactDeBruijnIdx : List Bool → Nat → Nat
+  | [],          idx     => idx
+  | true  :: _,  0       => 0
+  | false :: _,  0       => 0
+  | true  :: ms, idx + 1 => 1 + compactDeBruijnIdx ms idx
+  | false :: ms, idx + 1 => compactDeBruijnIdx ms idx
+
+private def canonicalTermAux {pol : BoundaryPolicy} {m : Mod} (liveMask : List Bool) :
+    ∀ {Γ τ}, Term tsPrimSig pol m Γ τ → String
+  | _, _, .litInt n          => s!"int({n})"
+  | _, _, .litBool b         => if b then "true" else "false"
+  | _, _, .lit c             => canonicalLit c
+  | _, _, .prim1 op e        => s!"prim1({op.pretty},{canonicalTermAux liveMask e})"
+  | _, _, .prim2 op e₁ e₂    => s!"prim2({op.pretty},{canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .pred1 op _        => Empty.elim op
+  | _, _, .pred2 op e₁ e₂    => s!"pred2({op.pretty},{canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .addInt e₁ e₂      => s!"addInt({canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .eqInt e₁ e₂       => s!"eqInt({canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .ltInt e₁ e₂       => s!"ltInt({canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .var x             => s!"#{compactDeBruijnIdx liveMask (canonicalMemIdx x)}"
+  | _, _, .pair e₁ e₂        => s!"pair({canonicalTermAux liveMask e₁},{canonicalTermAux liveMask e₂})"
+  | _, _, .fst e             => s!"fst({canonicalTermAux liveMask e})"
+  | _, _, .snd e             => s!"snd({canonicalTermAux liveMask e})"
+  | _, _, .inl e             => s!"inl({canonicalTermAux liveMask e})"
+  | _, _, .inr e             => s!"inr({canonicalTermAux liveMask e})"
+  | _, _, .caseSum e l r     =>
+      s!"caseSum({canonicalTermAux liveMask e},{canonicalTermAux (true :: liveMask) l},{canonicalTermAux (true :: liveMask) r})"
+  | _, _, .nil               => "nil"
+  | _, _, .cons h t          => s!"cons({canonicalTermAux liveMask h},{canonicalTermAux liveMask t})"
+  | _, _, .foldr s z xs      =>
+      s!"foldr({canonicalTermAux liveMask s},{canonicalTermAux liveMask z},{canonicalTermAux liveMask xs})"
+  | _, _, .lam body          => s!"lam({canonicalTermAux (true :: liveMask) body})"
+  | _, _, .app (.lam body) a =>
+      if termUsesVar 0 body then
+        s!"let({canonicalTermAux liveMask a},{canonicalTermAux (true :: liveMask) body})"
+      else
+        canonicalTermAux (false :: liveMask) body
+  | _, _, .app f a           => s!"app({canonicalTermAux liveMask f},{canonicalTermAux liveMask a})"
+  | _, _, .ite c t f         =>
+      s!"ite({canonicalTermAux liveMask c},{canonicalTermAux liveMask t},{canonicalTermAux liveMask f})"
+  | _, _, .wrap tag _ e      => s!"wrap({reprStr tag},{canonicalTermAux liveMask e})"
+  | _, _, .trySeal tag _ p e =>
+      s!"trySeal({reprStr tag},{canonicalTermAux [] p},{canonicalTermAux liveMask e})"
+  | _, _, .unwrap tag _ e    => s!"unwrap({reprStr tag},{canonicalTermAux liveMask e})"
+
+/-- Canonical alpha-normalized, dead-let-pruned string encoding of an elaborated `Residual.Term`
+    using pure de Bruijn indices (`#0`, `#1`, ...). Invariant to user local variable renamings and
+    unreferenced top-level helpers, while capturing every helper actually invoked by a predicate. -/
+def canonicalTerm {pol : BoundaryPolicy} {m : Mod} {Γ τ} (t : Term tsPrimSig pol m Γ τ) : String :=
+  canonicalTermAux [] t
+
+def canonicalPredRef {pol : BoundaryPolicy} {c : RTy tsPrimSig} (pr : PredRef pol c) : String :=
+  s!"pred({reprStr pr.predMod},{reprStr pr.predName},{canonicalTerm pr.predTerm})"
+
+private def canonicalPredList {pol : BoundaryPolicy} {c : RTy tsPrimSig}
+    (ps : List (PredRef pol c)) : String :=
+  "[" ++ String.intercalate "," (ps.map canonicalPredRef) ++ "]"
+
+mutual
+  def canonicalRefBase {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → String
+    | .str,        .str rs          => s!"str{canonicalPredList rs}"
+    | .big,        .big rs          => s!"big{canonicalPredList rs}"
+    | .bool,       .bool rs         => s!"bool{canonicalPredList rs}"
+    | .strEnum ls, .strEnum _ rs    => s!"enum({String.intercalate "|" (ls.map reprStr)}){canonicalPredList rs}"
+    | .list opt _, .list _ eb eo rs => s!"list({canonicalRefOpt opt eb eo}){canonicalPredList rs}"
+    | .brand t _,  .brand _ inn rs  => s!"brand({reprStr t},{canonicalRefBase inn}){canonicalPredList rs}"
+    | .record _,   .record fs rs    => s!"rec({canonicalRefFields fs}){canonicalPredList rs}"
+    | .union d _,  .union _ vs rs   => s!"union({reprStr d},{canonicalRefVariants vs}){canonicalPredList rs}"
+  termination_by b _ => (sizeOf b, 0)
+
+  def canonicalRefFields {pol : BoundaryPolicy} :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → String
+    | [], .nil => ""
+    | (k, opt, _) :: _, .cons _ _ hb ho rest =>
+        let head := s!"{reprStr k}:{canonicalRefOpt opt hb ho}"
+        let tail := canonicalRefFields rest
+        if tail.isEmpty then head else head ++ "," ++ tail
+  termination_by fs _ => (sizeOf fs, 0)
+
+  def canonicalRefVariants {pol : BoundaryPolicy} :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → String
+    | [], .nil => ""
+    | (t, _) :: _, .cons _ rfs rest =>
+        let head := s!"{reprStr t}:({canonicalRefFields rfs})"
+        let tail := canonicalRefVariants rest
+        if tail.isEmpty then head else head ++ "|" ++ tail
+  termination_by vs _ => (sizeOf vs, 0)
+
+  def canonicalRefOpt {pol : BoundaryPolicy} :
+      ∀ (opt : Bool) {b : BaseTy}, RefBaseTy pol b → List (PredRef pol (optRTy opt b.toRTy)) → String
+    | false, _, rb, o =>
+        if o.isEmpty then canonicalRefBase rb
+        else s!"({canonicalRefBase rb}){canonicalPredList o}"
+    | true, _, rb, o =>
+        s!"opt({canonicalRefBase rb}){canonicalPredList o}"
+  termination_by _ b _ _ => (sizeOf b, 1)
+end
+
+def canonicalRefOf {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : String :=
+  canonicalRefOpt d.opt r.base r.optRefs
+
+def canonicalRefParams {pol : BoundaryPolicy} :
+    ∀ {ps : List DataTy}, RefParams pol ps → List String
+  | [],      .nil          => []
+  | _ :: _,  .cons r rest  => canonicalRefOf r :: canonicalRefParams rest
+
+mutual
+  def canonicalBaseTy : BaseTy → String
+    | .str        => "str"
+    | .big        => "big"
+    | .bool       => "bool"
+    | .strEnum ls => s!"enum({String.intercalate "|" (ls.map reprStr)})"
+    | .list opt b => s!"list({canonicalDataTy ⟨opt, b⟩})"
+    | .brand t c  => s!"brand({reprStr t},{canonicalBaseTy c})"
+    | .record fs  => s!"rec({canonicalFieldsTy fs})"
+    | .union d vs => s!"union({reprStr d},{canonicalVariantsTy vs})"
+  termination_by b => (sizeOf b, 0)
+
+  def canonicalDataTy (d : DataTy) : String :=
+    if d.opt then s!"opt({canonicalBaseTy d.base})" else canonicalBaseTy d.base
+  termination_by (sizeOf d.base, 1)
+
+  def canonicalFieldsTy : List (String × Bool × BaseTy) → String
+    | [] => ""
+    | (k, opt, b) :: rest =>
+        let head := s!"{reprStr k}:{canonicalDataTy ⟨opt, b⟩}"
+        let tail := canonicalFieldsTy rest
+        if tail.isEmpty then head else head ++ "," ++ tail
+  termination_by fs => (sizeOf fs, 0)
+
+  def canonicalVariantsTy : List (String × List (String × Bool × BaseTy)) → String
+    | [] => ""
+    | (t, fs) :: rest =>
+        let head := s!"{reprStr t}:({canonicalFieldsTy fs})"
+        let tail := canonicalVariantsTy rest
+        if tail.isEmpty then head else head ++ "|" ++ tail
+  termination_by vs => (sizeOf vs, 0)
+end
+
+def canonicalFnSig (sig : FnSig) : String :=
+  let kind := if sig.isBoundary then "boundary" else "internal"
+  let ps := String.intercalate "," (sig.params.map canonicalDataTy)
+  s!"fn({kind},[{ps}],{canonicalDataTy sig.ret})"
+
+def canonicalExportSig : ExportSig → String
+  | .val d => s!"val({canonicalDataTy d})"
+  | .fn f  => canonicalFnSig f
+
+/-! ## 2. Forgetful `ProjectSpec` Extraction (Shared by Lean Fiber Theorem & CLI `--lock-spec`) -/
+
+/-- Canonical extracted specification of one exported function contract (including Σ-refinements
+    on parameters and return type, plus closed canonical IR of `_Req` and `_Ens`). -/
+structure ContractSpec where
+  fnName      : String
+  sig         : FnSig
+  hasReq      : Bool
+  hasEns      : Bool
+  reqIr       : String
+  ensIr       : String
+  paramRefsIr : List String
+  retRefIr    : String
+  deriving DecidableEq
+
+/-- Canonical extracted specification of one exported algebraic-effect function (capability/resource
+    row, `boundary` flag, data/cap/res signatures, Σ-refinements, and pure-public flag). -/
+structure EffSpec where
+  fnName        : String
+  isBoundary    : Bool
+  params        : List DataTy
+  paramRefsIr   : List String
+  retTy         : DataTy
+  retRefIr      : String
+  allowedCaps   : List String
+  allowedRes    : List String
+  capSpecs      : List CapSpec
+  resSpecs      : List ResSpec
+  allPurePublic : Bool
+  deriving DecidableEq
+
+/-- Canonical extracted specification of one verified SoundTS module. Internal unexported helper
+    implementations are forgotten: refactoring module internals without altering exports, brands,
+    secrets, contracts, or effects stays in the exact same `ModSpec` fiber. -/
+structure ModSpec where
+  modName         : Mod
+  depNames        : List Mod
+  exports         : List (String × ExportSig)
+  exportedShapes  : List String
+  exportedSecrets : List String
+  brands          : List BrandMeta
+  secrets         : List Tag
+  wrapGateTags    : List Tag
+  contracts       : List ContractSpec
+  effects         : List EffSpec
+  deriving DecidableEq
+
+/-- Canonical extracted specification of an entire `LinkedProject`. -/
+structure ProjectSpec where
+  brands  : List BrandMeta
+  modules : List ModSpec
+  deriving DecidableEq
+
+private def dedupTagsAux (seen : List Tag) : List Tag → List Tag
+  | []      => []
+  | x :: xs => if seen.contains x then dedupTagsAux seen xs else x :: dedupTagsAux (x :: seen) xs
+
+private def collectSpecSecretTags (p : LinkedProject) : RTy tsPrimSig → List Tag
+  | .int | .bool | .base _ | .tvar _ => []
+  | .pair a b | .sum a b | .arr a b  => collectSpecSecretTags p a ++ collectSpecSecretTags p b
+  | .list a                          => collectSpecSecretTags p a
+  | .box tag a =>
+      let rest := collectSpecSecretTags p a
+      if p.isOwnedTag tag then rest else tag :: rest
+
+private def wrapGateTag? {pol : BoundaryPolicy} : MultiOwnerGate tsPrimSig pol → Option Tag
+  | .wrapSite tag _ => some tag
+  | .trySealPred .. => none
+
+/-- Extract the canonical `ModSpec` fiber of module `i` in `p`. -/
+def extractModSpec (p : LinkedProject) (i : Fin p.numMods) : ModSpec :=
+  let cm := p.dag.impl i
+  let sm := cm.surface
+  let localBrands := p.brands.filter (fun b => b.owner == sm.modName)
+  let exportedEffs := cm.effFns.filter (·.isExported)
+  let effSecrets := exportedEffs.flatMap fun fn =>
+    (fn.paramTys.flatMap fun d => collectSpecSecretTags p d.toRTy) ++
+    collectSpecSecretTags p fn.retTy.toRTy ++
+    (fn.capSpecs.flatMap fun s => collectSpecSecretTags p s.argTy.toRTy ++ collectSpecSecretTags p s.resTy.toRTy) ++
+    (fn.resSpecs.flatMap fun s => collectSpecSecretTags p s.argTy.toRTy ++ collectSpecSecretTags p s.handleTy.toRTy)
+  let secrets := dedupTagsAux [] (collectSpecSecretTags p cm.base.expTy ++ effSecrets)
+  let contracts : List ContractSpec := cm.contracts.exportContracts.map fun (fnName, ⟨sig, ec⟩) => {
+    fnName      := fnName
+    sig         := sig
+    hasReq      := !ec.req.isLitTrue
+    hasEns      := !ec.ens.isLitTrue
+    reqIr       := canonicalTerm ec.req
+    ensIr       := canonicalTerm ec.ens
+    paramRefsIr := canonicalRefParams ec.paramRefs
+    retRefIr    := canonicalRefOf ec.retRef
+  }
+  let effects : List EffSpec := exportedEffs.map fun fn => {
+    fnName        := fn.fnName
+    isBoundary    := fn.isBoundary
+    params        := fn.paramTys
+    paramRefsIr   := canonicalRefParams fn.paramRefs
+    retTy         := fn.retTy
+    retRefIr      := canonicalRefOf fn.retRef
+    allowedCaps   := fn.allowedCaps
+    allowedRes    := fn.allowedRes
+    capSpecs      := fn.capSpecs
+    resSpecs      := fn.resSpecs
+    allPurePublic := fn.allPurePublic p.isOwnedTag
+  }
+  let wrapGateTags := dedupTagsAux [] ((p.localWrapGates i).filterMap wrapGateTag?)
+  {
+    modName         := sm.modName
+    depNames        := sm.depNames
+    exports         := sm.exports
+    exportedShapes  := dedupTagsAux [] sm.exportedShapes
+    exportedSecrets := dedupTagsAux [] sm.exportedSecrets
+    brands          := localBrands
+    secrets         := secrets
+    wrapGateTags    := wrapGateTags
+    contracts       := contracts
+    effects         := effects
+  }
+
+/-- Forgetful specification extraction `LinkedProject → ProjectSpec`. -/
+def extractProjectSpec (p : LinkedProject) : ProjectSpec := {
+  brands  := p.brands
+  modules := (List.finRange p.numMods).map (extractModSpec p)
+}
+
+/-! ## 3. Whole-Project Semantic Guarantees & `Residual.SoundExtractor` Instantiation -/
+
+/-- Complete machine-checked semantic guarantee bundle for a `LinkedProject`:
+    1. Every module's exported contracts hold (`allExportContractsHold`);
+    2. Every call-site & refinement-intro `CallObl` holds at `ρ = Unit` (`callOblHolds`);
+    3. Every `CallObl` holds at `ρ = tsEffTypeEnv` (`callOblHolds_eff` via `ρ`-independence);
+    4. Every `EffFnDecl` satisfies balanced acquire/release, prefix safety, and static capability
+       row containment (`ValBalanced ∧ ValPrefixSafe ∧ UsesOnly`);
+    5. Every non-owner module introduces zero `.wrap` gates for tags it does not own;
+    6. Project-level `Secret` non-interference holds unconditionally across all modules. -/
+def LinkedProject.allGuaranteesHold (p : LinkedProject) : Prop :=
+  (∀ k : Fin p.numMods,
+    (p.dag.impl k).contracts.allExportContractsHold
+      (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k)) ∧
+  (∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+    p.callOblHolds k cobl) ∧
+  (∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+    ∃ calleeDepEnvEff : SemEnv tsEffTypeEnv cobl.calleeImpTys,
+      p.resolveCalleeDepEnvEff? k cobl = some calleeDepEnvEff ∧
+      ∀ (paramEnvEff : SemEnv tsEffTypeEnv (cobl.paramTys.map DataTy.toRTy))
+        (δEff : SemEnv tsEffTypeEnv cobl.gateΓ),
+        cobl.paramRefs.allValidAt (p.resolvePredEnv k)
+          (transportSemEnvNoVar (ρ₁ := tsEffTypeEnv) (ρ₂ := fun _ => Unit)
+            (fun σ hσ => by rcases List.mem_map.mp hσ with ⟨d, _, rfl⟩; exact DataTy.toRTy_noVar d)
+            paramEnvEff) = true →
+        evalPath (ρ := tsEffTypeEnv) cobl.path (appendEnv paramEnvEff (p.evalDepEnvEff k)) = some δEff →
+        denote (ρ := tsEffTypeEnv) cobl.calleeReq
+          (appendEnv (tupleToEnv cobl.calleeParams (denote (ρ := tsEffTypeEnv) cobl.argsTerm δEff))
+            calleeDepEnvEff) = true) ∧
+  (∀ (k : Fin p.numMods), ∀ fn ∈ (p.dag.impl k).effFns,
+    ∀ (args : SemEnv tsEffTypeEnv (fn.paramTys.map DataTy.toRTy))
+      {out : ValOutcome TsVal} {tr : List (ValEvent String String TsVal)},
+      ValExec (fn.evalEff (p.evalDepEnvEff k) args) out tr →
+      ValBalanced tr ∧ ValPrefixSafe tr ∧
+      (∀ name arg resp, ValEvent.ext name arg resp ∈ tr → name ∈ fn.allowedCaps) ∧
+      (∀ r h, ValEvent.acquire r h ∈ tr → r ∈ fn.allowedRes) ∧
+      (∀ r h, ValEvent.release r h ∈ tr → r ∈ fn.allowedRes)) ∧
+  (∀ (k : Fin p.numMods),
+    (∀ tag : Tag, p.ownerOf tag ≠ some (p.dag.impl k).base.modName) →
+    p.localWrapGates k = []) ∧
+  (∀ (root : Fin p.numMods),
+    Rel (fun _ => Eq) (NegBoxRelSet p.isSecretTag)
+      (exportsToRTy (p.dag.impl root).surface.exports) (p.eval root) (p.eval root))
+
+theorem linkedProject_allGuarantees_of_contracts_and_calls (p : LinkedProject)
+    (hContracts : ∀ k : Fin p.numMods,
+      (p.dag.impl k).contracts.allExportContractsHold
+        (p.resolvePredEnv k) (p.evalDepEnv k) (p.eval k))
+    (hCalls : ∀ (k : Fin p.numMods), ∀ cobl ∈ (p.dag.impl k).contracts.callObls,
+      p.callOblHolds k cobl) :
+    p.allGuaranteesHold :=
+  ⟨hContracts,
+   hCalls,
+   fun k cobl hc => p.callOblHolds_eff k cobl (hCalls k cobl hc),
+   fun k fn _ args _ _ hExec => p.effFn_exec_sound k fn args hExec,
+   fun k hNoOwn => linkedProject_non_owner_zero_wrap_gates p k hNoOwn,
+   fun root => linkedProject_noninterference p root⟩
+
+/-- Project-independent residual obligation element for `Residual.SoundExtractor`. -/
+structure ClosedProjectObl where
+  proj : LinkedProject
+  obl  : ProjectObl proj
+
+def ClosedProjectObl.holds (c : ClosedProjectObl) : Prop :=
+  ProjectObl.holds c.proj c.obl
+
+/-- Residual obligations remaining after running `verifiedPipelineTool`
+    (`frameTool.comp projectWitnessTool`) over `p.allProjectObls`.
+    When `verifiedPipelineTool` discharges all obligations (`residual? = some []`), this list
+    is empty (`[]`). -/
+def projectResidualObls (p : LinkedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) : List ClosedProjectObl :=
+  match (runAll (verifiedPipelineTool p proposeReach proposeRefute maxBranches).run p.allProjectObls).residual? with
+  | some res => res.map fun o => ⟨p, o⟩
+  | none     => p.allProjectObls.map fun o => ⟨p, o⟩
+
+/-- **Instantiation of Frozen `Residual.SoundExtractor` for SoundTS (`projectSpecExtractor`)**:
+    pairs forgetful `extractProjectSpec : LinkedProject → ProjectSpec` with the post-pipeline
+    residual checklist (`projectResidualObls`) certified by `verifiedPipelineTool_apply_all_cert`
+    and `linkedProject_allGuarantees_of_contracts_and_calls`. -/
+def projectSpecExtractor
+    (proposeReach : (p : LinkedProject) → ReachProposer p)
+    (proposeRefute : (p : LinkedProject) → ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches) :
+    SoundExtractor ClosedProjectObl.holds LinkedProject ProjectSpec where
+  extract p := extractProjectSpec p
+  obligations p := projectResidualObls p (proposeReach p) (proposeRefute p) maxBranches
+  satisfies p spec := extractProjectSpec p = spec ∧ p.allGuaranteesHold
+  sound p := by
+    constructor
+    intro hAll
+    refine ⟨rfl, ?_⟩
+    dsimp only [projectResidualObls] at hAll
+    cases hRes : (runAll (verifiedPipelineTool p (proposeReach p) (proposeRefute p) maxBranches).run
+        p.allProjectObls).residual? with
+    | some res =>
+        rw [hRes] at hAll
+        have hCert := verifiedPipelineTool_apply_all_cert p (proposeReach p) (proposeRefute p)
+          res maxBranches hRes
+        have hPair := hCert.sound (fun o ho => hAll ⟨p, o⟩ (List.mem_map_of_mem ho))
+        exact linkedProject_allGuarantees_of_contracts_and_calls p hPair.1 hPair.2
+    | none =>
+        rw [hRes] at hAll
+        have hPair := (linkedProject_all_project_cert p).sound
+          (fun o ho => hAll ⟨p, o⟩ (List.mem_map_of_mem ho))
+        exact linkedProject_allGuarantees_of_contracts_and_calls p hPair.1 hPair.2
+
+/-! ## 4. Direct Instantiation of `Residual.fiber_refactor_no_rereview` & `runFrameProject` Bridge -/
+
+/-- **General SoundTS Fiber-Refactor Theorem (`linkedProject_fiber_refactor_no_rereview`)**:
+    direct corollary of frozen `Residual.fiber_refactor_no_rereview`.
+    If a human has established `Goal` from `(spec, Γ₁)` once, ANY refactored project `p₂`
+    staying in the same `ProjectSpec` fiber (`extractProjectSpec p₂ = spec`) without introducing
+    post-`verifiedPipelineTool` residuals outside `Γ₁` automatically satisfies `Goal p₂` with
+    ZERO re-review of implementation bodies. -/
+theorem linkedProject_fiber_refactor_no_rereview
+    (proposeReach : (p : LinkedProject) → ReachProposer p)
+    (proposeRefute : (p : LinkedProject) → ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches)
+    (Goal : LinkedProject → Prop)
+    (spec : ProjectSpec) (Γ₁ : List ClosedProjectObl)
+    (hCheckedAxioms : AllHold ClosedProjectObl.holds Γ₁)
+    (hCheckedSpec : ∀ p, extractProjectSpec p = spec ∧ p.allGuaranteesHold → Goal p)
+    (p₂ : LinkedProject)
+    (hSameSpec : extractProjectSpec p₂ = spec)
+    (hNoNewResiduals : ∀ c ∈ projectResidualObls p₂ (proposeReach p₂) (proposeRefute p₂) maxBranches, c ∈ Γ₁) :
+    Goal p₂ :=
+  fiber_refactor_no_rereview
+    (projectSpecExtractor proposeReach proposeRefute maxBranches)
+    Goal spec Γ₁ hCheckedAxioms hCheckedSpec p₂ hSameSpec hNoNewResiduals
+
+private theorem runAll_exact_nil_of_all_nil {α : Type} (f : α → Verdict α) :
+    ∀ (os : List α), (∀ o ∈ os, f o = .exact []) → (runAll f os).residual? = some []
+  | [], _ => rfl
+  | o :: os, hAll => by
+      have ho := hAll o (List.mem_cons_self ..)
+      have ih := runAll_exact_nil_of_all_nil f os (fun x hx => hAll x (List.mem_cons_of_mem o hx))
+      dsimp only [runAll]
+      rw [ho]
+      cases hRest : runAll f os with
+      | exact ds =>
+          rw [hRest] at ih
+          dsimp only [Verdict.residual?] at ih
+          have hEmpty : ds = [] := Option.some.inj ih
+          subst hEmpty
+          rfl
+      | approx ds =>
+          rw [hRest] at ih
+          dsimp only [Verdict.residual?] at ih
+          have hEmpty : ds = [] := Option.some.inj ih
+          subst hEmpty
+          rfl
+      | refuted =>
+          rw [hRest] at ih
+          cases ih
+
+/-- **Layer-2 `runFrameProject` → `verifiedPipelineTool` Empty-Residual Bridge**:
+    if the O(n) CLI driver `runFrameProject` produces `.proved` for every obligation in every
+    module of `p`, then `verifiedPipelineTool` produces `residual? = some []` (zero kernel
+    residuals!). -/
+theorem runFrameProject_all_proved_implies_pipeline_nil (p : LinkedProject)
+    (proposeReach : ReachProposer p)
+    (proposeRefute : ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches)
+    (hAllProved : ∀ (i : Fin p.numMods) (entry : Σ j : Fin p.numMods, ModFrameOutcomes p j),
+      (runFrameProject p proposeReach maxBranches)[i.val]? = some entry →
+      (∀ x ∈ entry.2.ensures, x.2 = .proved) ∧
+      (∀ x ∈ entry.2.calls, x.2 = .proved)) :
+    (runAll (verifiedPipelineTool p proposeReach proposeRefute maxBranches).run
+      p.allProjectObls).residual? = some [] := by
+  apply runAll_exact_nil_of_all_nil
+  intro o ho
+  rcases List.mem_flatten.mp ho with ⟨locList, hLocMem, hoLoc⟩
+  rcases List.mem_map.mp hLocMem with ⟨i, _, rfl⟩
+  have hGet := runFrameProject_getElem?_eq_evalFrameObl p proposeReach maxBranches i
+  have hEntry := hAllProved i _ hGet
+  have hFrameNil : (frameTool p proposeReach maxBranches).run o = .exact [] := by
+    rcases List.mem_append.mp hoLoc with hEns | hCall
+    · rcases List.mem_map.mp hEns with ⟨mobl, hMobl, rfl⟩
+      have hOut : evalFrameObl p proposeReach maxBranches (.ensures i mobl) = .proved :=
+        hEntry.1 ⟨mobl, evalFrameObl p proposeReach maxBranches (.ensures i mobl)⟩
+          (List.mem_map_of_mem hMobl)
+      simp [frameTool, hOut, FrameOutcome.toVerdict]
+    · rcases List.mem_map.mp hCall with ⟨cobl, hCobl, rfl⟩
+      have hOut : evalFrameObl p proposeReach maxBranches (.call i cobl) = .proved :=
+        hEntry.2 ⟨cobl, evalFrameObl p proposeReach maxBranches (.call i cobl)⟩
+          (List.mem_map_of_mem hCobl)
+      simp [frameTool, hOut, FrameOutcome.toVerdict]
+  simp [verifiedPipelineTool, Tool.comp, hFrameNil, runAll]
+
+/-- **Crown-Jewel `[P]` Fiber-Refactor Theorem (`linkedProject_proved_fiber_refactor_no_rereview`)**:
+    directly backs `sound-ts check --lock-spec` (`re-review needed: no`).
+    If a human has reviewed `spec` once (`∀ p, extractProjectSpec p = spec ∧ p.allGuaranteesHold → Goal p`),
+    and a refactored project `p₂` (even with completely rewritten function bodies, split/merged
+    internal helpers, or changed internal control flow) has:
+    1. `extractProjectSpec p₂ = spec` (same canonical `ProjectSpec` fiber), and
+    2. `runFrameProject` returning `.proved` on every obligation of `p₂` (0 defects, 0 `[T]` residuals),
+    then **`Goal p₂` holds unconditionally with ZERO re-review of `p₂`'s implementation bodies**! -/
+theorem linkedProject_proved_fiber_refactor_no_rereview
+    (proposeReach : (p : LinkedProject) → ReachProposer p)
+    (proposeRefute : (p : LinkedProject) → ProjectWitnessProposer p)
+    (maxBranches : Nat := arithMaxBranches)
+    (Goal : LinkedProject → Prop)
+    (spec : ProjectSpec)
+    (hCheckedSpec : ∀ p, extractProjectSpec p = spec ∧ p.allGuaranteesHold → Goal p)
+    (p₂ : LinkedProject)
+    (hSameSpec : extractProjectSpec p₂ = spec)
+    (hAllProved : ∀ (i : Fin p₂.numMods) (entry : Σ j : Fin p₂.numMods, ModFrameOutcomes p₂ j),
+      (runFrameProject p₂ (proposeReach p₂) maxBranches)[i.val]? = some entry →
+      (∀ x ∈ entry.2.ensures, x.2 = .proved) ∧
+      (∀ x ∈ entry.2.calls, x.2 = .proved)) :
+    Goal p₂ := by
+  have hNil := runFrameProject_all_proved_implies_pipeline_nil p₂
+    (proposeReach p₂) (proposeRefute p₂) maxBranches hAllProved
+  exact linkedProject_fiber_refactor_no_rereview proposeReach proposeRefute maxBranches
+    Goal spec [] (fun _ h => by cases h) hCheckedSpec p₂ hSameSpec
+    (fun c hc => by
+      dsimp only [projectResidualObls] at hc
+      rw [hNil] at hc
+      cases hc)
+
+end SoundTs

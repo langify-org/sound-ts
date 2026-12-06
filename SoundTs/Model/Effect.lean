@@ -473,6 +473,7 @@ structure EffFnDecl (pol : BoundaryPolicy) (m : Mod) (impTys : List (RTy tsPrimS
   allowedCaps   : List String
   allowedRes    : List String
   retTy         : DataTy
+  retRef        : RefOf pol retTy := RefOf.plain retTy
   capSpecs      : List CapSpec
   resSpecs      : List ResSpec
   slots         : List EffSlot
