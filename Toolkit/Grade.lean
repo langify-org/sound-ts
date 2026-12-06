@@ -9,7 +9,7 @@ import Residual.Algebra.Cert
 
 namespace Residual
 
-/-! ## 5. Graded Evidence Semilattice over `Residual.Stratum` (`[P] ≤ [S] ≤ [T] ≤ [E]`) -/
+/-! ## 1. Graded Evidence Semilattice over `Residual.Stratum` (`[P] ≤ [S] ≤ [T] ≤ [E]`) -/
 
 /-- Trust-risk rank: `.platform` (`[P]`, 0) ≤ `.spec` (`[S]`, 1) ≤ `.testing` (`[T]`, 2) ≤ `.external` (`[E]`, 3). -/
 def Stratum.rank : Stratum → Nat
@@ -17,8 +17,6 @@ def Stratum.rank : Stratum → Nat
   | .spec     => 1
   | .testing  => 2
   | .external => 3
-
-def Stratum.le (a b : Stratum) : Bool := decide (a.rank ≤ b.rank)
 
 /-- Weakest-link join on trust strata: `[T] ⊔ [P] = [T]`, never laundering `[T]` or `[E]` into `[P]`. -/
 def Stratum.join (a b : Stratum) : Stratum := if a.rank ≤ b.rank then b else a

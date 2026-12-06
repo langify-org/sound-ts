@@ -279,7 +279,7 @@ def main : IO Unit := do
     (inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model") &&
     !inPrefix s "SoundTs.Model.Project" && !inPrefix s "SoundTs.Model.Cert"
 
-  -- Rule 2a, 2b, 2c & 2d: SoundTs.Verify.{Discharge,Witness,SymPrim,Frame} — trusted Layer 2 verifiers
+  -- Rule 2a–2e: SoundTs.Verify.{Discharge,Witness,SymPrim,Frame,FiberLock} — trusted Layer 2 verifiers
   let dischargeEnv ← checkRule "Rule 2a (Verify.Discharge isolation)" `SoundTs.Verify.Discharge fun s =>
     inPrefix s "Init" || inPrefix s "Residual" || inPrefix s "Toolkit" || inPrefix s "SoundTs.Model" || inPrefix s "SoundTs.Verify"
   let witnessEnv ← checkRule "Rule 2b (Verify.Witness isolation)" `SoundTs.Verify.Witness fun s =>

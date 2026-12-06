@@ -4,8 +4,8 @@ import Residual.Kernel.Effect
 import Toolkit.Transport
 
 /-!
-  Residual/Bridge/ValueEffect.lean
-  ===================================
+  Toolkit/ValEff.lean
+  ===================
   Universe-0 value-carrying structured algebraic effects (`ValEff : Type`) with:
     1. Strictly-positive `Type 0` effect trees (`pure`, `fail`, `ext`, `bind`, `bracket`, `par`)
        and `ValEff.perform`.
@@ -13,10 +13,10 @@ import Toolkit.Transport
        conservation (`valEff_resource_conservation` : `ValBalanced ∧ ValPrefixSafe`).
     3. Inductive capability containment (`UsesOnly`, `valEff_usesOnly_exec`) and parametric
        capability preservation / certificate bridge (`valEff_parametric_capability_preservation`,
-       `valEff_parametric_capability_cert`, `valEff_parametric_external_cert`), plus one-line
+       `valEff_parametric_capability_cert`, `valEff_parametric_external_cert`), plus polymorphic
        combinator preservation lemmas for `SemEnv`.
     4. Relational trace non-interference (`ValEffRel`), `respectsRel_neg_box_set`, and the
-       `Secret` parametric bridge (`valEff_parametric_secret_noninterference`), plus one-line
+       `Secret` parametric bridge (`valEff_parametric_secret_noninterference`), plus polymorphic
        combinator preservation lemmas (including secret-accepting `perform` and `bracket`).
     5. Total computable scripted runner (`runScriptedValEff`), proved sound against `ValExec`
        (`runScriptedValEff_exec`, `runScriptedValEff_balanced`) with proved observable trace
@@ -26,7 +26,7 @@ import Toolkit.Transport
        capability containment (`valEffForEach_usesOnly`), congruence (`valEffForEach_congr`),
        and relational non-interference (`valEffForEach_valEffRel`).
 
-  Layer: `Bridge` (connects `Kernel.{Boundary, Effect}` to `Algebra.Cert`).
+  Layer: `Toolkit` (language-agnostic reusable library; connects `Kernel.{Boundary, Effect}` to `Algebra.Cert`).
 -/
 
 namespace Residual
@@ -628,36 +628,6 @@ theorem valCap_perform
   subst hEq
   exact (valEffVarRel_eff fallback _ _ _).mpr ⟨rfl, .perform hAllowed⟩
 
-theorem valCap_ext
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (name : Ext) (hAllowed : allowedExt name)
-    {τArg τResp : RTy sig}
-    (hArg : τArg.noEffFirstOrder (fun _ => true) = true)
-    (hResp : τResp.noEffFirstOrder (fun _ => true) = true)
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τArg → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τResp) :
-    Rel (valEffVarRel fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr τArg (.arr (.arr τResp (.tvar "Eff")) (.tvar "Eff")))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r)))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r))) := by
-  intro x₁ x₂ hx k₁ k₂ hk
-  have hEq : x₁ = x₂ :=
-    valEff_rel_eq_of_noEff fallback _ (fun _ _ inner => inner) (fun _ => true)
-      (fun _ _ _ _ _ _ hi => hi) hArg hx
-  subst hEq
-  have hkPoint : ∀ r : Val, k₁ (fromVal r) = k₂ (fromVal r) ∧
-      UsesOnly allowedExt allowedRes (k₁ (fromVal r)) := by
-    intro r
-    have hRefl := valEff_rel_refl_of_noEff fallback
-      (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a)
-      (fun _ _ inner => inner) (fun _ _ _ _ hv => hv) hResp (fromVal r)
-    exact (valEffVarRel_eff fallback _ _ _).mp (hk (fromVal r) (fromVal r) hRefl)
-  apply (valEffVarRel_eff fallback _ _ _).mpr
-  refine ⟨?_, .ext hAllowed (fun r => (hkPoint r).2)⟩
-  exact congrArg (ValEff.ext name (toVal x₁)) (funext fun r => (hkPoint r).1)
-
 theorem valCap_bind
     {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
     (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
@@ -727,177 +697,6 @@ theorem valCap_parWith
   apply (valEffVarRel_eff fallback _ _ _).mpr
   refine ⟨?_, .par h1'.2 h2'.2⟩
   rw [h1'.1, h2'.1]
-
-theorem valCap_par
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    {τVal : RTy sig} (hVal : τVal.noEffFirstOrder (fun _ => true) = true)
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τVal → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τVal) :
-    Rel (valEffVarRel fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr τVal (.arr τVal τVal)) (.tvar "Eff"))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b)))) := by
-  intro e₁ e₁' h1 e₂ e₂' h2 c₁ c₂ hc
-  have h1' := (valEffVarRel_eff fallback _ _ _).mp h1
-  have h2' := (valEffVarRel_eff fallback _ _ _).mp h2
-  apply (valEffVarRel_eff fallback _ _ _).mpr
-  refine ⟨?_, .par h1'.2 h2'.2⟩
-  rw [h1'.1, h2'.1]
-  apply congrArg (ValEff.par e₁' e₂')
-  funext a b
-  have hReflA := valEff_rel_refl_of_noEff fallback
-    (fun x y => x = y ∧ UsesOnly allowedExt allowedRes x)
-    (fun _ _ inner => inner) (fun _ _ _ _ hv => hv) hVal (fromVal a)
-  have hReflB := valEff_rel_refl_of_noEff fallback
-    (fun x y => x = y ∧ UsesOnly allowedExt allowedRes x)
-    (fun _ _ inner => inner) (fun _ _ _ _ hv => hv) hVal (fromVal b)
-  have hcEq : c₁ (fromVal a) (fromVal b) = c₂ (fromVal a) (fromVal b) :=
-    valEff_rel_eq_of_noEff fallback _ (fun _ _ inner => inner) (fun _ => true)
-      (fun _ _ _ _ _ _ hi => hi) hVal (hc (fromVal a) (fromVal a) hReflA (fromVal b) (fromVal b) hReflB)
-  rw [hcEq]
-
-/-! #### Zero-Boilerplate `ValCapEnvPreserves` Specializations for `.base b` and `.int` -/
-
-theorem valCap_pure_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.base b) (.tvar "Eff")) ValEff.pure ValEff.pure :=
-  valCap_pure fallback allowedExt allowedRes (τArg := .base b) rfl id
-
-theorem valCap_fail_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.base b) (.tvar "Eff")) ValEff.fail ValEff.fail :=
-  valCap_fail fallback allowedExt allowedRes (τArg := .base b) rfl id
-
-theorem valCap_perform_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (name : Ext) (hAllowed : allowedExt name) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.base b) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valCap_perform fallback allowedExt allowedRes name hAllowed (τArg := .base b) rfl id
-
-theorem valCap_perform_box_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (tag : Tag) (name : Ext) (hAllowed : allowedExt name) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.box tag (.base b)) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valCap_perform fallback allowedExt allowedRes name hAllowed (τArg := .box tag (.base b)) rfl id
-
-theorem valCap_ext_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (name : Ext) (hAllowed : allowedExt name) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.base b) (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.ext name) (ValEff.ext name) :=
-  valCap_ext fallback allowedExt allowedRes name hAllowed (τArg := .base b) (τResp := .base b) rfl rfl id id
-
-theorem valCap_bind_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.tvar "Eff") (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      ValEff.bind ValEff.bind :=
-  valCap_bind fallback allowedExt allowedRes (τVal := .base b) rfl id
-
-theorem valCap_bracket_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (r : Res) (hAllowed : allowedRes r) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.base b) (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valCap_bracket fallback allowedExt allowedRes r hAllowed (τArg := .base b) (τHandle := .base b) rfl rfl id id
-
-theorem valCap_bracket_box_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (tag : Tag) (r : Res) (hAllowed : allowedRes r) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.box tag (.base b)) (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valCap_bracket fallback allowedExt allowedRes r hAllowed
-    (τArg := .box tag (.base b)) (τHandle := .base b) rfl rfl id id
-
-theorem valCap_par_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr (.base b) (.arr (.base b) (.base b))) (.tvar "Eff"))))
-      ValEff.par ValEff.par :=
-  valCap_par fallback allowedExt allowedRes (τVal := .base b) rfl id id
-
-theorem valCap_pure_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr .int (.tvar "Eff")) ValEff.pure ValEff.pure :=
-  valCap_pure fallback allowedExt allowedRes (τArg := .int) rfl id
-
-theorem valCap_fail_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr .int (.tvar "Eff")) ValEff.fail ValEff.fail :=
-  valCap_fail fallback allowedExt allowedRes (τArg := .int) rfl id
-
-theorem valCap_perform_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (name : Ext) (hAllowed : allowedExt name) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr .int (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valCap_perform fallback allowedExt allowedRes name hAllowed (τArg := .int) rfl id
-
-theorem valCap_perform_box_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (tag : Tag) (name : Ext) (hAllowed : allowedExt name) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.box tag .int) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valCap_perform fallback allowedExt allowedRes name hAllowed (τArg := .box tag .int) rfl id
-
-theorem valCap_bind_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.tvar "Eff") (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      ValEff.bind ValEff.bind :=
-  valCap_bind fallback allowedExt allowedRes (τVal := .int) rfl id
-
-theorem valCap_bracket_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (r : Res) (hAllowed : allowedRes r) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr .int (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valCap_bracket fallback allowedExt allowedRes r hAllowed (τArg := .int) (τHandle := .int) rfl rfl id id
-
-theorem valCap_bracket_box_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop)
-    (tag : Tag) (r : Res) (hAllowed : allowedRes r) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.box tag .int) (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valCap_bracket fallback allowedExt allowedRes r hAllowed
-    (τArg := .box tag .int) (τHandle := .int) rfl rfl id id
-
-theorem valCap_par_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (allowedExt : Ext → Prop) (allowedRes : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (fun a b => a = b ∧ UsesOnly allowedExt allowedRes a))
-      (fun _ _ inner => inner)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr .int (.arr .int .int)) (.tvar "Eff"))))
-      ValEff.par ValEff.par :=
-  valCap_par fallback allowedExt allowedRes (τVal := .int) rfl id id
 
 /-! ## 4. Relational Trace Non-Interference (`ValEffRel`) & `Secret` Bridge -/
 
@@ -1079,54 +878,6 @@ theorem valEffRel_perform_secret
   intro x₁ x₂ _
   exact (valEffVarRel_eff fallback _ _ _).mpr (.perform_secret hRefl hSecret (toVal x₁) (toVal x₂))
 
-theorem valEffRel_ext_obs
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Val → Val → Prop)
-    (name : Ext)
-    (pubTag : Tag → Bool) (hPub : ∀ tag, pubTag tag = true → ¬ isSecretTag tag)
-    {τArg τResp : RTy sig}
-    (hArg : τArg.noEffFirstOrder pubTag = true)
-    (hResp : τResp.noEffFirstOrder (fun _ => true) = true)
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τArg → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τResp) :
-    Rel (valEffVarRel fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr τArg (.arr (.arr τResp (.tvar "Eff")) (.tvar "Eff")))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r)))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r))) := by
-  intro x₁ x₂ hx k₁ k₂ hk
-  have hEq : x₁ = x₂ :=
-    valEff_rel_eq_of_noEff fallback _ (NegBoxRelSet isSecretTag) pubTag
-      (negBoxRelSet_eq_of_noSecret isSecretTag pubTag hPub) hArg hx
-  subst hEq
-  apply (valEffVarRel_eff fallback _ _ _).mpr
-  refine .ext (fun _ => rfl) (fun resp => ?_)
-  have hRefl := valEff_rel_refl_of_noEff fallback (ValEffRel extObs resObs valRel)
-    (NegBoxRelSet isSecretTag) (fun _ _ _ _ hv => Or.inr hv) hResp (fromVal resp)
-  exact (valEffVarRel_eff fallback _ _ _).mp (hk (fromVal resp) (fromVal resp) hRefl)
-
-theorem valEffRel_ext_secret
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Val → Val → Prop)
-    (name : Ext) (hSecret : ¬ extObs name)
-    (τArg : RTy sig) {τResp : RTy sig}
-    (hResp : τResp.noEffFirstOrder (fun _ => true) = true)
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τArg → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τResp) :
-    Rel (valEffVarRel fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr τArg (.arr (.arr τResp (.tvar "Eff")) (.tvar "Eff")))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r)))
-      (fun x k => ValEff.ext name (toVal x) (fun r => k (fromVal r))) := by
-  intro _ _ _ k₁ k₂ hk
-  apply (valEffVarRel_eff fallback _ _ _).mpr
-  refine .ext (fun hObs => absurd hObs hSecret) (fun resp => ?_)
-  have hRefl := valEff_rel_refl_of_noEff fallback (ValEffRel extObs resObs valRel)
-    (NegBoxRelSet isSecretTag) (fun _ _ _ _ hv => Or.inr hv) hResp (fromVal resp)
-  exact (valEffVarRel_eff fallback _ _ _).mp (hk (fromVal resp) (fromVal resp) hRefl)
-
 theorem valEffRel_bind
     {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
     (isSecretTag : Tag → Prop)
@@ -1241,220 +992,6 @@ theorem valEffRel_parWith_eq
       (fun e₁ e₂ => ValEff.par e₁ e₂ combine) :=
   valEffRel_parWith fallback isSecretTag extObs resObs Eq combine (fun _ _ _ _ ha hb => by
     rw [ha, hb])
-
-theorem valEffRel_par
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Val → Val → Prop)
-    {τVal : RTy sig}
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τVal → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τVal)
-    (hValToRel : ∀ v₁ v₂, valRel v₁ v₂ →
-      Rel (valEffVarRel fallback (ValEffRel extObs resObs valRel))
-        (NegBoxRelSet isSecretTag) τVal (fromVal v₁) (fromVal v₂))
-    (hRelToVal : ∀ x₁ x₂,
-      Rel (valEffVarRel fallback (ValEffRel extObs resObs valRel))
-        (NegBoxRelSet isSecretTag) τVal x₁ x₂ → valRel (toVal x₁) (toVal x₂)) :
-    Rel (valEffVarRel fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr τVal (.arr τVal τVal)) (.tvar "Eff"))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b)))) := by
-  intro e₁ e₁' h1 e₂ e₂' h2 c₁ c₂ hc
-  have h1' := (valEffVarRel_eff fallback _ _ _).mp h1
-  have h2' := (valEffVarRel_eff fallback _ _ _).mp h2
-  apply (valEffVarRel_eff fallback _ _ _).mpr
-  refine .par h1' h2' (fun a₁ a₂ b₁ b₂ ha hb => ?_)
-  exact hRelToVal _ _ (hc (fromVal a₁) (fromVal a₂) (hValToRel a₁ a₂ ha)
-                          (fromVal b₁) (fromVal b₂) (hValToRel b₁ b₂ hb))
-
-theorem valEffRel_par_eq
-    {sig : PrimSig} {Ext Res Val : Type} (fallback : String → Type)
-    (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop)
-    (pubTag : Tag → Bool) (hPub : ∀ tag, pubTag tag = true → ¬ isSecretTag tag)
-    {τVal : RTy sig}
-    (hValPub : τVal.noEffFirstOrder pubTag = true)
-    (hValRefl : τVal.noEffFirstOrder (fun _ => true) = true)
-    (toVal : SemTy (valEffTypeEnv Ext Res Val fallback) τVal → Val)
-    (fromVal : Val → SemTy (valEffTypeEnv Ext Res Val fallback) τVal) :
-    Rel (valEffVarRel fallback (ValEffRel extObs resObs Eq))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr τVal (.arr τVal τVal)) (.tvar "Eff"))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b))))
-      (fun e₁ e₂ c => ValEff.par e₁ e₂ (fun a b => toVal (c (fromVal a) (fromVal b)))) :=
-  valEffRel_par fallback isSecretTag extObs resObs Eq toVal fromVal
-    (fun v₁ v₂ hv => by
-      subst hv
-      exact valEff_rel_refl_of_noEff fallback (ValEffRel extObs resObs Eq)
-        (NegBoxRelSet isSecretTag) (fun _ _ _ _ h => Or.inr h) hValRefl (fromVal v₁))
-    (fun x₁ x₂ hx => congrArg toVal
-      (valEff_rel_eq_of_noEff fallback _ (NegBoxRelSet isSecretTag) pubTag
-        (negBoxRelSet_eq_of_noSecret isSecretTag pubTag hPub) hValPub hx))
-
-/-! #### Zero-Boilerplate `ValEffRel` Specializations for `.base b` and `.int` -/
-
-theorem valEffRel_pure_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (hRefl : ∀ v, valRel v v) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.base b) (.tvar "Eff")) ValEff.pure ValEff.pure :=
-  valEffRel_pure fallback isSecretTag extObs resObs valRel hRefl
-    (fun _ => false) (fun _ h => by cases h) (τArg := .base b) rfl id
-
-theorem valEffRel_fail_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (hRefl : ∀ v, valRel v v) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.base b) (.tvar "Eff")) ValEff.fail ValEff.fail :=
-  valEffRel_fail fallback isSecretTag extObs resObs valRel hRefl
-    (fun _ => false) (fun _ h => by cases h) (τArg := .base b) rfl id
-
-theorem valEffRel_perform_obs_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (hRefl : ∀ v, valRel v v) (name : Ext) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.base b) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valEffRel_perform_obs fallback isSecretTag extObs resObs valRel hRefl name
-    (fun _ => false) (fun _ h => by cases h) (τArg := .base b) rfl id
-
-theorem valEffRel_perform_secret_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (hRefl : ∀ v, valRel v v) (tag : Tag) (name : Ext) (hSecret : ¬ extObs name) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.box tag (.base b)) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valEffRel_perform_secret fallback isSecretTag extObs resObs valRel hRefl name hSecret
-    (.box tag (.base b)) id
-
-theorem valEffRel_bind_eq_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs Eq))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      ValEff.bind ValEff.bind :=
-  valEffRel_bind_eq fallback isSecretTag extObs resObs (τVal := .base b) rfl id
-
-theorem valEffRel_bracket_obs_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (r : Res) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.base b) (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valEffRel_bracket_obs fallback isSecretTag extObs resObs valRel r
-    (fun _ => false) (fun _ h => by cases h) (τArg := .base b) (τHandle := .base b) rfl rfl id id
-
-theorem valEffRel_bracket_secret_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : sig.Sem b → sig.Sem b → Prop)
-    (tag : Tag) (r : Res) (hSecret : ¬ resObs r) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.box tag (.base b)) (.arr (.arr (.base b) (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valEffRel_bracket_secret fallback isSecretTag extObs resObs valRel r hSecret
-    (.box tag (.base b)) (τHandle := .base b) rfl id id
-
-theorem valEffRel_par_eq_base {sig : PrimSig} {Ext Res : Type} {b : sig.Base}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) :
-    Rel (valEffVarRel (Val := sig.Sem b) fallback (ValEffRel extObs resObs Eq))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr (.base b) (.arr (.base b) (.base b))) (.tvar "Eff"))))
-      ValEff.par ValEff.par :=
-  valEffRel_par_eq fallback isSecretTag extObs resObs
-    (fun _ => false) (fun _ h => by cases h) (τVal := .base b) rfl rfl id id
-
-theorem valEffRel_pure_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (hRefl : ∀ v, valRel v v) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr .int (.tvar "Eff")) ValEff.pure ValEff.pure :=
-  valEffRel_pure fallback isSecretTag extObs resObs valRel hRefl
-    (fun _ => false) (fun _ h => by cases h) (τArg := .int) rfl id
-
-theorem valEffRel_fail_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (hRefl : ∀ v, valRel v v) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr .int (.tvar "Eff")) ValEff.fail ValEff.fail :=
-  valEffRel_fail fallback isSecretTag extObs resObs valRel hRefl
-    (fun _ => false) (fun _ h => by cases h) (τArg := .int) rfl id
-
-theorem valEffRel_perform_obs_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (hRefl : ∀ v, valRel v v) (name : Ext) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr .int (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valEffRel_perform_obs fallback isSecretTag extObs resObs valRel hRefl name
-    (fun _ => false) (fun _ h => by cases h) (τArg := .int) rfl id
-
-theorem valEffRel_perform_secret_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (hRefl : ∀ v, valRel v v) (tag : Tag) (name : Ext) (hSecret : ¬ extObs name) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.box tag .int) (.tvar "Eff")) (ValEff.perform name) (ValEff.perform name) :=
-  valEffRel_perform_secret fallback isSecretTag extObs resObs valRel hRefl name hSecret
-    (.box tag .int) id
-
-theorem valEffRel_bind_eq_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs Eq))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      ValEff.bind ValEff.bind :=
-  valEffRel_bind_eq fallback isSecretTag extObs resObs (τVal := .int) rfl id
-
-theorem valEffRel_bracket_obs_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (r : Res) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr .int (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valEffRel_bracket_obs fallback isSecretTag extObs resObs valRel r
-    (fun _ => false) (fun _ h => by cases h) (τArg := .int) (τHandle := .int) rfl rfl id id
-
-theorem valEffRel_bracket_secret_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) (valRel : Int → Int → Prop)
-    (tag : Tag) (r : Res) (hSecret : ¬ resObs r) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs valRel))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.box tag .int) (.arr (.arr .int (.tvar "Eff")) (.tvar "Eff")))
-      (ValEff.bracket r) (ValEff.bracket r) :=
-  valEffRel_bracket_secret fallback isSecretTag extObs resObs valRel r hSecret
-    (.box tag .int) (τHandle := .int) rfl id id
-
-theorem valEffRel_par_eq_int {sig : PrimSig} {Ext Res : Type}
-    (fallback : String → Type) (isSecretTag : Tag → Prop)
-    (extObs : Ext → Prop) (resObs : Res → Prop) :
-    Rel (sig := sig) (valEffVarRel (Val := Int) fallback (ValEffRel extObs resObs Eq))
-      (NegBoxRelSet isSecretTag)
-      (.arr (.tvar "Eff") (.arr (.tvar "Eff") (.arr (.arr .int (.arr .int .int)) (.tvar "Eff"))))
-      ValEff.par ValEff.par :=
-  valEffRel_par_eq fallback isSecretTag extObs resObs
-    (fun _ => false) (fun _ h => by cases h) (τVal := .int) rfl rfl id id
 
 /-! ## 5. Computable Scripted Runner (`runScriptedValEff`) + Soundness & Observable Agreement -/
 

@@ -769,7 +769,7 @@ export type Bad =
       "E_NESTED_OPTIONAL",
     );
 
-    // 6b. Dead/unreachable callRequires in finite FSM stays PROVED [P] (NOT VACUOUS [E])
+    // 6b. Dead/unreachable callRequires in finite FSM stays PROVED [P] (NOT VACUOUS [S])
     const deadFsm = checkSources({
       "fsm_dead.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -1712,7 +1712,7 @@ export const isTerminal: Refined<(s: State) => boolean, typeof isTerminalEns> = 
   }
 };
 
-// 2. Discriminated union switch with block-scoped const & linear arithmetic -> PROVED [P] via Verify.Arith
+// 2. Discriminated union switch with block-scoped const & linear arithmetic -> PROVED [P] via Verify.Frame
 const addOneOrZeroEns = (r: Result, res: bigint): boolean =>
   r.kind === "ok" ? res === r.value + 1n : res === 0n;
 
@@ -1808,7 +1808,7 @@ export function labelOrder(o: OrderRec): string {
   }
 }
 
-// 6. Plain string switch with stacked labels & required default: -> PROVED [P] via Verify.Arith
+// 6. Plain string switch with stacked labels & required default: -> PROVED [P] via Verify.Frame
 const classifyRoleEns = (role: string, level: bigint): boolean =>
   role === "admin" || role === "owner"
     ? level === 2n

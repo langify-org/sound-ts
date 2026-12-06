@@ -1,10 +1,9 @@
 import Residual.Kernel.Boundary
-import Toolkit.Grade
 
 /-!
   Toolkit/Obligation.lean
   =======================
-  Language-agnostic function application over `SemEnv`, cast-free `appendEnv`/`splitEnv`,
+  Language-agnostic function application over `SemEnv`, cast-free `appendEnv`,
   `Term.rename`/`weakenRight`, `PathFrame`/`evalPath`, `ScopedObl`, `EvalHolds`, and
   vacuity-guarded finite-domain enumeration & discharge (`RTy.enumFinite?`, `checkFiniteDomain`).
 -/
@@ -40,31 +39,13 @@ theorem evalAppEnv_curryEnv {sig : PrimSig} {ρ : String → Type} :
   | _ :: _, _, f, (x, γ) => evalAppEnv_curryEnv (fun γ' => f (x, γ')) γ
 
 
-/-! ## 2. Cast-Free `SemEnv` Append/Split, Term Weakening, `PathFrame` & `ContractObl` -/
+/-! ## 2. Cast-Free `SemEnv` Append, Term Weakening, `PathFrame` & `ContractObl` -/
 
 /-- Cast-free concatenation of two semantic environments. -/
 def appendEnv {sig : PrimSig} {ρ : String → Type} :
     ∀ {Γ₁ Γ₂ : List (RTy sig)}, SemEnv ρ Γ₁ → SemEnv ρ Γ₂ → SemEnv ρ (Γ₁ ++ Γ₂)
   | [],     _, (),      γ₂ => γ₂
   | _ :: _, _, (v, γ₁), γ₂ => (v, appendEnv γ₁ γ₂)
-
-/-- Cast-free splitting of a concatenated semantic environment. -/
-def splitEnv {sig : PrimSig} {ρ : String → Type} :
-    ∀ {Γ₁ Γ₂ : List (RTy sig)}, SemEnv ρ (Γ₁ ++ Γ₂) → SemEnv ρ Γ₁ × SemEnv ρ Γ₂
-  | [],     _, γ      => ((), γ)
-  | _ :: _, _, (v, γ) => let p := splitEnv γ; ((v, p.1), p.2)
-
-theorem splitEnv_appendEnv {sig : PrimSig} {ρ : String → Type} :
-    ∀ {Γ₁ Γ₂ : List (RTy sig)} (γ₁ : SemEnv ρ Γ₁) (γ₂ : SemEnv ρ Γ₂),
-      splitEnv (appendEnv γ₁ γ₂) = (γ₁, γ₂)
-  | [],     _, (),      _  => rfl
-  | _ :: _, _, (_, γ₁), γ₂ => by simp [appendEnv, splitEnv, splitEnv_appendEnv γ₁ γ₂]
-
-theorem appendEnv_splitEnv {sig : PrimSig} {ρ : String → Type} :
-    ∀ {Γ₁ Γ₂ : List (RTy sig)} (γ : SemEnv ρ (Γ₁ ++ Γ₂)),
-      appendEnv (splitEnv γ).1 (splitEnv γ).2 = γ
-  | [],     _, _      => rfl
-  | _ :: _, _, (_, γ) => by simp [splitEnv, appendEnv, appendEnv_splitEnv γ]
 
 /-- Lift a variable renaming under one additional binder. -/
 def liftRen {sig : PrimSig} {Γ Δ : List (RTy sig)} {σ : RTy sig}
@@ -315,19 +296,6 @@ structure ScopedObl (sig : PrimSig) (pol : BoundaryPolicy) (depΓ : List (RTy si
   gateΓ  : List (RTy sig)
   path   : PathFrame sig pol m (paramΓ ++ depΓ) gateΓ
   check  : Term sig pol m gateΓ .bool
-
-/-- Validity of `obl` at a concrete linked dependency environment `depEnv : SemEnv ρ depΓ`,
-    quantifying only over the function parameters `paramEnv : SemEnv ρ obl.paramΓ`. -/
-def ScopedObl.holdsAt {sig : PrimSig} {pol : BoundaryPolicy} {depΓ : List (RTy sig)}
-    (ρ : String → Type) (obl : ScopedObl sig pol depΓ) (depEnv : SemEnv ρ depΓ) : Prop :=
-  ∀ (paramEnv : SemEnv ρ obl.paramΓ) (δ : SemEnv ρ obl.gateΓ),
-    evalPath (ρ := ρ) obl.path (appendEnv paramEnv depEnv) = some δ →
-    denote (ρ := ρ) obl.check δ = true
-
-/-- Modular Assume–Guarantee validity of `obl` over all dependency environments satisfying `P_dep`. -/
-def ScopedObl.holdsUnder {sig : PrimSig} {pol : BoundaryPolicy} {depΓ : List (RTy sig)}
-    (ρ : String → Type) (P_dep : SemEnv ρ depΓ → Prop) (obl : ScopedObl sig pol depΓ) : Prop :=
-  ∀ (depEnv : SemEnv ρ depΓ), P_dep depEnv → obl.holdsAt ρ depEnv
 
 
 /-! ### Finite-Domain Enumeration & Vacuity-Guarded Exhaustive `[P]` Discharge -/

@@ -815,11 +815,7 @@ def mergeSynthBranches {pol : BoundaryPolicy} {m : Mod} {Γ₁ Γ₂ impTys : Li
   if hEq : τ₁.erased = τ₂.erased then
     let r₂' : RefOf pol τ₁.erased := hEq ▸ τ₂.ref
     let t₂' : Term tsPrimSig pol m Γ₂ τ₁.erased.toRTy := hEq ▸ rt₂.term
-    let refJoin : RefOf pol τ₁.erased :=
-      if r₂'.coversRefs τ₁.ref then τ₁.ref
-      else if τ₁.ref.coversRefs r₂' then r₂'
-      else (RefDataTy.plain τ₁.erased).ref
-    pure ⟨⟨τ₁.erased, refJoin⟩, rt₁.term, t₂', rt₁.obls ++ rt₂.obls⟩
+    pure ⟨⟨τ₁.erased, τ₁.ref.join r₂'⟩, rt₁.term, t₂', rt₁.obls ++ rt₂.obls⟩
   else
     elabFail fp "E_ITE_NEEDS_TYPE"
       s!"Ternary expression arms have incompatible types '{τ₁.erased.pretty}' and '{τ₂.erased.pretty}' and require an expected type." sp
@@ -877,12 +873,9 @@ def finishAndBranchSynth {brands : List BrandMeta} {m : Mod}
 
 /-! ## Pure Callback Parameter Scope Insertion -/
 
-def memInsertAt {a τ : RTy tsPrimSig} :
-    ∀ (pre : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
-      Mem (sig := tsPrimSig) τ (pre ++ Γ) → Mem (sig := tsPrimSig) τ (pre ++ a :: Γ)
-  | [],      _, x        => .there x
-  | _ :: _,  _, .here    => .here
-  | _ :: ps, _, .there x => .there (memInsertAt ps x)
+abbrev memInsertAt {a τ : RTy tsPrimSig} (pre : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)} :
+    Mem (sig := tsPrimSig) τ (pre ++ Γ) → Mem (sig := tsPrimSig) τ (pre ++ a :: Γ) :=
+  memInsertList pre [a]
 
 def Ctx.insertAt {pol : BoundaryPolicy} :
     ∀ (loc : List (RTy tsPrimSig)) (_name : String) (entry : CtxEntry pol) {rest : List (RTy tsPrimSig)},

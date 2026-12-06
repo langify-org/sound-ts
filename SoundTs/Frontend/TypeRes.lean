@@ -329,9 +329,6 @@ def checkDataImport (fp : String) (hasDataImport : Bool) (sp : Span) : ElabM Uni
       "Type helper 'Data<T>' requires 'import type { Data } from \"sound-ts\"'." sp
   else pure ()
 
-def hasStrLitField (fs : List (String × RawType)) : Bool :=
-  fs.any fun (_, t) => match unwrapRawData t with | .strLit _ => true | _ => false
-
 def listToRefFields {pol : BoundaryPolicy} :
     List (String × RefDataTy pol) → Σ fs : List (String × Bool × BaseTy), RefFields pol fs
   | [] => ⟨[], .nil⟩
@@ -715,9 +712,6 @@ mutual
   termination_by ms => sizeOf ms
 end
 
-def dedupList (xs : List String) : List String :=
-  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
-
 mutual
   /-- Unified `RawShape` resolver (data Shapes only; strictly rejects `Shape.cap`/`Shape.res`/`Shape.capRecord`):
       - `.eraseRefined` (Pass 1 `shapeDecl` / `Brand` / `Opaque`): erases `Shape.refined` while tracking `hasRefined` / `topRefined`.
@@ -774,7 +768,7 @@ mutual
         if rawShapes.length < 2 then
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.enumUnion requires at least 2 enum or literal Shapes." sp
         let allLits ← resolveRawShapeEnumUnion fp tagScope shapeScope capShapeScope allShapeNames mode sp rawShapes
-        let deduped := sortStrings (dedupList allLits)
+        let deduped := sortStrings (dedupKeepFirst allLits)
         if deduped.isEmpty then
           elabFail fp "E_UNSUPPORTED_UNION" "Shape.enumUnion produced an empty literal set." sp
         pure { ty := RefDataTy.plain (.plain (.strEnum deduped)) }
@@ -978,15 +972,11 @@ end
 
 /-! ## 4. Parameter & Refinement Metadata Utilities -/
 
-def RefParams.coversRefs {pol : BoundaryPolicy} :
-    ∀ {ds : List DataTy}, RefParams pol ds → RefParams pol ds → Bool
-  | [], .nil, .nil => true
-  | _ :: _, .cons h₁ tl₁, .cons h₂ tl₂ => h₁.coversRefs h₂ && tl₁.coversRefs tl₂
-
-def RefParams.append {pol : BoundaryPolicy} :
-    ∀ {ds₁ ds₂ : List DataTy}, RefParams pol ds₁ → RefParams pol ds₂ → RefParams pol (ds₁ ++ ds₂)
-  | [], _, .nil, ys => ys
-  | _ :: _, _, .cons h tl, ys => .cons h (tl.append ys)
+def checkRefDataEquiv {pol : BoundaryPolicy} (fp : String) (sp : Span)
+    (expected actual : RefDataTy pol) (refMsg typeMsg : String) : ElabM Unit :=
+  if expected.equiv actual then pure ()
+  else if expected.erased = actual.erased then elabFail fp "E_TYPE_MISMATCH" refMsg sp
+  else elabFail fp "E_TYPE_MISMATCH" typeMsg sp
 
 def refListToRefParams {pol : BoundaryPolicy} :
     (ps : List (String × RefDataTy pol)) → RefParams pol (ps.map (fun p => p.2.erased))
@@ -1046,14 +1036,9 @@ def resolveRefParams {brands : List BrandMeta} (env : ElabEnv brands)
             let lhsRef ← resolveRawType env.fp tctx sp rawTy
             if let some rawRhs := p.rhsTy? then
               let rhsRef ← resolveRawType env.fp tctx sp rawRhs
-              if hEq : rhsRef.erased = lhsRef.erased then
-                let rhsOnLhs : RefOf (projectPol brands) lhsRef.erased := hEq ▸ rhsRef.ref
-                if !(lhsRef.ref.coversRefs rhsOnLhs && rhsOnLhs.coversRefs lhsRef.ref) then
-                  elabFail env.fp "E_TYPE_MISMATCH"
-                    s!"Arrow parameter '{p.name}' refinement annotation does not match function type." sp
-              else
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"Arrow parameter '{p.name}' type '{rhsRef.erased.pretty}' does not match expected '{lhsRef.erased.pretty}'." sp
+              checkRefDataEquiv env.fp sp lhsRef rhsRef
+                s!"Arrow parameter '{p.name}' refinement annotation does not match function type."
+                s!"Arrow parameter '{p.name}' type '{rhsRef.erased.pretty}' does not match expected '{lhsRef.erased.pretty}'."
             pure lhsRef
         | _, _, _ => elabFail env.fp "E_SYNTAX" s!"Invalid parameter specification for '{p.name}'." sp
       pure ((p.name, τ) :: (← resolveRefParams env isBoundary sp rest))

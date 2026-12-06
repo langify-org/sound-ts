@@ -39,31 +39,17 @@ pnpm run build
 
 ## 2. Running Tests, Formal Audits & Checks
 
-Prefix commands with `nix develop --command` if you are outside an active Nix shell.
+Prefix commands with `nix develop --command` outside an active Nix shell. (See [README.md](README.md#quick-start) for day-to-day CLI, `--baseline`, and `--lock-spec` usage.)
 
 ```bash
-# Full verification (Lean formal model + kernel + audit + TS builds + 4/4 typecheck + all tests)
+# Full verification (Lean formal model + kernel + audit + TS builds + typecheck + all test suites)
 pnpm run test
 
-# Formal core, full kernel binary, and machine-checked audit (`scripts/audit_model.lean`)
-# Checks .olean layer boundaries, computability, and zero sorryAx/Lean.ofReduceBool/custom axioms
+# Formal core, kernel binary, and machine-checked audit (`scripts/audit_model.lean`)
 pnpm run test:formal
 
-# Single-ESM dist/ builds, 4/4 tsc --noEmit typechecks, and full Node test suite
+# Single-ESM dist/ builds, workspace tsc --noEmit typechecks, and full Node test suite
 pnpm run test:ts
-
-# Self-verify @sound-ts/cli and examples/order-flow with outer-import boundary enforcement
-node packages/cli/dist/cli.js check packages/cli/src --check-outer-imports
-node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports
-node examples/order-flow/demo.ts
-
-# Record and enforce a CI per-claim grade baseline (blocks [P] -> [T]/[E] regressions)
-node packages/cli/dist/cli.js check examples/order-flow --write-baseline .sound-ts-baseline.json
-node packages/cli/dist/cli.js check examples/order-flow --baseline .sound-ts-baseline.json
-
-# Record and enforce a CI SpecLock fiber gate (re-review needed: no on body refactors; E_FIBER_DRIFT on spec weakening)
-node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports --write-lock .sound-ts-spec.lock.json
-node packages/cli/dist/cli.js check examples/order-flow --check-outer-imports --lock-spec .sound-ts-spec.lock.json
 
 # Deep Lean ≡ V8 differential fuzzing (pure & effect programs)
 SOUND_TS_FUZZ_PURE=200 SOUND_TS_FUZZ_EFF=100 node --test tests/fuzz-differential.test.ts

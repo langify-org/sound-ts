@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import ts from "typescript";
+import { compareLex } from "./ledger-utils.ts";
 
 export interface TsSpan {
   readonly line: number;
@@ -160,7 +161,7 @@ export function snapshotFiles(
 ): TsProjectSnapshot {
   const entries = absFiles
     .map((absFile) => ({ absFile, relPath: toPosixPath(path.relative(rootDir, absFile)) }))
-    .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+    .sort((a, b) => compareLex(a.relPath, b.relPath));
   return {
     files: entries.map(({ absFile, relPath }) =>
       snapshotSource(relPath, fs.readFileSync(absFile, "utf8")),

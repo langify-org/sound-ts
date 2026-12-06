@@ -77,6 +77,9 @@ def sortStrings : List String → List String
   | [] => []
   | s :: rest => insertString s (sortStrings rest)
 
+def dedupKeepFirst {α : Type} [BEq α] (xs : List α) : List α :=
+  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
+
 /-! ## 2. First-Order Data Types & Top-Level Signatures -/
 
 inductive BaseTy where

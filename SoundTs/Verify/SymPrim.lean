@@ -13,9 +13,8 @@ import SoundTs.Model.Cert
      and topologically-guarded `resolveSymPredEnv` / `resolveSymCalleeDepEnv`.
   3. Structural `RefParams` / `RefOf` / `RefBaseTy` / `RefFields` / `RefVariants` symbolic
      assumption encoder factored via Kripke conjunction `symAndThen`.
-  4. **Selective Symbolic Contract Cut** (`cutSymFn`, `abstractExports`, `buildSelectiveSymTableStep`,
-     `buildSelectiveSymTablePrefix`) cutting ONLY certified `[P]` upstream exports.
-  (Composed into `Verify/Frame.lean`'s `runFrameProject`, `frameTool`, and `verifiedPipelineTool`.)
+  (Composed into `Verify/Frame.lean`'s selective contract cut, `runFrameProject`, `frameTool`,
+   and `verifiedPipelineTool`.)
 
   Strictly total, computable, machine-checked, and standard-kernel-only.
 -/
@@ -515,26 +514,6 @@ def resolveSymCalleeDepEnv {p : LinkedProject} (tbl : ProjectSymTable p) (i : Fi
 
 /-! ## 3. Full Structural `RefParams` / `RefOf` / `RefBaseTy` Symbolic Assumption Encoder -/
 
-private theorem guardConstraints_of_guard_stable {n : Nat} {env : SymValEnv} {p : SymBool}
-    {cs : List SymBool} (hp : StableTrue n env p) :
-    ∀ g ∈ guardConstraints p cs, StableTrue n env g := by
-  dsimp [guardConstraints]
-  split
-  · intro _ h; cases h
-  · intro g hg env' hAg
-    rcases List.mem_map.mp hg with ⟨x, _, rfl⟩
-    simp [SymBool.eval_mkOr, hp env' hAg]
-
-private theorem guardConstraints_of_all_stable {n : Nat} {env : SymValEnv} {p : SymBool}
-    {cs : List SymBool} (hcs : ∀ g ∈ cs, StableTrue n env g) :
-    ∀ g ∈ guardConstraints p cs, StableTrue n env g := by
-  dsimp [guardConstraints]
-  split
-  · intro _ h; cases h
-  · intro g hg env' hAg
-    rcases List.mem_map.mp hg with ⟨x, hx, rfl⟩
-    simp [SymBool.eval_mkOr, hcs x hx env' hAg]
-
 /-- Symbolic evaluation of a single owner-pinned `PredRef`. -/
 def symValidPredRef {p : LinkedProject} (tbl : ProjectSymTable p) (selfIdx : Fin p.numMods)
     {carrier : RTy tsPrimSig} (pr : PredRef p.pol carrier)
@@ -753,9 +732,9 @@ private theorem symValidSum_sound {tblN : Nat} {env0 : SymValEnv} {a b : RTy tsP
               refine ⟨Nat.le_trans hn1 hn12, env1, hAg1, ?_, fun e'' hA => ?_⟩
               · intro u hu
                 rcases List.mem_append.mp hu with hu1 | hu2
-                · exact guardConstraints_of_all_stable
+                · exact guardConstraints_of_all
                     (fun w hw => (hcs1 w hw).mono hn1r_le (AgreesBelow.refl n1r env1)) u hu1
-                · exact guardConstraints_of_guard_stable hcStab u hu2
+                · exact guardConstraints_of_guard hcStab u hu2
               · rw [SymBool.eval_mkIte, hcStab e'' hA]
                 simp only [↓reduceIte]
                 exact hgt e'' (hA.mono hn1r_le)
@@ -772,8 +751,8 @@ private theorem symValidSum_sound {tblN : Nat} {env0 : SymValEnv} {a b : RTy tsP
               refine ⟨Nat.le_trans hn1 hn12, env1, hAg1.mono hn1, ?_, fun e'' hA => ?_⟩
               · intro u hu
                 rcases List.mem_append.mp hu with hu1 | hu2
-                · exact guardConstraints_of_guard_stable hncStab u hu1
-                · exact guardConstraints_of_all_stable (fun w hw => hmax2.symm ▸ hcs2 w hw) u hu2
+                · exact guardConstraints_of_guard hncStab u hu1
+                · exact guardConstraints_of_all (fun w hw => hmax2.symm ▸ hcs2 w hw) u hu2
               · have hcFalse : c.eval e'' = false :=
                   (hc e'' ((hAg1.mono hn1).trans (hA.mono (Nat.le_trans hn1 hn12)))).trans hcv
                 rw [SymBool.eval_mkIte, hcFalse]

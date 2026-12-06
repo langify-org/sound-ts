@@ -451,14 +451,6 @@ inductive ProjectObl (p : LinkedProject) where
   | ensures (modIdx : Fin p.numMods) (mobl : ModObl p.pol (p.dag.impl modIdx).impTys)
   | call    (modIdx : Fin p.numMods) (cobl : CallObl p.pol (p.dag.impl modIdx).impTys)
 
-def ProjectObl.modIdx {p : LinkedProject} : ProjectObl p → Fin p.numMods
-  | .ensures i _ => i
-  | .call    i _ => i
-
-def ProjectObl.fnName {p : LinkedProject} : ProjectObl p → String
-  | .ensures _ m => m.fnName
-  | .call    _ c => c.fnName
-
 def ProjectObl.paramTys {p : LinkedProject} : ProjectObl p → List DataTy
   | .ensures _ m => m.paramTys
   | .call    _ c => c.paramTys
@@ -544,6 +536,23 @@ abbrev LinkedProject.resolveCalleeDepEnvEff? (p : LinkedProject) (i : Fin p.numM
     (cobl : CallObl p.pol (p.dag.impl i).impTys) :
     Option (SemEnv tsEffTypeEnv cobl.calleeImpTys) :=
   p.resolveCalleeDepEnvOf p.evalEffMod i cobl
+
+/-- Collect all unowned (`Secret`) tags appearing in an `RTy tsPrimSig`. -/
+def LinkedProject.collectSecretTags (p : LinkedProject) : RTy tsPrimSig → List Tag
+  | .int | .bool | .base _ | .tvar _ => []
+  | .pair a b | .sum a b | .arr a b  => p.collectSecretTags a ++ p.collectSecretTags b
+  | .list a                          => p.collectSecretTags a
+  | .box tag a =>
+      let rest := p.collectSecretTags a
+      if p.isOwnedTag tag then rest else tag :: rest
+
+/-- Collect all unowned (`Secret`) tags appearing in an `EffFnDecl`'s params, return, cap, and res signatures. -/
+def LinkedProject.effFnSecretTags (p : LinkedProject) {m : Mod} {impTys : List (RTy tsPrimSig)}
+    (fn : EffFnDecl p.pol m impTys) : List Tag :=
+  (fn.paramTys.flatMap fun d => p.collectSecretTags d.toRTy) ++
+  p.collectSecretTags fn.retTy.toRTy ++
+  (fn.capSpecs.flatMap fun s => p.collectSecretTags s.argTy.toRTy ++ p.collectSecretTags s.resTy.toRTy) ++
+  (fn.resSpecs.flatMap fun s => p.collectSecretTags s.argTy.toRTy ++ p.collectSecretTags s.handleTy.toRTy)
 
 
 end SoundTs

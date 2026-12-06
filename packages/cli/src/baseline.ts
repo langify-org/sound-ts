@@ -7,8 +7,8 @@
 // and newly added claims.
 
 import * as fs from "node:fs";
-import * as path from "node:path";
 import type { Diagnostic, ModuleManifest, OblVerdict, TrustStratum } from "./cli.ts";
+import { compareLex, parseLedgerObject, writeLedgerFile } from "./ledger-utils.ts";
 
 export const BASELINE_SCHEMA_VERSION = 1 as const;
 
@@ -69,10 +69,6 @@ function defaultVerdictForStratum(stratum: TrustStratum): OblVerdict {
   }
 }
 
-function compareLex(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 export function buildGradeBaseline(modules: readonly ModuleManifest[]): GradeBaseline {
   const entries: [string, TrustStratum, OblVerdict][] = [];
   for (const mod of modules) {
@@ -122,22 +118,7 @@ export function formatGradeBaseline(baseline: GradeBaseline): string {
 }
 
 export function parseGradeBaseline(rawJson: string, sourceLabel = "<baseline>"): GradeBaseline {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Invalid baseline JSON in '${sourceLabel}': ${msg}`);
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`Invalid baseline '${sourceLabel}': expected a JSON object.`);
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (obj["schemaVersion"] !== BASELINE_SCHEMA_VERSION) {
-    throw new Error(
-      `Unsupported baseline schemaVersion in '${sourceLabel}': expected ${BASELINE_SCHEMA_VERSION}, got ${String(obj["schemaVersion"])}.`,
-    );
-  }
+  const obj = parseLedgerObject(rawJson, "baseline", BASELINE_SCHEMA_VERSION, sourceLabel);
   const rawClaims = obj["claims"];
   if (typeof rawClaims !== "object" || rawClaims === null || Array.isArray(rawClaims)) {
     throw new Error(`Invalid baseline '${sourceLabel}': expected a 'claims' object.`);
@@ -189,9 +170,7 @@ export function writeGradeBaseline(
   modules: readonly ModuleManifest[],
 ): GradeBaseline {
   const baseline = buildGradeBaseline(modules);
-  const absPath = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, formatGradeBaseline(baseline), "utf8");
+  writeLedgerFile(filePath, formatGradeBaseline(baseline));
   return baseline;
 }
 

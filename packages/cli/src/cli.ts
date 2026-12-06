@@ -48,6 +48,7 @@ import {
   writeGradeBaseline,
   type GradeBaseline,
 } from "./baseline.ts";
+import { compareLex } from "./ledger-utils.ts";
 import {
   SPEC_LOCK_SCHEMA_VERSION,
   buildSpecLock,
@@ -695,7 +696,7 @@ export function snapshotProjectFromFiles(
 export function snapshotSources(files: Readonly<Record<string, string>>): TsProjectSnapshot {
   const snapshots = Object.entries(files)
     .filter(([relPath]) => relPath.endsWith(".sound.ts"))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .sort(([a], [b]) => compareLex(a, b))
     .map(([relPath, code]) => snapshotSource(relPath, code));
   return { files: snapshots };
 }
@@ -710,8 +711,7 @@ export function checkSources(
 export const CLI_COMMANDS = {
   check: {
     summary: "Typecheck and formally verify SoundTS '*.sound.ts' modules",
-    usage:
-      "sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>] [--lock-spec <path>] [--write-lock <path>]",
+    usage: CLI_USAGE_TEXT.replace(/^Usage:\s*/, "").replace(/\s*\|\s*--version$/, ""),
   },
   help: {
     summary: "Show CLI usage information",
@@ -773,16 +773,10 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   }
 
   if (positionals.length === 0) {
-    if (
-      values.json ||
-      values["dump-ir"] ||
-      values["check-outer-imports"] ||
-      values.format !== undefined ||
-      values.baseline !== undefined ||
-      values["write-baseline"] !== undefined ||
-      values["lock-spec"] !== undefined ||
-      values["write-lock"] !== undefined
-    ) {
+    const hasSubcommandFlags = Object.entries(values).some(
+      ([k, v]) => k !== "help" && k !== "version" && v !== false && v !== undefined,
+    );
+    if (hasSubcommandFlags) {
       return {
         cmd: "usageError",
         message: "Missing subcommand. Expected one of: check, help, version.",
@@ -821,29 +815,15 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     format = values.format;
   }
 
-  if (values.baseline !== undefined && values.baseline.trim() === "") {
-    return {
-      cmd: "usageError",
-      message: "Option --baseline requires a non-empty file path.",
-    };
-  }
-  if (values["write-baseline"] !== undefined && values["write-baseline"].trim() === "") {
-    return {
-      cmd: "usageError",
-      message: "Option --write-baseline requires a non-empty file path.",
-    };
-  }
-  if (values["lock-spec"] !== undefined && values["lock-spec"].trim() === "") {
-    return {
-      cmd: "usageError",
-      message: "Option --lock-spec requires a non-empty file path.",
-    };
-  }
-  if (values["write-lock"] !== undefined && values["write-lock"].trim() === "") {
-    return {
-      cmd: "usageError",
-      message: "Option --write-lock requires a non-empty file path.",
-    };
+  const pathOpts = ["baseline", "write-baseline", "lock-spec", "write-lock"] as const;
+  for (const opt of pathOpts) {
+    const val = values[opt];
+    if (val !== undefined && val.trim() === "") {
+      return {
+        cmd: "usageError",
+        message: `Option --${opt} requires a non-empty file path.`,
+      };
+    }
   }
 
   const targets = positionals.slice(1);
@@ -867,34 +847,26 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
   };
 }
 
-const RESIDUAL_SECTION_MARKER = "\n\n// Residual Checklist Γ";
+const ENV_SECTION_MARKER = "\n//   [E] External & outer-caller obligations:";
 
-function formatResidualChecklistText(rc: ResidualChecklist): string {
+function formatEnvResidualsText(rc: ResidualChecklist): string {
   const lines: string[] = [
-    "// Residual Checklist Γ (obligations & trust boundaries outside [P]):",
-    `//   defects (must be 0 in CI): ${rc.counts.defects} item(s) (${rc.counts.vacuous} proved VACUOUS [S], ${rc.counts.sparse} SPARSE [T])`,
-  ];
-  for (const d of rc.defects) {
-    const loc = d.span.line > 0 ? ` at ${d.span.line}:${d.span.col}` : "";
-    lines.push(`//     - [${d.stratum} ${d.kind}] ${d.modName}.${d.fnName}${loc}: ${d.detail}`);
-  }
-  lines.push(`//   [T] Kernel residuals (undischarged by frameTool): ${rc.counts.kernel} item(s)`);
-  for (const t of rc.kernel) {
-    const desc =
-      (t.kind === "callRequires" || t.kind === "refinement") && t.calleeMod && t.calleeName
-        ? `${t.kind} ${t.fnName} -> ${t.calleeMod}.${t.calleeName}`
-        : `${t.kind} ${t.fnName}`;
-    const loc = t.span.line > 0 ? ` at ${t.span.line}:${t.span.col}` : "";
-    lines.push(`//     - [T ${t.verdict}] ${t.modName}.${desc}${loc} (valid=${t.valid}/${t.trials})`);
-  }
-  lines.push(
     `//   [E] External & outer-caller obligations: ${rc.counts.env} total (${rc.counts.envChecked} statically checked, unproved)`,
-  );
+  ];
   for (const e of rc.env) {
     const modPart = e.modules.length > 0 ? ` (modules: ${e.modules.join(", ")})` : "";
     lines.push(`//     - [E ${e.kind}:${e.status}] ${e.name}${modPart}: ${e.detail}`);
   }
   return lines.join("\n");
+}
+
+function toCliDiagnostics(diags: readonly Diagnostic[]): CliDiagnostic[] {
+  return diags.map((d) => ({
+    filePath: d.filePath,
+    lineCol: `${d.span.line}:${d.span.col}`,
+    code: d.code,
+    message: d.message,
+  }));
 }
 
 function applyOuterImportsStatus(
@@ -920,9 +892,11 @@ function applyOuterImportsStatus(
     },
     env,
   };
-  const markerIdx = res.manifest.indexOf(RESIDUAL_SECTION_MARKER);
-  const prefix = markerIdx >= 0 ? res.manifest.slice(0, markerIdx) : res.manifest;
-  const manifest = `${prefix}\n\n${formatResidualChecklistText(residual)}`;
+  const markerIdx = res.manifest.indexOf(ENV_SECTION_MARKER);
+  const manifest =
+    markerIdx >= 0
+      ? `${res.manifest.slice(0, markerIdx)}\n${formatEnvResidualsText(residual)}`
+      : `${res.manifest}\n${formatEnvResidualsText(residual)}`;
   return { ...res, residual, manifest };
 }
 
@@ -980,18 +954,22 @@ export async function main(argv: readonly string[]): Promise<number> {
             postDiags.push(...evalRes.diagnostics);
           }
         }
+        if (req.writeLockPath !== undefined && finalRes.residual.defects.length > 0) {
+          for (const d of finalRes.residual.defects) {
+            postDiags.push({
+              filePath: finalRes.modules.find((m) => m.modName === d.modName)?.filePath ?? "",
+              code: "E_FIBER_DRIFT",
+              message: `Cannot --write-lock while residual defect [${d.stratum} ${d.kind}] remains in '${d.modName}.${d.fnName}': ${d.detail}`,
+              span: d.span.line > 0 ? d.span : { line: 1, col: 1 },
+            });
+          }
+        }
         if (postDiags.length > 0) {
           const failedReport = { ...finalRes, ok: false as const, diagnostics: postDiags };
-          const diagnostics: CliDiagnostic[] = postDiags.map((d) => ({
-            filePath: d.filePath,
-            lineCol: `${d.span.line}:${d.span.col}`,
-            code: d.code,
-            message: d.message,
-          }));
           return {
             kind: "fail",
             error: undefined,
-            diagnostics,
+            diagnostics: toCliDiagnostics(postDiags),
             jsonReport: JSON.stringify(failedReport, null, 2),
           };
         }
@@ -999,26 +977,6 @@ export async function main(argv: readonly string[]): Promise<number> {
           writeGradeBaseline(req.writeBaselinePath, finalRes.modules);
         }
         if (req.writeLockPath !== undefined) {
-          if (finalRes.residual.defects.length > 0) {
-            const defectDiags: Diagnostic[] = finalRes.residual.defects.map((d) => ({
-              filePath: finalRes.modules.find((m) => m.modName === d.modName)?.filePath ?? "",
-              code: "E_FIBER_DRIFT",
-              message: `Cannot --write-lock while residual defect [${d.stratum} ${d.kind}] remains in '${d.modName}.${d.fnName}': ${d.detail}`,
-              span: d.span.line > 0 ? d.span : { line: 1, col: 1 },
-            }));
-            const failedReport = { ...finalRes, ok: false as const, diagnostics: defectDiags };
-            return {
-              kind: "fail",
-              error: undefined,
-              diagnostics: defectDiags.map((d) => ({
-                filePath: d.filePath,
-                lineCol: `${d.span.line}:${d.span.col}`,
-                code: d.code,
-                message: d.message,
-              })),
-              jsonReport: JSON.stringify(failedReport, null, 2),
-            };
-          }
           writeSpecLock(req.writeLockPath, finalRes.spec.canonical, finalRes.residual);
         }
         return {
@@ -1027,16 +985,10 @@ export async function main(argv: readonly string[]): Promise<number> {
           jsonReport: JSON.stringify(finalRes, null, 2),
         };
       }
-      const diagnostics: CliDiagnostic[] = (res.diagnostics ?? []).map((d) => ({
-        filePath: d.filePath,
-        lineCol: `${d.span.line}:${d.span.col}`,
-        code: d.code,
-        message: d.message,
-      }));
       return {
         kind: "fail",
         error: res.error,
-        diagnostics,
+        diagnostics: toCliDiagnostics(res.diagnostics ?? []),
         jsonReport: JSON.stringify(res, null, 2),
       };
     }),

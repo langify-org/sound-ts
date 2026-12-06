@@ -507,7 +507,7 @@ export const workflow = (
     assert.equal(byFn.get("workflow")!.stratum, "[P]");
   });
 
-  it("verifies pure Refined CallObls emitted inside Eff.do via frozen Verify/Arith (both PROVED and REFUTED)", () => {
+  it("verifies pure Refined CallObls emitted inside Eff.do via Verify.Frame (both PROVED and REFUTED)", () => {
     const okRes = checkSources({
       "ok.sound.ts": `
 import { Eff, type Capability, type Refined } from "sound-ts";
@@ -1188,7 +1188,7 @@ export const run = boundary(
     assert.equal(allowedRes.ok, true, JSON.stringify(allowedRes));
   });
 
-  it("proves return-type Σ-refinement Eff<Cap, Refined<R, typeof inv>> at PROVED [P] via frozen Verify/Arith and refutes buggy return at REFUTED [P]", () => {
+  it("proves return-type Σ-refinement Eff<Cap, Refined<R, typeof inv>> at PROVED [P] via Verify.Frame and refutes buggy return at REFUTED [P]", () => {
     const okRes = checkSources({
       "eff_ret_ok.sound.ts": `
 import { Eff, Shape, boundary, type Capability, type InferShape, type Refined } from "sound-ts";

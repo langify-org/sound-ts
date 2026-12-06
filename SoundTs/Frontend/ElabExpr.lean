@@ -71,23 +71,13 @@ def checkOptionalAnn {brands : List BrandMeta} (env : ElabEnv brands)
       elabFail env.fp "E_TYPE_MISMATCH"
         s!"{label} annotation '{annRef.erased.pretty}' does not match '{actual.erased.pretty}'." sp
 
-private def memPushUnderLocal {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: a :: Γ)
-  | _, .here    => .there .here
-  | _, .there x => .there (.there x)
-
-private def memPushUnderTwo {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: c :: a :: Γ)
-  | _, .here    => .there (.there .here)
-  | _, .there x => .there (.there (.there x))
-
 private def mkQuantifierTerm {pol : BoundaryPolicy} {m : Mod}
     {Γ : List (RTy tsPrimSig)} {elemRTy : RTy tsPrimSig}
     (isSome : Bool)
     (xsTerm : Term tsPrimSig pol m Γ (.list elemRTy))
     (predInParam : Term tsPrimSig pol m (elemRTy :: Γ) .bool) :
     Term tsPrimSig pol m Γ .bool :=
-  let predInStep := predInParam.rename memPushUnderTwo
+  let predInStep := predInParam.rename (fun x => .there (.there x))
   let stepBody :=
     if isSome then Term.ite (.var .here) (.litBool true) predInStep
     else Term.ite (.var .here) predInStep (.litBool false)
@@ -174,13 +164,6 @@ private def assembleCheckedSpreadFields {brands : List BrandMeta} {m : Mod}
                   ⟨⟨bOpt, bBase⟩, ⟨bHb, bHOpt⟩⟩ := ⟨.fst curRec, []⟩
               let coerced ← coerceRefTermM fp sp octx pfNext projRt expFieldTy
               pure (.pair coerced.term tailT, coerced.obls ++ tailObs)
-
-private def memInsertCpsK {τB τA : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (τB :: τA :: Γ) →
-      Mem (sig := tsPrimSig) σ (τB :: .arr τB τB :: τA :: Γ)
-  | _, .here             => .here
-  | _, .there .here      => .there (.there .here)
-  | _, .there (.there y) => .there (.there (.there y))
 
 private def memComposeTwo {τB τA : RTy tsPrimSig} {Γ₁ Γ₂ Γ₃ : List (RTy tsPrimSig)}
     (fAcc : ∀ {σ}, Mem (sig := tsPrimSig) σ Γ₁ → Mem (sig := tsPrimSig) σ (τB :: Γ₂))
@@ -720,7 +703,7 @@ mutual
         checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.filter' return type" sp
         let sc := enterCallbackParam octx pf ctx pName itemTy
         let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
-        let predInStep := (sc.toHead predRt.term).rename memPushUnderLocal
+        let predInStep := (sc.toHead predRt.term).rename Mem.there
         let step := Term.lam (.lam (.ite predInStep (.cons (.var (.there .here)) (.var .here)) (.var .here)))
         pure ⟨⟨.plain (.list u.elemOpt u.elemBase), ⟨.list u.elemOpt u.elemRb u.elemOptRefs [], []⟩⟩,
               ⟨.foldr step .nil u.xsTerm, u.obs ++ predRt.obls⟩⟩
@@ -1713,7 +1696,7 @@ mutual
               pure ⟨expElem, bRt⟩
           | none =>
               synthStmts env sc.octx' sc.pf' sc.ctx' body sp
-    let bodyInStep := (sc.toHead bodyRt.term).rename memPushUnderLocal
+    let bodyInStep := (sc.toHead bodyRt.term).rename Mem.there
     let step := Term.lam (.lam (.cons bodyInStep (.var .here)))
     pure ⟨⟨.plain (.list outTy.erased.opt outTy.erased.base),
            ⟨.list outTy.erased.opt outTy.base outTy.optRefs [], []⟩⟩,
@@ -1778,7 +1761,7 @@ mutual
     let scAcc := enterCallbackParam scItem.octx' scItem.pf' scItem.ctx' accName accTy
     let bodyRt ← checkStmts env scAcc.octx' scAcc.pf' scAcc.ctx' accTy body sp
     let stepBody := bodyRt.term.rename fun m =>
-      memInsertCpsK (memComposeTwo scAcc.toHeadMem scItem.toHeadMem m)
+      memInsertList [_] [_] (memComposeTwo scAcc.toHeadMem scItem.toHeadMem m)
     let stepCps := Term.lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
     let reduceTerm := Term.app (.foldr stepCps (.lam (.var .here)) u.xsTerm) initRt.term
     pure ⟨accTy, ⟨reduceTerm, u.obs ++ initRt.obls ++ bodyRt.obls⟩⟩

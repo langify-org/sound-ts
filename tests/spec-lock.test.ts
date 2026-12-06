@@ -5,12 +5,9 @@
 // across all pure & `Eff` control-flow constructs.
 
 import * as assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   SPEC_LOCK_SCHEMA_VERSION,
   buildSpecLock,
@@ -20,38 +17,20 @@ import {
   parseSpecLock,
   type KernelCheckResult,
 } from "@sound-ts/cli";
+import {
+  REPO_ROOT,
+  makeTempDir,
+  runCliSubprocess,
+  withTempProject as withTempDirProject,
+} from "./helpers.ts";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CLI_DIST = path.join(REPO_ROOT, "packages/cli/dist/cli.js");
 const ORDER_FLOW_DIR = path.join(REPO_ROOT, "examples/order-flow");
 
 function withTempProject(
   files: Readonly<Record<string, string>>,
   fn: (dir: string) => void,
 ): void {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sound-ts-speclock-"));
-  try {
-    for (const [rel, content] of Object.entries(files)) {
-      const full = path.join(dir, rel);
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, content, "utf8");
-    }
-    fn(dir);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-function runCliSubprocess(args: readonly string[]): {
-  readonly status: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-} {
-  const res = spawnSync(process.execPath, [CLI_DIST, ...args], {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  withTempDirProject("sound-ts-speclock-", files, fn);
 }
 
 const BASE_MONEY_TS = `
@@ -569,7 +548,7 @@ export const bad: Refined<(x: bigint) => bigint, typeof ens, typeof badReq> = (x
   });
 
   it("4. examples/order-flow passes --write-lock + --lock-spec --check-outer-imports with re-review needed: no", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sound-ts-orderflow-lock-"));
+    const tmpDir = makeTempDir("sound-ts-orderflow-lock-");
     try {
       const lockPath = path.join(tmpDir, "order-flow.lock.json");
       const w = runCliSubprocess([

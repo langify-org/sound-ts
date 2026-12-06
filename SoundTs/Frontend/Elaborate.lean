@@ -362,56 +362,68 @@ private def resolveEnsPred {brands : List BrandMeta} {impTys Γ_mod : List (RTy 
   pure ((hCtx ▸ raw).rename (memMoveToHead (sig.params.map DataTy.toRTy)))
 
 mutual
-  private def collectRawTypePreds : (t : RawType) → List String
+  private def collectRawTypeRefs (predsOnly : Bool) : (t : RawType) → List String
+    | .ref name               => if predsOnly then [] else [name]
+    | .inferShape shapeName   => if predsOnly then [] else [shapeName]
     | .refined base ens? req? =>
-        collectRawTypePreds base ++ ens?.toList ++ req?.toList
-    | .data inner => collectRawTypePreds inner
-    | .list elem _ => collectRawTypePreds elem
-    | .record fs => collectRawTypeFieldsPreds fs
-    | .union ms => collectRawTypeListPreds ms
-    | .fnType ps ret => collectRawTypeFieldsPreds ps ++ collectRawTypePreds ret
-    | .eff c r => collectRawTypePreds c ++ collectRawTypePreds r
-    | .capability n a r => collectRawTypePreds n ++ collectRawTypePreds a ++ collectRawTypePreds r
-    | .resource n a h => collectRawTypePreds n ++ collectRawTypePreds a ++ collectRawTypePreds h
-    | _ => []
+        collectRawTypeRefs predsOnly base ++ ens?.toList ++ req?.toList
+    | .data inner             => collectRawTypeRefs predsOnly inner
+    | .list elem _            => collectRawTypeRefs predsOnly elem
+    | .record fs              => collectRawTypeFieldsRefs predsOnly fs
+    | .union ms               => collectRawTypeListRefs predsOnly ms
+    | .fnType ps ret          => collectRawTypeFieldsRefs predsOnly ps ++ collectRawTypeRefs predsOnly ret
+    | .eff c r                => collectRawTypeRefs predsOnly c ++ collectRawTypeRefs predsOnly r
+    | .capability n a r       =>
+        collectRawTypeRefs predsOnly n ++ collectRawTypeRefs predsOnly a ++ collectRawTypeRefs predsOnly r
+    | .resource n a h         =>
+        collectRawTypeRefs predsOnly n ++ collectRawTypeRefs predsOnly a ++ collectRawTypeRefs predsOnly h
+    | _                       => []
   termination_by t => sizeOf t
 
-  private def collectRawTypeFieldsPreds : (fs : List (String × RawType)) → List String
+  private def collectRawTypeFieldsRefs (predsOnly : Bool) : (fs : List (String × RawType)) → List String
     | [] => []
-    | (_, t) :: rest => collectRawTypePreds t ++ collectRawTypeFieldsPreds rest
+    | (_, t) :: rest => collectRawTypeRefs predsOnly t ++ collectRawTypeFieldsRefs predsOnly rest
   termination_by fs => sizeOf fs
 
-  private def collectRawTypeListPreds : (ms : List RawType) → List String
+  private def collectRawTypeListRefs (predsOnly : Bool) : (ms : List RawType) → List String
     | [] => []
-    | t :: rest => collectRawTypePreds t ++ collectRawTypeListPreds rest
+    | t :: rest => collectRawTypeRefs predsOnly t ++ collectRawTypeListRefs predsOnly rest
   termination_by ms => sizeOf ms
 end
 
+private def collectRawTypePreds : RawType → List String := collectRawTypeRefs true
+private def collectRawTypeIdents : RawType → List String := collectRawTypeRefs false
+
 mutual
-  private def collectRawShapePreds : (s : RawShape) → List String
-    | .enumUnion ss => collectRawShapeListPreds ss
-    | .flags inner => collectRawShapePreds inner
-    | .opt inner => collectRawShapePreds inner
-    | .list elem => collectRawShapePreds elem
-    | .record fs => collectRawShapeFieldsPreds fs
-    | .union _ vs => collectRawShapeFieldsPreds vs
-    | .refined inner pred => pred :: collectRawShapePreds inner
-    | .cap _ resShape => collectRawShapePreds resShape
-    | .res _ handleShape => collectRawShapePreds handleShape
-    | .capRecord fs => collectRawShapeFieldsPreds fs
-    | _ => []
+  private def collectRawShapeRefs (predsOnly : Bool) : (s : RawShape) → List String
+    | .ref name           => if predsOnly then [] else [name]
+    | .secret secretName  => if predsOnly then [] else [secretName]
+    | .enumUnion ss       => collectRawShapeListRefs predsOnly ss
+    | .flags inner        => collectRawShapeRefs predsOnly inner
+    | .opt inner          => collectRawShapeRefs predsOnly inner
+    | .list elem          => collectRawShapeRefs predsOnly elem
+    | .record fs          => collectRawShapeFieldsRefs predsOnly fs
+    | .union _ vs         => collectRawShapeFieldsRefs predsOnly vs
+    | .refined inner pred => pred :: collectRawShapeRefs predsOnly inner
+    | .cap _ resShape     => collectRawShapeRefs predsOnly resShape
+    | .res _ handleShape  => collectRawShapeRefs predsOnly handleShape
+    | .capRecord fs       => collectRawShapeFieldsRefs predsOnly fs
+    | _                   => []
   termination_by s => sizeOf s
 
-  private def collectRawShapeListPreds : (ss : List RawShape) → List String
+  private def collectRawShapeListRefs (predsOnly : Bool) : (ss : List RawShape) → List String
     | [] => []
-    | s :: rest => collectRawShapePreds s ++ collectRawShapeListPreds rest
+    | s :: rest => collectRawShapeRefs predsOnly s ++ collectRawShapeListRefs predsOnly rest
   termination_by ss => sizeOf ss
 
-  private def collectRawShapeFieldsPreds : (fs : List (String × RawShape)) → List String
+  private def collectRawShapeFieldsRefs (predsOnly : Bool) : (fs : List (String × RawShape)) → List String
     | [] => []
-    | (_, s) :: rest => collectRawShapePreds s ++ collectRawShapeFieldsPreds rest
+    | (_, s) :: rest => collectRawShapeRefs predsOnly s ++ collectRawShapeFieldsRefs predsOnly rest
   termination_by fs => sizeOf fs
 end
+
+private def collectRawShapePreds : RawShape → List String := collectRawShapeRefs true
+private def collectRawShapeIdents : RawShape → List String := collectRawShapeRefs false
 
 private def collectReferencedPreds (decls : List RawDecl) : List String :=
   decls.flatMap fun
@@ -510,50 +522,15 @@ private def markUsedBrands (tagScope : List (String × TagInfo))
       | none    => false
     if (hitRet || wrapsFn bName) && !acc.contains bName then bName :: acc else acc) used
 
-private def dedupSymPairs (xs : List (String × String)) : List (String × String) :=
-  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
-
-mutual
-  private def refBasePredSyms {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → List (String × String)
-    | _, .str refs            => refs.map fun pr => (pr.predMod, pr.predName)
-    | _, .big refs            => refs.map fun pr => (pr.predMod, pr.predName)
-    | _, .bool refs           => refs.map fun pr => (pr.predMod, pr.predName)
-    | _, .strEnum _ refs      => refs.map fun pr => (pr.predMod, pr.predName)
-    | _, .list _ eb eo refs   =>
-        (refs.map fun pr => (pr.predMod, pr.predName)) ++
-        (eo.map fun pr => (pr.predMod, pr.predName)) ++
-        refBasePredSyms eb
-    | _, .record fs refs      =>
-        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refFieldsPredSyms fs
-    | _, .union _ vs refs     =>
-        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refVariantsPredSyms vs
-    | _, .brand _ inner refs  =>
-        (refs.map fun pr => (pr.predMod, pr.predName)) ++ refBasePredSyms inner
-
-  private def refFieldsPredSyms {pol : BoundaryPolicy} :
-      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → List (String × String)
-    | _, .nil => []
-    | _, .cons _ _ hb hOpt tl =>
-        (hOpt.map fun pr => (pr.predMod, pr.predName)) ++
-        refBasePredSyms hb ++
-        refFieldsPredSyms tl
-
-  private def refVariantsPredSyms {pol : BoundaryPolicy} :
-      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → List (String × String)
-    | _, .nil => []
-    | _, .cons _ fs tl => refFieldsPredSyms fs ++ refVariantsPredSyms tl
-end
-
 private def refOfPredSyms {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : List (String × String) :=
-  (r.optRefs.map fun pr => (pr.predMod, pr.predName)) ++ refBasePredSyms r.base
+  r.collectPreds fun pr => [(pr.predMod, pr.predName)]
 
 private def refDataPredSyms {pol : BoundaryPolicy} (τ : RefDataTy pol) : List (String × String) :=
   refOfPredSyms τ.ref
 
-private def refParamsPredSyms {pol : BoundaryPolicy} :
-    ∀ {ds : List DataTy}, RefParams pol ds → List (String × String)
-  | _, .nil => []
-  | _, .cons h tl => refOfPredSyms h ++ refParamsPredSyms tl
+private def refParamsPredSyms {pol : BoundaryPolicy} {ds : List DataTy} (r : RefParams pol ds) :
+    List (String × String) :=
+  r.collectPreds fun pr => [(pr.predMod, pr.predName)]
 
 private def capTypePredSyms {pol : BoundaryPolicy} (c : ResolvedCapType pol) : List (String × String) :=
   c.fold [] (· ++ ·) (fun _ a r => refDataPredSyms a ++ refDataPredSyms r)
@@ -562,65 +539,9 @@ private def capTypePredSyms {pol : BoundaryPolicy} (c : ResolvedCapType pol) : L
 private def capShapePredSyms {pol : BoundaryPolicy} (c : ResolvedCapShape pol) : List (String × String) :=
   c.fold [] (· ++ ·) (fun _ _ r => refDataPredSyms r) (fun _ _ h => refDataPredSyms h)
 
-mutual
-  private def collectRawTypeIdents : (t : RawType) → List String
-    | .ref name               => [name]
-    | .inferShape shapeName   => [shapeName]
-    | .refined base ens? req? =>
-        collectRawTypeIdents base ++ ens?.toList ++ req?.toList
-    | .data inner             => collectRawTypeIdents inner
-    | .list elem _            => collectRawTypeIdents elem
-    | .record fs              => collectRawTypeFieldsIdents fs
-    | .union ms               => collectRawTypeListIdents ms
-    | .fnType ps ret          => collectRawTypeFieldsIdents ps ++ collectRawTypeIdents ret
-    | .eff c r                => collectRawTypeIdents c ++ collectRawTypeIdents r
-    | .capability n a r       => collectRawTypeIdents n ++ collectRawTypeIdents a ++ collectRawTypeIdents r
-    | .resource n a h         => collectRawTypeIdents n ++ collectRawTypeIdents a ++ collectRawTypeIdents h
-    | _                       => []
-  termination_by t => sizeOf t
-
-  private def collectRawTypeFieldsIdents : (fs : List (String × RawType)) → List String
-    | [] => []
-    | (_, t) :: rest => collectRawTypeIdents t ++ collectRawTypeFieldsIdents rest
-  termination_by fs => sizeOf fs
-
-  private def collectRawTypeListIdents : (ms : List RawType) → List String
-    | [] => []
-    | t :: rest => collectRawTypeIdents t ++ collectRawTypeListIdents rest
-  termination_by ms => sizeOf ms
-end
-
 private def collectOptRawTypeIdents : Option RawType → List String
   | some t => collectRawTypeIdents t
   | none   => []
-
-mutual
-  private def collectRawShapeIdents : (s : RawShape) → List String
-    | .ref name             => [name]
-    | .secret secretName    => [secretName]
-    | .enumUnion ss         => collectRawShapeListIdents ss
-    | .flags inner          => collectRawShapeIdents inner
-    | .opt inner            => collectRawShapeIdents inner
-    | .list elem            => collectRawShapeIdents elem
-    | .record fs            => collectRawShapeFieldsIdents fs
-    | .union _ vs           => collectRawShapeFieldsIdents vs
-    | .refined inner pred   => pred :: collectRawShapeIdents inner
-    | .cap _ resShape       => collectRawShapeIdents resShape
-    | .res _ handleShape    => collectRawShapeIdents handleShape
-    | .capRecord fs         => collectRawShapeFieldsIdents fs
-    | _                     => []
-  termination_by s => sizeOf s
-
-  private def collectRawShapeListIdents : (ss : List RawShape) → List String
-    | [] => []
-    | s :: rest => collectRawShapeIdents s ++ collectRawShapeListIdents rest
-  termination_by ss => sizeOf ss
-
-  private def collectRawShapeFieldsIdents : (fs : List (String × RawShape)) → List String
-    | [] => []
-    | (_, s) :: rest => collectRawShapeIdents s ++ collectRawShapeFieldsIdents rest
-  termination_by fs => sizeOf fs
-end
 
 private def collectRawParamIdents (p : RawParam) : List String :=
   collectOptRawTypeIdents p.ty? ++
@@ -715,7 +636,7 @@ private def resolveSymDeps {brands : List BrandMeta} (env : ElabEnv brands)
     let fromCapShape := (lookupAssoc env.capShapeScope id).map (fun csi => capShapePredSyms csi.shape) |>.getD []
     let fromCapType := (lookupAssoc env.capTypeEnv id).map capTypePredSyms |>.getD []
     direct ++ fromType ++ fromShape ++ fromCapShape ++ fromCapType
-  dedupSymPairs ((fromIdents ++ extraSyms).filter fun p => !(p.1 == env.modName && p.2 == selfName))
+  dedupKeepFirst ((fromIdents ++ extraSyms).filter fun p => !(p.1 == env.modName && p.2 == selfName))
 
 private structure DeclsElabRes (pol : BoundaryPolicy) (m : Mod)
     (impTys Γ : List (RTy tsPrimSig)) (lc : LetChain pol m impTys Γ) where
@@ -1032,14 +953,9 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
                   if rhsRow != rowNames then
                     elabFail fnEnv.fp "E_TYPE_MISMATCH"
                       s!"Arrow return capability row on '{name}' does not match function type." sp
-                  if hEq : rhsRetRef.erased = retRef.erased then
-                    let rhsOnLhs : RefOf (projectPol brands) retRef.erased := hEq ▸ rhsRetRef.ref
-                    if !(retRef.ref.coversRefs rhsOnLhs && rhsOnLhs.coversRefs retRef.ref) then
-                      elabFail fnEnv.fp "E_TYPE_MISMATCH"
-                        s!"Arrow return refinement on '{name}' does not match function type." sp
-                  else
-                    elabFail fnEnv.fp "E_TYPE_MISMATCH"
-                      s!"Arrow return type '{rhsRetRef.erased.pretty}' on '{name}' does not match expected '{retRef.erased.pretty}'." sp
+                  checkRefDataEquiv fnEnv.fp sp retRef rhsRetRef
+                    s!"Arrow return refinement on '{name}' does not match function type."
+                    s!"Arrow return type '{rhsRetRef.erased.pretty}' on '{name}' does not match expected '{retRef.erased.pretty}'."
               | none =>
                   elabFail fnEnv.fp "E_TYPE_MISMATCH"
                     s!"Arrow return type on '{name}' must match 'Eff<...>'." sp
@@ -1123,14 +1039,9 @@ private def elabDecls {brands : List BrandMeta} {impTys Γ : List (RTy tsPrimSig
             let retRefData ← resolveRawType fnEnv.fp fnEnv.typeResCtx sp rawRet
             if let some rawRhsRet := rhsRetTy? then
               let rhsRetRef ← resolveRawType fnEnv.fp fnEnv.typeResCtx sp rawRhsRet
-              if hEq : rhsRetRef.erased = retRefData.erased then
-                let rhsOnLhs : RefOf (projectPol brands) retRefData.erased := hEq ▸ rhsRetRef.ref
-                if !(retRefData.ref.coversRefs rhsOnLhs && rhsOnLhs.coversRefs retRefData.ref) then
-                  elabFail fnEnv.fp "E_TYPE_MISMATCH"
-                    s!"Arrow return refinement on '{name}' does not match function type." sp
-              else
-                elabFail fnEnv.fp "E_TYPE_MISMATCH"
-                  s!"Arrow return type '{rhsRetRef.erased.pretty}' on '{name}' does not match expected '{retRefData.erased.pretty}'." sp
+              checkRefDataEquiv fnEnv.fp sp retRefData rhsRetRef
+                s!"Arrow return refinement on '{name}' does not match function type."
+                s!"Arrow return type '{rhsRetRef.erased.pretty}' on '{name}' does not match expected '{retRefData.erased.pretty}'."
             let paramTys := psRef.map (fun p => p.2.erased)
             let paramRefs : RefParams (projectPol brands) paramTys := refListToRefParams psRef
             let sig : FnSig := ⟨paramTys, retRefData.erased, isBoundary⟩

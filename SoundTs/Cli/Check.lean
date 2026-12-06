@@ -1,7 +1,6 @@
 import Std.Data.HashSet
 import Std.Data.HashMap
 import SoundTs.Model.Cert
-import SoundTs.Verify.Discharge
 import SoundTs.Verify.Frame
 import SoundTs.Verify.Witness
 import SoundTs.Cli.Pbt
@@ -18,7 +17,7 @@ namespace SoundTs
 
 open Residual
 
-/-! ## 6. Per-Obligation Pipeline & DAG Graded Evidence Propagation -/
+/-! ## 1. Per-Obligation Pipeline & DAG Graded Evidence Propagation -/
 
 private def runConcretePhase {tys : List DataTy}
     (evalReach : SemEnv (fun _ => Unit) (tys.map DataTy.toRTy) → Bool)
@@ -204,6 +203,20 @@ private def finishFrameOutcome (p : LinkedProject) (i : Fin p.numMods) (oblIdx :
             maxRandTrials minValid
   { res with spanLine := ometa.spanLine, spanCol := ometa.spanCol }
 
+private def modOblScrapedPools {pol : BoundaryPolicy} {impTys : List (RTy tsPrimSig)}
+    (mobl : ModObl pol impTys) : ScrapedPools :=
+  ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
+    (scrapeRefParams mobl.paramRefs)
+
+private def modOblEvalReach (p : LinkedProject) (i : Fin p.numMods)
+    (mobl : ModObl p.pol (p.dag.impl i).impTys) :
+    SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
+  let depEnv := p.evalDepEnv i
+  let resolveEnv := p.resolvePredEnv i
+  fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
+    (evalPath (ρ := fun _ => Unit) mobl.obl.path
+      (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
+
 private def finishModObl (p : LinkedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (mobl : ModObl p.pol (p.dag.impl i).impTys)
     (outcome : FrameOutcome p (.ensures i mobl))
@@ -211,15 +224,8 @@ private def finishModObl (p : LinkedProject) (i : Fin p.numMods) (oblIdx : Nat)
     (projectPools : ScrapedPools)
     (agTbl? : Option (ProjectSymTable p))
     (maxRandTrials : Nat := 256) (minValid : Nat := 16) : OblCheckResult :=
-  let depEnv := p.evalDepEnv i
-  let resolveEnv := p.resolvePredEnv i
-  let oblPoolsThunk : Unit → ScrapedPools := fun () =>
-    ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
-      (scrapeRefParams mobl.paramRefs)
-  let evalReach : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
-    fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
-      (evalPath (ρ := fun _ => Unit) mobl.obl.path
-        (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
+  let oblPoolsThunk : Unit → ScrapedPools := fun () => modOblScrapedPools mobl
+  let evalReach := modOblEvalReach p i mobl
   let checkScoped mutDepEnv γ :=
     checkScopedWitness p i mobl (p.resolvePredEnvWithSelf i mutDepEnv) mutDepEnv γ
   let stage2Try : Unit → Bool := fun () =>
@@ -334,16 +340,8 @@ def verifyProjectContracts (p : LinkedProject) : Array ModCheckResult := Id.run 
       if h : idx < p.numMods then scrapeTransitiveMods p ⟨idx, h⟩ else {}
   let proposeReach : ReachProposer p := fun j mobl =>
     let jPools := poolsByMod.getD j.val {}
-    let oblPools := ((scrapePath mobl.obl.path).append (scrapeTerm mobl.obl.check)).append
-      (scrapeRefParams mobl.paramRefs)
-    let depEnv := p.evalDepEnv j
-    let resolveEnv := p.resolvePredEnv j
-    let evalReach : SemEnv (fun _ => Unit) (mobl.paramTys.map DataTy.toRTy) → Bool :=
-      fun γ => mobl.paramRefs.allValidAt resolveEnv γ &&
-        (evalPath (ρ := fun _ => Unit) mobl.obl.path
-          (appendEnv (mobl.hParamΓ.symm ▸ γ) depEnv)).isSome
     findReachWitness p j (mobl.spanLine * 1009 + mobl.spanCol) mobl.fnName mobl.paramRefs
-      oblPools jPools evalReach 256
+      (modOblScrapedPools mobl) jPools (modOblEvalReach p j mobl) 256
   -- Single O(n) certified Layer-2 pass: ALL `[P]`, `REFUTED [P]`, and `VACUOUS [S]` outcomes
   -- originate unconditionally here; Layer 3 never builds a `[P]` symbolic table!
   let frameResults := runFrameProject p proposeReach arithMaxBranches
@@ -383,8 +381,7 @@ def verifyProjectContracts (p : LinkedProject) : Array ModCheckResult := Id.run 
     let specDepIndices : List (Fin p.numMods) :=
       (List.finRange p.numMods).filter fun j =>
         j.val < i.val && cm.contracts.specDepNames.contains (p.dag.impl j).surface.modName
-    let allDepIndices := (runtimeDeps ++ specDepIndices).foldl (fun acc j =>
-      if acc.contains j then acc else j :: acc) []
+    let allDepIndices := dedupKeepFirst (runtimeDeps ++ specDepIndices)
     let depResults := allDepIndices.filterMap fun dep => results[dep.val]?
     let modGrade := depResults.foldl (fun g d => g.join d.grade) localGrade
     let modStratum := localStratum.join (Residual.checklistStratum (·.stratum) depResults)
@@ -427,13 +424,15 @@ def verifyProjectContracts (p : LinkedProject) : Array ModCheckResult := Id.run 
         localStrat := fnLocalStrat
       }
 
-    -- Compute memoized effective (verdict, stratum) for every symbol declared in this module
+    -- Compute memoized reachability & effective (verdict, stratum) for every symbol in this module
+    let mut modReachCache : Std.HashMap SymId (List SymId × Bool) := {}
     for fnName in modSymOrder do
       let sid : SymId := ⟨modName, fnName⟩
       let (lg, ls) := match symLocals.get? sid with
         | some info => (info.localGrade, info.localStrat)
         | none      => (.proved, .platform)
-      let (reached, exhausted) := reachSyms directEdges graphFuel sid
+      let reachRes@(reached, exhausted) := reachSyms directEdges graphFuel sid
+      modReachCache := modReachCache.insert sid reachRes
       let (g0, st0) := if exhausted then (lg.join .tested, ls.join .testing) else (lg, ls)
       let eff := reached.foldl (fun (g, st) rsid =>
         match symLocals.get? rsid with
@@ -449,7 +448,7 @@ def verifyProjectContracts (p : LinkedProject) : Array ModCheckResult := Id.run 
       | some info =>
           if info.isClaim then
             let fnObls := oblResults.filter (fun o => o.fnName == fnName)
-            let (reached, exhausted) := reachSyms directEdges graphFuel sid
+            let (reached, exhausted) := modReachCache.getD sid ([], false)
             let recordedDeps := reached.filterMap fun dsid =>
               match symLocals.get? dsid with
               | some dInfo =>

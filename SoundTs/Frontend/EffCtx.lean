@@ -94,7 +94,7 @@ where
 def resolveCapRow {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span)
     (rawRow : RawType) : ElabM (List String) := do
   let names ← collectCapRowNames fp tctx sp rawRow
-  pure (dedupList names)
+  pure (dedupKeepFirst names)
 
 def resolveEffReturn {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span)
     (rawRet : RawType) : ElabM (Option (List String × RefDataTy pol)) :=
@@ -164,17 +164,11 @@ mutual
   termination_by fs => sizeOf fs
 end
 
-private def refDataEq {pol : BoundaryPolicy} (a b : RefDataTy pol) : Bool :=
-  if h : a.erased = b.erased then
-    let bOnA : RefOf pol a.erased := h ▸ b.ref
-    a.ref.coversRefs bOnA && bOnA.coversRefs a.ref
-  else false
-
 mutual
   def ResolvedCapType.equiv {pol : BoundaryPolicy} :
       ResolvedCapType pol → ResolvedCapType pol → Bool
-    | .cap n₁ a₁ r₁, .cap n₂ a₂ r₂ => n₁ == n₂ && refDataEq a₁ a₂ && refDataEq r₁ r₂
-    | .res n₁ a₁ h₁, .res n₂ a₂ h₂ => n₁ == n₂ && refDataEq a₁ a₂ && refDataEq h₁ h₂
+    | .cap n₁ a₁ r₁, .cap n₂ a₂ r₂ => n₁ == n₂ && a₁.equiv a₂ && r₁.equiv r₂
+    | .res n₁ a₁ h₁, .res n₂ a₂ h₂ => n₁ == n₂ && a₁.equiv a₂ && h₁.equiv h₂
     | .capRecord fs₁, .capRecord fs₂ => capFieldsEquiv fs₁ fs₂
     | _, _ => false
 
@@ -314,7 +308,7 @@ private def resolveEffParamsAux {brands : List BrandMeta} (env : ElabEnv brands)
           let dataTy ← resolveRawType env.fp tctx sp rawTy
           if let some rawRhs := p.rhsTy? then
             let rhsRef ← resolveRawType env.fp tctx sp rawRhs
-            if !refDataEq dataTy rhsRef then
+            if !dataTy.equiv rhsRef then
               elabFail env.fp "E_TYPE_MISMATCH"
                 s!"Arrow parameter '{p.name}' annotation does not match function type." sp
           let (restData, restCaps) ← resolveEffParamsAux env false seenCap sp rest
@@ -329,38 +323,26 @@ def resolveEffParams {brands : List BrandMeta} (env : ElabEnv brands)
 
 /-! ## 6. Algebraic Effect Context, Renamings, `EffTermRes`, & Branch Narrowing Helpers -/
 
-def memInsertList {τ : RTy tsPrimSig} :
-    ∀ (pre mid : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
-      Mem (sig := tsPrimSig) τ (pre ++ Γ) → Mem (sig := tsPrimSig) τ (pre ++ (mid ++ Γ))
-  | [],      mid, _, x        => memWeakenLeft mid x
-  | _ :: _,  _,   _, .here    => .here
-  | _ :: ps, mid, _, .there x => .there (memInsertList ps mid x)
-
 def memHereAfter {a : RTy tsPrimSig} :
     ∀ (pre : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
       Mem (sig := tsPrimSig) a (pre ++ a :: Γ)
   | [],      _ => .here
   | _ :: ps, _ => .there (memHereAfter ps)
 
-def memWeakenMiddleRight {τ : RTy tsPrimSig} :
-    ∀ (pre xs ys : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
-      Mem (sig := tsPrimSig) τ (pre ++ (xs ++ Γ)) →
-      Mem (sig := tsPrimSig) τ (pre ++ ((xs ++ ys) ++ Γ))
-  | [],      [],      ys, _, x        => memWeakenLeft ys x
-  | [],      _ :: _,  _,  _, .here    => .here
-  | [],      _ :: xs, ys, _, .there x => .there (memWeakenMiddleRight [] xs ys x)
-  | _ :: _,  _,       _,  _, .here    => .here
-  | _ :: ps, xs,      ys, _, .there x => .there (memWeakenMiddleRight ps xs ys x)
+def memWeakenMiddleRight {τ : RTy tsPrimSig}
+    (pre xs ys : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)}
+    (x : Mem (sig := tsPrimSig) τ (pre ++ (xs ++ Γ))) :
+    Mem (sig := tsPrimSig) τ (pre ++ ((xs ++ ys) ++ Γ)) :=
+  have h1 : pre ++ (xs ++ Γ) = (pre ++ xs) ++ Γ := (List.append_assoc pre xs Γ).symm
+  have h2 : (pre ++ xs) ++ (ys ++ Γ) = pre ++ ((xs ++ ys) ++ Γ) := by simp [List.append_assoc]
+  h2 ▸ memInsertList (pre ++ xs) ys (h1 ▸ x)
 
-def memWeakenMiddleLeft {τ : RTy tsPrimSig} :
-    ∀ (pre xs ys : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
-      Mem (sig := tsPrimSig) τ (pre ++ (ys ++ Γ)) →
-      Mem (sig := tsPrimSig) τ (pre ++ ((xs ++ ys) ++ Γ))
-  | [],      xs, ys, Γ, x =>
-      have h : xs ++ (ys ++ Γ) = (xs ++ ys) ++ Γ := (List.append_assoc xs ys Γ).symm
-      h ▸ memWeakenLeft xs x
-  | _ :: _,  _,  _,  _, .here    => .here
-  | _ :: ps, xs, ys, _, .there x => .there (memWeakenMiddleLeft ps xs ys x)
+def memWeakenMiddleLeft {τ : RTy tsPrimSig}
+    (pre xs ys : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)}
+    (x : Mem (sig := tsPrimSig) τ (pre ++ (ys ++ Γ))) :
+    Mem (sig := tsPrimSig) τ (pre ++ ((xs ++ ys) ++ Γ)) :=
+  have h : pre ++ (xs ++ (ys ++ Γ)) = pre ++ ((xs ++ ys) ++ Γ) := by simp [List.append_assoc]
+  h ▸ memInsertList pre xs x
 
 def memSwapToEffBody {τ : RTy tsPrimSig} :
     ∀ (ps ss : List (RTy tsPrimSig)) {imp : List (RTy tsPrimSig)},
@@ -417,7 +399,7 @@ def EffTermRes.usedEffRow {pol : BoundaryPolicy} {m : Mod}
     | .cap s => some s.capName
     | .res s => some s.resName
     | _ => none
-  dedupList (slotNames ++ r.varRow)
+  dedupKeepFirst (slotNames ++ r.varRow)
 
 def EffTermRes.weakenAllowed {pol : BoundaryPolicy} {m : Mod}
     {extra effΓ Γ_mod impTys : List (RTy tsPrimSig)}
@@ -440,10 +422,7 @@ def EffTermRes.weakenAllowed {pol : BoundaryPolicy} {m : Mod}
 def mergeEffRetTy {pol : BoundaryPolicy} (fp : String) (sp : Span)
     (τ₁ τ₂ : RefDataTy pol) : ElabM (RefDataTy pol) :=
   if hEq : τ₁.erased = τ₂.erased then
-    let r₂ : RefOf pol τ₁.erased := hEq ▸ τ₂.ref
-    if r₂.coversRefs τ₁.ref then pure τ₁
-    else if τ₁.ref.coversRefs r₂ then pure τ₂
-    else pure (RefDataTy.plain τ₁.erased)
+    pure ⟨τ₁.erased, τ₁.ref.join (hEq ▸ τ₂.ref)⟩
   else
     elabFail fp "E_TYPE_MISMATCH"
       s!"Effect branches have incompatible return types '{τ₁.erased.pretty}' and '{τ₂.erased.pretty}'." sp

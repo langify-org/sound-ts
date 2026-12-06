@@ -42,7 +42,7 @@ open Residual
 
 /-! ## 1. Canonical De Bruijn IR Serializer for `Residual.Term` & Structural Refinements -/
 
-private def canonicalMemIdx : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem (sig := tsPrimSig) τ Γ → Nat
+def canonicalMemIdx : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem (sig := tsPrimSig) τ Γ → Nat
   | _, _, .here    => 0
   | _, _, .there x => 1 + canonicalMemIdx x
 
@@ -196,48 +196,6 @@ def canonicalRefParams {pol : BoundaryPolicy} :
   | [],      .nil          => []
   | _ :: _,  .cons r rest  => canonicalRefOf r :: canonicalRefParams rest
 
-mutual
-  def canonicalBaseTy : BaseTy → String
-    | .str        => "str"
-    | .big        => "big"
-    | .bool       => "bool"
-    | .strEnum ls => s!"enum({String.intercalate "|" (ls.map reprStr)})"
-    | .list opt b => s!"list({canonicalDataTy ⟨opt, b⟩})"
-    | .brand t c  => s!"brand({reprStr t},{canonicalBaseTy c})"
-    | .record fs  => s!"rec({canonicalFieldsTy fs})"
-    | .union d vs => s!"union({reprStr d},{canonicalVariantsTy vs})"
-  termination_by b => (sizeOf b, 0)
-
-  def canonicalDataTy (d : DataTy) : String :=
-    if d.opt then s!"opt({canonicalBaseTy d.base})" else canonicalBaseTy d.base
-  termination_by (sizeOf d.base, 1)
-
-  def canonicalFieldsTy : List (String × Bool × BaseTy) → String
-    | [] => ""
-    | (k, opt, b) :: rest =>
-        let head := s!"{reprStr k}:{canonicalDataTy ⟨opt, b⟩}"
-        let tail := canonicalFieldsTy rest
-        if tail.isEmpty then head else head ++ "," ++ tail
-  termination_by fs => (sizeOf fs, 0)
-
-  def canonicalVariantsTy : List (String × List (String × Bool × BaseTy)) → String
-    | [] => ""
-    | (t, fs) :: rest =>
-        let head := s!"{reprStr t}:({canonicalFieldsTy fs})"
-        let tail := canonicalVariantsTy rest
-        if tail.isEmpty then head else head ++ "|" ++ tail
-  termination_by vs => (sizeOf vs, 0)
-end
-
-def canonicalFnSig (sig : FnSig) : String :=
-  let kind := if sig.isBoundary then "boundary" else "internal"
-  let ps := String.intercalate "," (sig.params.map canonicalDataTy)
-  s!"fn({kind},[{ps}],{canonicalDataTy sig.ret})"
-
-def canonicalExportSig : ExportSig → String
-  | .val d => s!"val({canonicalDataTy d})"
-  | .fn f  => canonicalFnSig f
-
 /-! ## 2. Cross-Module Spec-Closure & Forgetful `ProjectSpec` Extraction -/
 
 /-- Push `.fst` through let-bindings and reduce `.fst (.pair x _) ↦ x` so projecting export `#r`
@@ -329,53 +287,6 @@ private def collectPredRefImpRefs (p : LinkedProject) {c : RTy tsPrimSig}
   | some k => (collectImpRefs 1 pr.predTerm).map fun (d, r?) => (k, d, r?)
   | none   => []
 
-mutual
-  private def collectRefBaseImpRefs (p : LinkedProject) :
-      ∀ {b : BaseTy}, RefBaseTy p.pol b → List (Fin p.numMods × Nat × Option Nat)
-    | .str,        .str rs          => rs.flatMap (collectPredRefImpRefs p)
-    | .big,        .big rs          => rs.flatMap (collectPredRefImpRefs p)
-    | .bool,       .bool rs         => rs.flatMap (collectPredRefImpRefs p)
-    | .strEnum _,  .strEnum _ rs    => rs.flatMap (collectPredRefImpRefs p)
-    | .list opt _, .list _ eb eo rs =>
-        collectRefOptImpRefs p opt eb eo ++ rs.flatMap (collectPredRefImpRefs p)
-    | .brand _ _,  .brand _ inn rs  =>
-        collectRefBaseImpRefs p inn ++ rs.flatMap (collectPredRefImpRefs p)
-    | .record _,   .record fs rs    =>
-        collectRefFieldsImpRefs p fs ++ rs.flatMap (collectPredRefImpRefs p)
-    | .union _ _,  .union _ vs rs   =>
-        collectRefVariantsImpRefs p vs ++ rs.flatMap (collectPredRefImpRefs p)
-  termination_by b _ => (sizeOf b, 0)
-
-  private def collectRefFieldsImpRefs (p : LinkedProject) :
-      ∀ {fs : List (String × Bool × BaseTy)}, RefFields p.pol fs → List (Fin p.numMods × Nat × Option Nat)
-    | [], .nil => []
-    | (_, opt, _) :: _, .cons _ _ hb ho rest =>
-        collectRefOptImpRefs p opt hb ho ++ collectRefFieldsImpRefs p rest
-  termination_by fs _ => (sizeOf fs, 0)
-
-  private def collectRefVariantsImpRefs (p : LinkedProject) :
-      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants p.pol vs → List (Fin p.numMods × Nat × Option Nat)
-    | [], .nil => []
-    | (_, _) :: _, .cons _ rfs rest =>
-        collectRefFieldsImpRefs p rfs ++ collectRefVariantsImpRefs p rest
-  termination_by vs _ => (sizeOf vs, 0)
-
-  private def collectRefOptImpRefs (p : LinkedProject) :
-      ∀ (opt : Bool) {b : BaseTy}, RefBaseTy p.pol b → List (PredRef p.pol (optRTy opt b.toRTy)) →
-      List (Fin p.numMods × Nat × Option Nat)
-    | _, _, rb, o => collectRefBaseImpRefs p rb ++ o.flatMap (collectPredRefImpRefs p)
-  termination_by _ b _ _ => (sizeOf b, 1)
-end
-
-private def collectRefOfImpRefs (p : LinkedProject) {d : DataTy} (r : RefOf p.pol d) :
-    List (Fin p.numMods × Nat × Option Nat) :=
-  collectRefOptImpRefs p d.opt r.base r.optRefs
-
-private def collectRefParamsImpRefs (p : LinkedProject) :
-    ∀ {ps : List DataTy}, RefParams p.pol ps → List (Fin p.numMods × Nat × Option Nat)
-  | [],     .nil         => []
-  | _ :: _, .cons r rest => collectRefOfImpRefs p r ++ collectRefParamsImpRefs p rest
-
 private def insertNatUnique (xs : List Nat) (n : Nat) : List Nat :=
   if xs.contains n then xs else xs ++ [n]
 
@@ -406,14 +317,14 @@ private def computeSpecRefMarks (p : LinkedProject) : Array (List Nat) := Id.run
         marks := recordDepMark p marks i d r?
       for (d, r?) in collectImpRefs (1 + sig.params.length) ec.ens do
         marks := recordDepMark p marks i d r?
-      for (srcMod, d, r?) in collectRefParamsImpRefs p ec.paramRefs do
+      for (srcMod, d, r?) in ec.paramRefs.collectPreds (collectPredRefImpRefs p) do
         marks := recordDepMark p marks srcMod d r?
-      for (srcMod, d, r?) in collectRefOfImpRefs p ec.retRef do
+      for (srcMod, d, r?) in ec.retRef.collectPreds (collectPredRefImpRefs p) do
         marks := recordDepMark p marks srcMod d r?
     for fn in cm.effFns.filter (·.isExported) do
-      for (srcMod, d, r?) in collectRefParamsImpRefs p fn.paramRefs do
+      for (srcMod, d, r?) in fn.paramRefs.collectPreds (collectPredRefImpRefs p) do
         marks := recordDepMark p marks srcMod d r?
-      for (srcMod, d, r?) in collectRefOfImpRefs p fn.retRef do
+      for (srcMod, d, r?) in fn.retRef.collectPreds (collectPredRefImpRefs p) do
         marks := recordDepMark p marks srcMod d r?
   -- Pass 2: transitive closure down topological order (deps always have strictly smaller Fin index)
   for step in List.range p.numMods do
@@ -483,18 +394,6 @@ structure ProjectSpec where
   modules : List ModSpec
   deriving DecidableEq
 
-private def dedupTagsAux (seen : List Tag) : List Tag → List Tag
-  | []      => []
-  | x :: xs => if seen.contains x then dedupTagsAux seen xs else x :: dedupTagsAux (x :: seen) xs
-
-private def collectSpecSecretTags (p : LinkedProject) : RTy tsPrimSig → List Tag
-  | .int | .bool | .base _ | .tvar _ => []
-  | .pair a b | .sum a b | .arr a b  => collectSpecSecretTags p a ++ collectSpecSecretTags p b
-  | .list a                          => collectSpecSecretTags p a
-  | .box tag a =>
-      let rest := collectSpecSecretTags p a
-      if p.isOwnedTag tag then rest else tag :: rest
-
 private def wrapGateTag? {pol : BoundaryPolicy} : MultiOwnerGate tsPrimSig pol → Option Tag
   | .wrapSite tag _ => some tag
   | .trySealPred .. => none
@@ -507,12 +406,8 @@ private def extractModSpecWithMarks (p : LinkedProject) (specMarks : Array (List
   let sm := cm.surface
   let localBrands := p.brands.filter (fun b => b.owner == sm.modName)
   let exportedEffs := cm.effFns.filter (·.isExported)
-  let effSecrets := exportedEffs.flatMap fun fn =>
-    (fn.paramTys.flatMap fun d => collectSpecSecretTags p d.toRTy) ++
-    collectSpecSecretTags p fn.retTy.toRTy ++
-    (fn.capSpecs.flatMap fun s => collectSpecSecretTags p s.argTy.toRTy ++ collectSpecSecretTags p s.resTy.toRTy) ++
-    (fn.resSpecs.flatMap fun s => collectSpecSecretTags p s.argTy.toRTy ++ collectSpecSecretTags p s.handleTy.toRTy)
-  let secrets := dedupTagsAux [] (collectSpecSecretTags p cm.base.expTy ++ effSecrets)
+  let effSecrets := exportedEffs.flatMap p.effFnSecretTags
+  let secrets := dedupKeepFirst (p.collectSecretTags cm.base.expTy ++ effSecrets)
   let contracts : List ContractSpec := cm.contracts.exportContracts.map fun (fnName, ⟨sig, ec⟩) => {
     fnName      := fnName
     sig         := sig
@@ -536,7 +431,7 @@ private def extractModSpecWithMarks (p : LinkedProject) (specMarks : Array (List
     resSpecs      := fn.resSpecs
     allPurePublic := fn.allPurePublic p.isOwnedTag
   }
-  let wrapGateTags := dedupTagsAux [] ((p.localWrapGates i).filterMap wrapGateTag?)
+  let wrapGateTags := dedupKeepFirst ((p.localWrapGates i).filterMap wrapGateTag?)
   let markedExps := specMarks.getD i.val []
   let specRefExports : List (String × String) :=
     (List.range sm.exports.length).filterMap fun r =>
@@ -549,8 +444,8 @@ private def extractModSpecWithMarks (p : LinkedProject) (specMarks : Array (List
     modName               := sm.modName
     depNames              := sm.depNames
     exports               := sm.exports
-    exportedShapes        := dedupTagsAux [] sm.exportedShapes
-    exportedSecrets       := dedupTagsAux [] sm.exportedSecrets
+    exportedShapes        := dedupKeepFirst sm.exportedShapes
+    exportedSecrets       := dedupKeepFirst sm.exportedSecrets
     brands                := localBrands
     secrets               := secrets
     wrapGateTags          := wrapGateTags

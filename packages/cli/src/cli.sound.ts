@@ -1,6 +1,5 @@
 // SoundTS Self-Hosted CLI Core & Effect Shell
-// Dogfoods Step 3a (List<T>, .map/.reduce, xs.length, s.startsWith, Eff.forEach)
-// alongside Shape.union / Shape.enum / Shape.refined / Refined / boundary / Eff.do.
+// Uses List<T> (.map/.reduce/length), Shape.{union,enum,refined}, Refined, boundary, and Eff.do.
 
 import {
   Eff,

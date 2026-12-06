@@ -3,6 +3,7 @@
 // centralizes path constants, diagnostic assertions, directory copy, and scripted Eff dispatch.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,6 +22,36 @@ export const SOUND_TS_REALPATH = fs.realpathSync(RUNTIME_PKG_DIR);
 
 export function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+export function withTempProject(
+  prefix: string,
+  files: Readonly<Record<string, string>>,
+  fn: (dir: string) => void,
+): void {
+  const dir = makeTempDir(prefix);
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, "utf8");
+    }
+    fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function runCliSubprocess(args: readonly string[]): {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+} {
+  const res = spawnSync(process.execPath, [CLI_DIST_ENTRY, ...args], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
 /** Create an isolated temp directory in `os.tmpdir()` configured as an ESM package

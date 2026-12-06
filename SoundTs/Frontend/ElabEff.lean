@@ -134,6 +134,18 @@ private def mkBindEffRes {pol : BoundaryPolicy} {m : Mod}
     varRow        := mRes.varRow ++ kVarRow
   }
 
+private def moveParamToHead {pol : BoundaryPolicy} {m : Mod}
+    (loc paramΓ effΓ slotΓ Γ_mod : List (RTy tsPrimSig)) {a τ : RTy tsPrimSig}
+    (t : Term tsPrimSig pol m ((loc ++ a :: paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod))) τ) :
+    Term tsPrimSig pol m (a :: ((loc ++ paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod)))) τ :=
+  have h1 : (loc ++ a :: paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod)) =
+            loc ++ a :: (paramΓ ++ (effΓ ++ (slotΓ ++ Γ_mod))) := by
+    simp [List.append_assoc]
+  have h2 : a :: (loc ++ (paramΓ ++ (effΓ ++ (slotΓ ++ Γ_mod)))) =
+            a :: ((loc ++ paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod))) := by
+    simp [List.append_assoc]
+  (h1 ▸ t).rename fun x => h2 ▸ memMoveToHead loc x
+
 private def coerceEffRes {brands : List BrandMeta}
     {impTys Γ_mod loc effΓ : List (RTy tsPrimSig)} {allowedCaps allowedRes : List String}
     (env : ElabEnv brands)
@@ -176,16 +188,8 @@ private def coerceEffRes {brands : List BrandMeta}
       let sVar := mkSlotVar (loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) effΓ pureSlot [] Γ_mod
       let argLift := liftPureTermToEff (loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) effΓ [pureSlot] coercedRt.term
       .app sVar argLift
-    let lamBody : Term tsPrimSig (projectPol brands) env.modName
-        (a.toRTy :: ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ ([pureSlot].map EffSlot.toRTy ++ Γ_mod))))
-        (.tvar "Eff") :=
-      have h1 : (loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ ([pureSlot].map EffSlot.toRTy ++ Γ_mod)) =
-                loc ++ a.toRTy :: (octx.paramTys.map DataTy.toRTy ++ (effΓ ++ ([pureSlot].map EffSlot.toRTy ++ Γ_mod))) := by
-        simp [List.append_assoc]
-      have h2 : a.toRTy :: (loc ++ (octx.paramTys.map DataTy.toRTy ++ (effΓ ++ ([pureSlot].map EffSlot.toRTy ++ Γ_mod)))) =
-                a.toRTy :: ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ ([pureSlot].map EffSlot.toRTy ++ Γ_mod))) := by
-        simp [List.append_assoc]
-      (h1 ▸ pureBody).rename fun x => h2 ▸ memMoveToHead loc x
+    let lamBody := moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ
+      ([pureSlot].map EffSlot.toRTy) Γ_mod pureBody
     pure (mkBindEffRes res expected [pureSlot]
       (hSlotsAllowed_cons trivial (fun _ h => by cases h)) (.lam lamBody) coercedRt.obls)
 
@@ -264,18 +268,6 @@ private def elabCondBranchEff {brands : List BrandMeta}
   | _ =>
       elabSingleNarrowBranchEff env octx pf ctx cond
         (checkExpr env octx pf ctx (RefDataTy.plain (.plain .bool)) cond) onTrue onFalse
-
-private def moveParamToHead {pol : BoundaryPolicy} {m : Mod}
-    (loc paramΓ effΓ slotΓ Γ_mod : List (RTy tsPrimSig)) {a τ : RTy tsPrimSig}
-    (t : Term tsPrimSig pol m ((loc ++ a :: paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod))) τ) :
-    Term tsPrimSig pol m (a :: ((loc ++ paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod)))) τ :=
-  have h1 : (loc ++ a :: paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod)) =
-            loc ++ a :: (paramΓ ++ (effΓ ++ (slotΓ ++ Γ_mod))) := by
-    simp [List.append_assoc]
-  have h2 : a :: (loc ++ (paramΓ ++ (effΓ ++ (slotΓ ++ Γ_mod)))) =
-            a :: ((loc ++ paramΓ) ++ (effΓ ++ (slotΓ ++ Γ_mod))) := by
-    simp [List.append_assoc]
-  (h1 ▸ t).rename fun x => h2 ▸ memMoveToHead loc x
 
 private def moveEffVarToHead {pol : BoundaryPolicy} {m : Mod}
     (extra effΓ slotΓ Γ_mod : List (RTy tsPrimSig)) {τ : RTy tsPrimSig}

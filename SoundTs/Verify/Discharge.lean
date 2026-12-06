@@ -1,11 +1,10 @@
-import Residual.Algebra.Tool
 import SoundTs.Model.Cert
 
 /-!
   SoundTs/Verify/Discharge.lean
   ==============================
   Layer 2 trusted exact `[P]` finite-domain & syntactic discharger over `LinkedProject`
-  obligations (imports ONLY `Residual.Algebra.Tool` and `SoundTs.Model.Cert` — ZERO `Frontend`,
+  obligations (imports ONLY `SoundTs.Model.Cert` — ZERO `Frontend`,
   `Ts`, `Cli`, `Lean`, or `Std`):
   - `tsBaseEnum?` / `tsBaseEnum?_complete`: complete finite-domain enumerator for `tsPrimSig`
     base types (`unit ↦ some [()]`, `str | big ↦ none`).

@@ -13,7 +13,6 @@
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as path from "node:path";
 import type {
   CanonicalBrandSpec,
   CanonicalModSpec,
@@ -24,6 +23,7 @@ import type {
   ModuleManifest,
   ResidualChecklist,
 } from "./cli.ts";
+import { compareLex, parseLedgerObject, writeLedgerFile } from "./ledger-utils.ts";
 
 export const SPEC_LOCK_SCHEMA_VERSION = 1 as const;
 
@@ -57,10 +57,6 @@ export interface SpecLockEvaluation {
   readonly lockedProjectSpecHash: string;
   readonly summary: string;
   readonly diagnostics: readonly Diagnostic[];
-}
-
-function compareLex(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** Deterministic JSON serialization sorting object keys recursively while preserving array order. */
@@ -154,22 +150,7 @@ function isStringArray(v: unknown): v is readonly string[] {
 }
 
 export function parseSpecLock(rawJson: string, sourceLabel = "<spec-lock>"): SpecLock {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Invalid SpecLock JSON in '${sourceLabel}': ${msg}`);
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error(`Invalid SpecLock '${sourceLabel}': expected a JSON object.`);
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (obj["schemaVersion"] !== SPEC_LOCK_SCHEMA_VERSION) {
-    throw new Error(
-      `Unsupported SpecLock schemaVersion in '${sourceLabel}': expected ${SPEC_LOCK_SCHEMA_VERSION}, got ${String(obj["schemaVersion"])}.`,
-    );
-  }
+  const obj = parseLedgerObject(rawJson, "SpecLock", SPEC_LOCK_SCHEMA_VERSION, sourceLabel);
   if (typeof obj["projectSpecHash"] !== "string" || !obj["projectSpecHash"].startsWith("sha256:")) {
     throw new Error(`Invalid SpecLock '${sourceLabel}': expected 'projectSpecHash' starting with 'sha256:'.`);
   }
@@ -234,9 +215,7 @@ export function writeSpecLock(
     );
   }
   const lock = buildSpecLock(canonicalSpec, residual);
-  const absPath = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, formatSpecLock(lock), "utf8");
+  writeLedgerFile(filePath, formatSpecLock(lock));
   return lock;
 }
 

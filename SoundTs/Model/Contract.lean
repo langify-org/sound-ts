@@ -45,10 +45,6 @@ theorem FnSig.toRTy_eq_arrs (sig : FnSig) :
     sig.toRTy = arrs (sig.params.map DataTy.toRTy) sig.ret.toRTy :=
   paramsToRTy_eq_arrs sig.params sig.ret.toRTy
 
-private theorem eq_rec_symm_cancel {α : Sort u} {P : α → Sort v} {a b : α} (h : a = b) (x : P b) :
-    h ▸ (h.symm ▸ x) = x := by
-  cases h; rfl
-
 /-! ## 2. Owner-Pinned `PredRef` & Structural `RefBaseTy` / `RefDataTy` -/
 
 /-- Owner-pinned refinement predicate evaluated natively in `predMod` under `predImpTys`
@@ -144,9 +140,6 @@ structure RefOf (pol : BoundaryPolicy) (d : DataTy) where
 structure RefDataTy (pol : BoundaryPolicy) where
   erased : DataTy
   ref    : RefOf pol erased
-
-@[reducible] def RefDataTy.opt {pol : BoundaryPolicy} (τ : RefDataTy pol) : Bool :=
-  τ.erased.opt
 
 @[reducible] def RefDataTy.base {pol : BoundaryPolicy} (τ : RefDataTy pol) :
     RefBaseTy pol τ.erased.base :=
@@ -297,30 +290,44 @@ def RefParams.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
   | _, .cons h tl => .cons (h.pinSelf modIdx) (tl.pinSelf modIdx)
 
 mutual
-  def RefBaseTy.predMods {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → List Mod
-    | _, .str refs          => refs.map (·.predMod)
-    | _, .big refs          => refs.map (·.predMod)
-    | _, .bool refs         => refs.map (·.predMod)
-    | _, .strEnum _ refs     => refs.map (·.predMod)
-    | _, .list _ eb eo refs  => refs.map (·.predMod) ++ eo.map (·.predMod) ++ eb.predMods
-    | _, .record fs refs     => refs.map (·.predMod) ++ RefFields.predMods fs
-    | _, .union _ vs refs   => refs.map (·.predMod) ++ RefVariants.predMods vs
-    | _, .brand _ inner refs => refs.map (·.predMod) ++ inner.predMods
+  def RefBaseTy.collectPreds {pol : BoundaryPolicy} {α : Type}
+      (f : ∀ {c : RTy tsPrimSig}, PredRef pol c → List α) :
+      ∀ {b : BaseTy}, RefBaseTy pol b → List α
+    | _, .str rs           => rs.flatMap f
+    | _, .big rs           => rs.flatMap f
+    | _, .bool rs          => rs.flatMap f
+    | _, .strEnum _ rs     => rs.flatMap f
+    | _, .list _ eb eo rs  => eb.collectPreds f ++ eo.flatMap f ++ rs.flatMap f
+    | _, .record fs rs     => RefFields.collectPreds f fs ++ rs.flatMap f
+    | _, .union _ vs rs    => RefVariants.collectPreds f vs ++ rs.flatMap f
+    | _, .brand _ inner rs => inner.collectPreds f ++ rs.flatMap f
 
-  def RefFields.predMods {pol : BoundaryPolicy} :
-      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → List Mod
+  def RefFields.collectPreds {pol : BoundaryPolicy} {α : Type}
+      (f : ∀ {c : RTy tsPrimSig}, PredRef pol c → List α) :
+      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → List α
     | _, .nil => []
     | _, .cons _ _ hb hOpt tl =>
-        hOpt.map (·.predMod) ++ hb.predMods ++ RefFields.predMods tl
+        hb.collectPreds f ++ hOpt.flatMap f ++ RefFields.collectPreds f tl
 
-  def RefVariants.predMods {pol : BoundaryPolicy} :
-      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → List Mod
+  def RefVariants.collectPreds {pol : BoundaryPolicy} {α : Type}
+      (f : ∀ {c : RTy tsPrimSig}, PredRef pol c → List α) :
+      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → List α
     | _, .nil => []
-    | _, .cons _ fs tl => RefFields.predMods fs ++ RefVariants.predMods tl
+    | _, .cons _ fs tl => RefFields.collectPreds f fs ++ RefVariants.collectPreds f tl
 end
 
+def RefOf.collectPreds {pol : BoundaryPolicy} {α : Type} {d : DataTy}
+    (f : ∀ {c : RTy tsPrimSig}, PredRef pol c → List α) (r : RefOf pol d) : List α :=
+  r.base.collectPreds f ++ r.optRefs.flatMap f
+
+def RefParams.collectPreds {pol : BoundaryPolicy} {α : Type}
+    (f : ∀ {c : RTy tsPrimSig}, PredRef pol c → List α) :
+    ∀ {ds : List DataTy}, RefParams pol ds → List α
+  | _, .nil       => []
+  | _, .cons h tl => h.collectPreds f ++ tl.collectPreds f
+
 def RefOf.predMods {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : List Mod :=
-  r.optRefs.map (·.predMod) ++ r.base.predMods
+  r.collectPreds (fun pr => [pr.predMod])
 
 def RefDataTy.predMods {pol : BoundaryPolicy} (τ : RefDataTy pol) : List Mod :=
   τ.ref.predMods
@@ -364,6 +371,27 @@ end
 
 def RefOf.coversRefs {pol : BoundaryPolicy} {d : DataTy} (sup sub : RefOf pol d) : Bool :=
   predIdsCover sup.optRefs sub.optRefs && sup.base.coversRefs sub.base
+
+def RefParams.coversRefs {pol : BoundaryPolicy} :
+    ∀ {ds : List DataTy}, RefParams pol ds → RefParams pol ds → Bool
+  | [], .nil, .nil => true
+  | _ :: _, .cons h₁ tl₁, .cons h₂ tl₂ => h₁.coversRefs h₂ && tl₁.coversRefs tl₂
+
+def RefParams.append {pol : BoundaryPolicy} :
+    ∀ {ds₁ ds₂ : List DataTy}, RefParams pol ds₁ → RefParams pol ds₂ → RefParams pol (ds₁ ++ ds₂)
+  | [], _, .nil, ys => ys
+  | _ :: _, _, .cons h tl, ys => .cons h (tl.append ys)
+
+def RefOf.join {pol : BoundaryPolicy} {d : DataTy} (r₁ r₂ : RefOf pol d) : RefOf pol d :=
+  if r₂.coversRefs r₁ then r₁
+  else if r₁.coversRefs r₂ then r₂
+  else RefOf.plain d
+
+def RefDataTy.equiv {pol : BoundaryPolicy} (a b : RefDataTy pol) : Bool :=
+  if h : a.erased = b.erased then
+    let bOnA : RefOf pol a.erased := h ▸ b.ref
+    a.ref.coversRefs bOnA && bOnA.coversRefs a.ref
+  else false
 
 /-! ### Computable Recursive Validator (`validAt`) & Soundness Theorems -/
 
@@ -489,15 +517,6 @@ structure ExportContract (pol : BoundaryPolicy) (m : Mod)
   retRef    : RefOf pol sig.ret := RefOf.plain sig.ret
   req       : Term tsPrimSig pol m (sig.params.map DataTy.toRTy ++ impTys) .bool
   ens       : Term tsPrimSig pol m (sig.ret.toRTy :: (sig.params.map DataTy.toRTy ++ impTys)) .bool
-
-/-- Trivial export contract (`requires: true`, `ensures: true`, plain refinements). -/
-def ExportContract.trivial {pol : BoundaryPolicy} {m : Mod}
-    {impTys : List (RTy tsPrimSig)} {sig : FnSig} :
-    ExportContract pol m impTys sig where
-  paramRefs := RefParams.plain sig.params
-  retRef    := RefOf.plain sig.ret
-  req       := .litBool true
-  ens       := .litBool true
 
 /-- Semantic satisfaction of an `ExportContract` by a denoted function `f` at predicate resolver
     `resolveEnv` and linked dependency environment `depEnv`, automatically assuming parameter

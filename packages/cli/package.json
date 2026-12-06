@@ -1,7 +1,7 @@
 {
   "name": "@sound-ts/cli",
   "version": "0.1.0",
-  "description": "SoundTS verification CLI, CST snapshotter, outer-import linter, grade-baseline ratchet, and ESLint/oxlint preset",
+  "description": "SoundTS verification CLI, CST snapshotter, outer-import linter, grade-baseline ratchet, SpecLock fiber gate, and ESLint/oxlint preset",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -35,6 +35,10 @@
     "./baseline": {
       "types": "./dist/baseline.d.ts",
       "default": "./dist/baseline.js"
+    },
+    "./spec-lock": {
+      "types": "./dist/spec-lock.d.ts",
+      "default": "./dist/spec-lock.js"
     },
     "./eslint": {
       "types": "./dist/eslint-config.d.ts",

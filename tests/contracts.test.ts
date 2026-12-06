@@ -913,7 +913,7 @@ export const keepSame: Refined<(tok: Token) => Token, typeof sameTok, typeof tok
     assert.equal(okRes.ok, true, JSON.stringify(okRes));
     assert.deepEqual(okRes.refuted, []);
     assert.deepEqual(okRes.abstractFailures, []);
-    // Under Symbolic Contract Cut, chooseToken is cut to its ensures (`res !== ""`), so Verify.Arith
+    // Under Symbolic Contract Cut, chooseToken is cut to its ensures (`res !== ""`), so Verify.Frame
     // does not unfold its body; Concrete + Abstract PBT respects [P] brand parametricity -> TESTED [T]
     const callerMod = okRes.modules.find((m) => m.modName === "caller")!;
     assert.equal(callerMod.grade, "TESTED");
@@ -943,7 +943,7 @@ export const assumeFirst: Refined<
     assert.ok((badRes.abstractFailures?.length ?? 0) >= 1);
   });
 
-  it("14. Finite-domain [P] discharge: boolean & boolean | undefined PROVED [P], contradictory VACUOUS [E], buggy REFUTED [P]", () => {
+  it("14. Finite-domain [P] discharge: boolean & boolean | undefined PROVED [P], contradictory VACUOUS [S], buggy REFUTED [P]", () => {
     const okFin = checkSources({
       "fin.sound.ts": `
 import type { Refined } from "sound-ts";
@@ -1126,7 +1126,7 @@ export function badLocal(b: boolean): boolean {
     assert.equal(localRef.counterexample, "b = true");
   });
 
-  it("16. Point-branch callRequires: linear PROVED [P], nonlinear reports TESTED [T] (valid >= 1) while nonlinear singleton ensures stays VACUOUS [E]", () => {
+  it("16. Point-branch callRequires: linear PROVED [P], nonlinear reports TESTED [T] (valid >= 1) while nonlinear singleton ensures reports SPARSE [T]", () => {
     const res = checkSources({
       "math.sound.ts": MATH_CLAMP_OK,
       "point_branch.sound.ts": `
@@ -2004,7 +2004,7 @@ export const f: Refined<(x: bigint) => bigint, undefined, typeof isPos> = bounda
     );
   });
 
-  it("25. Verify.Arith certified linear-arith prover: Over10+Over10 PROVED [P], nonlinear mul TESTED [T], contradictory VACUOUS [E], buggy REFUTED [P]", () => {
+  it("25. Verify.Frame certified linear-arith prover: Over10+Over10 PROVED [P], nonlinear mul TESTED [T], contradictory VACUOUS [S], buggy REFUTED [P]", () => {
     // 25a. Over10 + Over10 : Over20 (a > 10n && b > 10n => a + b > 20n) -> PROVED [P]
     const overRes = checkSources({
       "over.sound.ts": `

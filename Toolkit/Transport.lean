@@ -10,7 +10,7 @@ import Residual.Kernel.Boundary
 
 namespace Residual
 
-/-! ## 7. Type-Variable-Free Transport (`RTy.noVar`, `RTy.transportNoVar`) & Heterogeneous `ρ`-Independence -/
+/-! ## 1. Type-Variable-Free Transport (`RTy.noVar`, `RTy.transportNoVar`) & Heterogeneous `ρ`-Independence -/
 
 /-- True iff `τ` contains no type variable `.tvar` anywhere (including inside function arrows). -/
 def RTy.noVar {sig : PrimSig} : RTy sig → Bool
@@ -51,7 +51,7 @@ def RTy.transportNoVar {sig : PrimSig} {ρ₁ ρ₂ : String → Type} :
         (f (a.transportNoVar (ρ₁ := ρ₂) (ρ₂ := ρ₁) ((Bool.and_eq_true _ _).mp h).1 x))
   | .box _ a,  h, v      => a.transportNoVar h v
 
-private theorem list_map_transport_inv {α β : Type} (f : α → β) (g : β → α) (h : ∀ x, g (f x) = x) :
+theorem list_map_transport_inv {α β : Type} (f : α → β) (g : β → α) (h : ∀ x, g (f x) = x) :
     ∀ xs : List α, (xs.map f).map g = xs
   | [] => rfl
   | x :: xs => by simp [h x, list_map_transport_inv f g h xs]

@@ -436,7 +436,7 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
     }
   });
 
-  it("Term Seam: VerifiedProject.eval matches Node 26 V8 across Brand, Opaque, bigints, optionals, and C2", () => {
+  it("Term Seam: LinkedProject.eval matches Node 26 V8 across Brand, Opaque, bigints, optionals, and C2", () => {
     const cases: readonly {
       readonly mod: string;
       readonly v8Mod: () => Record<string, unknown>;

@@ -3,7 +3,8 @@
 //
 // Threat model: intact JS realm, unchecked (possibly untyped/cast-using) outer JS/TS callers.
 // All runtime checks are 100% STATELESS (zero WeakSet caches, zero global tag registries):
-// - `Shape`: structural descriptors (`str`, `big`, `bool`, `enum`, `opt`, `list`, `record`, `union`, `secret`, `refined`).
+// - `Shape`: structural descriptors (`str`, `big`, `bool`, `literal`, `enum`, `enumUnion`, `flags`,
+//   `opt`, `list`, `record`, `union`, `secret`, `refined`, `cap`, `res`, `capRecord`, `safeParse`).
 // - `Brand(name, shape)`  `(owner, all)`:   transparent carrier + nominal marker; `wrap` returns `v` erased.
 // - `Opaque(name, shape)` `(owner, owner)`: opaque phantom type; `wrap`/`unwrap` return `v` erased.
 // - `Secret(name, shape)` `(none, none)`:   unowned secret; `conceal`/`reveal` only in outer JS/TS.
@@ -568,6 +569,29 @@ function validatePlainObjectFields<F>(
   }
 }
 
+function validateAndFreezeArray(
+  input: unknown,
+  elemNode: ShapeNode,
+  path: string,
+  active: WeakSet<object>,
+  failBox: ValidateFailBox,
+): unknown {
+  const items = readDensePlainArray(input, path, active, failBox);
+  if (items === FAIL) return FAIL;
+  active.add(input as object);
+  try {
+    const out: unknown[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const v = validateAndFreeze(elemNode, items[i], `${path}[${i}]`, active, failBox);
+      if (v === FAIL) return FAIL;
+      defineFrozenProp(out, String(i), v);
+    }
+    return Object.freeze(out);
+  } finally {
+    active.delete(input as object);
+  }
+}
+
 function validateAndFreeze(
   node: ShapeNode,
   input: unknown,
@@ -625,22 +649,8 @@ function validateAndFreeze(
       return input === undefined
         ? undefined
         : validateAndFreeze(node.inner, input, path, active, failBox);
-    case "list": {
-      const items = readDensePlainArray(input, path, active, failBox);
-      if (items === FAIL) return FAIL;
-      active.add(input as object);
-      try {
-        const out: unknown[] = [];
-        for (let i = 0; i < items.length; i++) {
-          const v = validateAndFreeze(node.elem, items[i], `${path}[${i}]`, active, failBox);
-          if (v === FAIL) return FAIL;
-          defineFrozenProp(out, String(i), v);
-        }
-        return Object.freeze(out);
-      } finally {
-        active.delete(input as object);
-      }
-    }
+    case "list":
+      return validateAndFreezeArray(input, node.elem, path, active, failBox);
     case "record": {
       const obj = checkPlainObjectHeader(input, path, "record", "record", active, failBox);
       if (obj === FAIL) return FAIL;
@@ -715,20 +725,7 @@ function validateAndFreeze(
         return input;
       }
       if (Array.isArray(input)) {
-        const items = readDensePlainArray(input, path, active, failBox);
-        if (items === FAIL) return FAIL;
-        active.add(input);
-        try {
-          const out: unknown[] = [];
-          for (let i = 0; i < items.length; i++) {
-            const v = validateAndFreeze(ANY_DATA_NODE, items[i], `${path}[${i}]`, active, failBox);
-            if (v === FAIL) return FAIL;
-            defineFrozenProp(out, String(i), v);
-          }
-          return Object.freeze(out);
-        } finally {
-          active.delete(input);
-        }
+        return validateAndFreezeArray(input, ANY_DATA_NODE, path, active, failBox);
       }
       if (isPlainObject(input)) {
         if (active.has(input)) {
@@ -979,15 +976,19 @@ function unwrapRefinedNode(node: ShapeNode): ShapeNode {
   return cur;
 }
 
+function validateNominalCarrier<T>(kind: "Brand" | "Opaque", name: string, shape: Shape<T>): void {
+  assertNonEmptyName(name, `${kind} name`);
+  const shapeNode = getShapeNode(shape, `${kind}(${name})`);
+  if (unwrapRefinedNode(shapeNode).kind === "opt") {
+    throw new TypeError(`${kind}(${name}): carrier cannot be optional (Shape.opt).`);
+  }
+}
+
 export function Brand<const Name extends string, T>(
   name: Name,
   shape: Shape<T>,
 ): TransparentBrand<Name, T> {
-  assertNonEmptyName(name, "Brand name");
-  const shapeNode = getShapeNode(shape, `Brand(${name})`);
-  if (unwrapRefinedNode(shapeNode).kind === "opt") {
-    throw new TypeError(`Brand(${name}): carrier cannot be optional (Shape.opt).`);
-  }
+  validateNominalCarrier("Brand", name, shape);
   return Object.freeze({
     name,
     shape,
@@ -1001,11 +1002,7 @@ export function Opaque<const Name extends string, T>(
   name: Name,
   shape: Shape<T>,
 ): OpaqueBrand<Name, T> {
-  assertNonEmptyName(name, "Opaque name");
-  const shapeNode = getShapeNode(shape, `Opaque(${name})`);
-  if (unwrapRefinedNode(shapeNode).kind === "opt") {
-    throw new TypeError(`Opaque(${name}): carrier cannot be optional (Shape.opt).`);
-  }
+  validateNominalCarrier("Opaque", name, shape);
   return Object.freeze({
     name,
     shape,

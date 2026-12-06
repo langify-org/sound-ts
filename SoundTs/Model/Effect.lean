@@ -187,11 +187,6 @@ theorem liftSemData_lowerSemData (d : DataTy) (v : SemTy tsEffTypeEnv d.toRTy) :
     liftSemData d (lowerSemData d v) = v :=
   RTy.transportNoVar_inv d.toRTy (DataTy.toRTy_noVar d) v
 
-private theorem list_map_inv {α β : Type} (f : α → β) (g : β → α) (h : ∀ x, g (f x) = x) :
-    ∀ xs : List α, (xs.map f).map g = xs
-  | [] => rfl
-  | x :: xs => by simp [h x, list_map_inv f g h xs]
-
 /-! ## 3. Total Computable `encodeDataVal` / `decodeDataVal` + Roundtrip -/
 
 private def encodeStrEnum {ρ : String → Type} :
@@ -320,7 +315,7 @@ mutual
     | .bool, _ => rfl
     | .strEnum ls, v => decodeStrEnum_encodeStrEnum ls v
     | .list opt b, xs =>
-        list_map_inv (encodeOptWith opt (encodeBaseVal b)) (decodeOptWith opt (decodeBaseVal b))
+        list_map_transport_inv (encodeOptWith opt (encodeBaseVal b)) (decodeOptWith opt (decodeBaseVal b))
           (decodeOptWith_encodeOptWith opt (encodeBaseVal b) (decodeBaseVal b)
             (decodeBaseVal_encodeBaseVal b)) xs
     | .record fs, v => decodeFieldsVal_encodeFieldsVal fs v

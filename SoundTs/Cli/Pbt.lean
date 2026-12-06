@@ -1,19 +1,13 @@
-import Lean.Data.Json
 import Std.Data.HashSet
-import Std.Data.HashMap
 import SoundTs.Model.Cert
-import SoundTs.Verify.Discharge
-import SoundTs.Verify.Frame
-import SoundTs.Verify.Witness
 
 /-!
   SoundTs/Cli/Pbt.lean
   =====================
   Untrusted Layer 3 PBT data/value/pool generators and counterexample pretty-printers over
   `LinkedProject` (used by `SoundTs.Cli.Check`).
-  Imports ONLY `SoundTs.Model.Cert`, `SoundTs.Verify.{Discharge,Frame,Witness}`,
-  `Std.Data.{HashSet,HashMap}`, and `Lean.Data.Json` (NEVER `SoundTs.Frontend.*` or `SoundTs.Ts.*`;
-  NEVER imported by `Model` or `Verify`):
+  Imports ONLY `SoundTs.Model.Cert` and `Std.Data.HashSet`
+  (NEVER `SoundTs.Frontend.*` or `SoundTs.Ts.*`; NEVER imported by `Model` or `Verify`):
 
   1. Pure deterministic SplitMix64 PRNG (zero `IO` randomness, reproducible across runs).
   2. Constant & boundary scraper over `Residual.Term` and `Residual.PathFrame`, prioritizing
@@ -160,9 +154,6 @@ structure ScrapedPools where
 def ScrapedPools.append (a b : ScrapedPools) : ScrapedPools :=
   { bigs := a.bigs ++ b.bigs, strs := a.strs ++ b.strs }
 
-def dedupKeepFirst {α : Type} [BEq α] (xs : List α) : List α :=
-  (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
-
 def scrapeTerm {pol : BoundaryPolicy} {m : Mod} :
     ∀ {Γ τ}, Term tsPrimSig pol m Γ τ → ScrapedPools
   | _, _, .litInt n                       => { bigs := [n] }
@@ -204,42 +195,11 @@ def scrapePath {pol : BoundaryPolicy} {m : Mod} :
   | _, _, .assumeInl scrut rest => (scrapeTerm scrut).append (scrapePath rest)
   | _, _, .assumeInr scrut rest => (scrapeTerm scrut).append (scrapePath rest)
 
-private def scrapePredRefs {pol : BoundaryPolicy} {carrier : RTy tsPrimSig}
-    (ps : List (PredRef pol carrier)) : ScrapedPools :=
-  ps.foldl (fun acc pr => acc.append (scrapeTerm pr.predTerm)) {}
-
-mutual
-  private def scrapeRefBaseTy {pol : BoundaryPolicy} : ∀ {b : BaseTy}, RefBaseTy pol b → ScrapedPools
-    | .str, .str refs => scrapePredRefs refs
-    | .big, .big refs => scrapePredRefs refs
-    | .bool, .bool refs => scrapePredRefs refs
-    | .strEnum _, .strEnum _ refs => scrapePredRefs refs
-    | .list _ _, .list _ eb eo refs =>
-        ((scrapeRefBaseTy eb).append (scrapePredRefs eo)).append (scrapePredRefs refs)
-    | .brand _ _, .brand _ inner refs => (scrapeRefBaseTy inner).append (scrapePredRefs refs)
-    | .record _, .record fs refs => (scrapeRefFields fs).append (scrapePredRefs refs)
-    | .union _ _, .union _ vs refs => (scrapeRefVariants vs).append (scrapePredRefs refs)
-
-  private def scrapeRefFields {pol : BoundaryPolicy} :
-      ∀ {fs : List (String × Bool × BaseTy)}, RefFields pol fs → ScrapedPools
-    | [], .nil => {}
-    | (_, _, _) :: _, .cons _ _ hb hOpt rest =>
-        ((scrapeRefBaseTy hb).append (scrapePredRefs hOpt)).append (scrapeRefFields rest)
-
-  private def scrapeRefVariants {pol : BoundaryPolicy} :
-      ∀ {vs : List (String × List (String × Bool × BaseTy))}, RefVariants pol vs → ScrapedPools
-    | [], .nil => {}
-    | (_, _) :: _, .cons _ rfs rest =>
-        (scrapeRefFields rfs).append (scrapeRefVariants rest)
-end
-
 private def scrapeRefOf {pol : BoundaryPolicy} {d : DataTy} (r : RefOf pol d) : ScrapedPools :=
-  (scrapeRefBaseTy r.base).append (scrapePredRefs r.optRefs)
+  (r.collectPreds fun pr => [scrapeTerm pr.predTerm]).foldl ScrapedPools.append {}
 
-def scrapeRefParams {pol : BoundaryPolicy} :
-    ∀ {ps : List DataTy}, RefParams pol ps → ScrapedPools
-  | [], .nil => {}
-  | _ :: _, .cons pRef rest => (scrapeRefOf pRef).append (scrapeRefParams rest)
+def scrapeRefParams {pol : BoundaryPolicy} {ps : List DataTy} (r : RefParams pol ps) : ScrapedPools :=
+  (r.collectPreds fun pr => [scrapeTerm pr.predTerm]).foldl ScrapedPools.append {}
 
 private def scrapeModule {pol : BoundaryPolicy} (cm : TypedMod pol) : ScrapedPools :=
   let bodyPools := scrapeTerm cm.body
@@ -1013,13 +973,8 @@ def buildRefParamCands {pol : BoundaryPolicy} (resolveEnv : PredEnvResolver)
 
 private def buildMutatedDepEnv (p : LinkedProject) (i targetDep : Fin p.numMods)
     (mutExpVal : SemTy (fun _ => Unit) (exportsToRTy (p.dag.impl targetDep).surface.exports)) :
-    Option (SemEnv (fun _ => Unit) (p.dag.impl i).impTys) :=
-  buildSemEnv (ρ := fun _ => Unit) (p.dag.impl i).impTys
-    ((p.dag.deps i).map fun j =>
-      if j = targetDep then
-        some ⟨exportsToRTy (p.dag.impl targetDep).surface.exports, mutExpVal⟩
-      else
-        some ⟨exportsToRTy (p.dag.impl j).surface.exports, p.eval j⟩)
+    SemEnv (fun _ => Unit) (p.dag.impl i).impTys :=
+  p.depEnvOf (fun j => if h : j = targetDep then h ▸ mutExpVal else p.eval j) i
 
 private def replaceExportFn (targetName : String) (targetSig : FnSig)
     (replacement : SemTy (fun _ => Unit) targetSig.toRTy → SemTy (fun _ => Unit) targetSig.toRTy) :
@@ -1208,15 +1163,13 @@ private def runAbstractCheckForCallee (p : LinkedProject) (i depIdx : Fin p.numM
           let mutExpVal := replaceExportFn calleeName calleeSig
             (fun origFn => wrapContractedFn calleeEc calleeResolveEnv depEnv origFn (fun _ _ => [c]))
             depCm.surface.exports (p.eval depIdx)
-          match buildMutatedDepEnv p i depIdx mutExpVal with
-          | none => none
-          | some mutDepEnv =>
-              if checkWit mutDepEnv γ then
-                let cex := prettyParamEnv paramNames paramTys γ
-                let detail :=
-                  s!"callee '{depModName}.{calleeName}' returned {prettyDataVal calleeSig.ret c} (allowed by its ensures) which violated caller obligation"
-                some (cex, detail)
-              else none
+          let mutDepEnv := buildMutatedDepEnv p i depIdx mutExpVal
+          if checkWit mutDepEnv γ then
+            let cex := prettyParamEnv paramNames paramTys γ
+            let detail :=
+              s!"callee '{depModName}.{calleeName}' returned {prettyDataVal calleeSig.ret c} (allowed by its ensures) which violated caller obligation"
+            some (cex, detail)
+          else none
   match phase1 with
   | some hit => some hit
   | none =>
@@ -1239,16 +1192,14 @@ private def runAbstractCheckForCallee (p : LinkedProject) (i depIdx : Fin p.numM
             | some chosen => [chosen]
             | none        => [])
           depCm.surface.exports (p.eval depIdx)
-        match buildMutatedDepEnv p i depIdx mutExpVal with
-        | none => none
-        | some mutDepEnv =>
-            validSamples.findSome? fun γ =>
-              if checkWit mutDepEnv γ then
-                let cex := prettyParamEnv paramNames paramTys γ
-                let detail :=
-                  s!"callee '{depModName}.{calleeName}' returned a contract-valid alternative value (allowed by its ensures) which violated caller obligation"
-                some (cex, detail)
-              else none
+        let mutDepEnv := buildMutatedDepEnv p i depIdx mutExpVal
+        validSamples.findSome? fun γ =>
+          if checkWit mutDepEnv γ then
+            let cex := prettyParamEnv paramNames paramTys γ
+            let detail :=
+              s!"callee '{depModName}.{calleeName}' returned a contract-valid alternative value (allowed by its ensures) which violated caller obligation"
+            some (cex, detail)
+          else none
 
 def runAbstractMode (p : LinkedProject) (i : Fin p.numMods)
     (paramNames : List String) (paramTys : List DataTy)

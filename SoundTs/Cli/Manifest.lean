@@ -40,11 +40,7 @@ private def memName : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem τ Γ → List S
   | _, _, .here,    n :: _  => n
   | _, _, .here,    []      => "#0"
   | _, _, .there x, _ :: ns => memName x ns
-  | _, _, .there x, []      => s!"#{memIdx x + 1}"
-where
-  memIdx : ∀ {Γ : List (RTy tsPrimSig)} {τ}, Mem τ Γ → Nat
-    | _, _, .here    => 0
-    | _, _, .there x => 1 + memIdx x
+  | _, _, .there x, []      => s!"#{canonicalMemIdx x + 1}"
 
 def prettyTerm {pol : BoundaryPolicy} {m : Mod} (names : List String) (depth : Nat := 0) :
     ∀ {Γ τ}, Term tsPrimSig pol m Γ τ → String
@@ -198,13 +194,14 @@ structure ClaimReportJson where
   deps           : List ClaimDepJson
   deriving Repr, ToJson
 
-structure ClaimCountsJson where
-  proved  : Nat := 0
-  tested  : Nat := 0
-  sparse  : Nat := 0
-  vacuous : Nat := 0
-  refuted : Nat := 0
-  deriving Repr, ToJson
+instance : ToJson ClaimCounts where
+  toJson cc := Json.mkObj [
+    ("proved",  toJson cc.proved),
+    ("tested",  toJson cc.tested),
+    ("sparse",  toJson cc.sparse),
+    ("vacuous", toJson cc.vacuous),
+    ("refuted", toJson cc.refuted)
+  ]
 
 structure ModuleManifestJson where
   modName         : String
@@ -219,7 +216,7 @@ structure ModuleManifestJson where
   wrapGates       : List WrapGateJson
   grade           : String
   stratum         : String
-  claimCounts     : ClaimCountsJson := {}
+  claimCounts     : ClaimCounts := {}
   claims          : List ClaimReportJson := []
   contracts       : List ContractManifestJson
   effects         : List EffFnManifestJson
@@ -260,75 +257,11 @@ structure SpecCountsJson where
   effects   : Nat := 0
   deriving Repr, ToJson
 
-structure CanonicalBrandSpecJson where
-  localName : String
-  tag       : String
-  owner     : String
-  mode      : String
-  carrier   : String
-  deriving Repr, ToJson
-
-structure CanonicalCapSpecJson where
-  capName : String
-  argTy   : String
-  resTy   : String
-  deriving Repr, ToJson
-
-structure CanonicalResSpecJson where
-  resName  : String
-  argTy    : String
-  handleTy : String
-  deriving Repr, ToJson
-
-structure CanonicalContractSpecJson where
-  fnName      : String
-  sig         : String
-  hasReq      : Bool
-  hasEns      : Bool
-  reqIr       : String
-  ensIr       : String
-  paramRefsIr : List String
-  retRefIr    : String
-  deriving Repr, ToJson
-
-structure CanonicalEffSpecJson where
-  fnName        : String
-  isBoundary    : Bool
-  params        : List String
-  paramRefsIr   : List String
-  retTy         : String
-  retRefIr      : String
-  allowedCaps   : List String
-  allowedRes    : List String
-  capSpecs      : List CanonicalCapSpecJson
-  resSpecs      : List CanonicalResSpecJson
-  allPurePublic : Bool
-  deriving Repr, ToJson
-
-structure CanonicalModSpecJson where
-  modName               : String
-  depNames              : List String
-  exports               : List (String × String)
-  exportedShapes        : List String
-  exportedSecrets       : List String
-  brands                : List CanonicalBrandSpecJson
-  secrets               : List String
-  wrapGateTags          : List String
-  contracts             : List CanonicalContractSpecJson
-  effects               : List CanonicalEffSpecJson
-  specReferencedExports : List (String × String)
-  deriving Repr, ToJson
-
-structure CanonicalProjectSpecJson where
-  brands  : List CanonicalBrandSpecJson
-  modules : List CanonicalModSpecJson
-  deriving Repr, ToJson
-
 structure SpecSurfaceJson where
   counts    : SpecCountsJson
   items     : List SpecItemJson
-  canonical : CanonicalProjectSpecJson
-  deriving Repr, ToJson
+  canonical : Json
+  deriving ToJson
 
 structure DefectResidualJson where
   kind           : String
@@ -422,7 +355,6 @@ structure CheckReportJson where
   spec             : SpecSurfaceJson
   residual         : ResidualChecklistJson
   diagnostics      : List ContractDiagJson
-  deriving Repr
 
 instance : ToJson CheckReportJson where
   toJson r :=
@@ -455,14 +387,6 @@ private def renderWrapGateLine (dumpIr : Bool) (g : WrapGateJson) : String :=
   else
     s!"    - [wrap] {g.ownerMod}.{g.tag} ({g.envTys.length} env binding(s))"
 
-private def collectUnownedTags (p : LinkedProject) : RTy tsPrimSig → List String
-  | .int | .bool | .base _ | .tvar _ => []
-  | .pair a b | .sum a b | .arr a b  => collectUnownedTags p a ++ collectUnownedTags p b
-  | .list a                          => collectUnownedTags p a
-  | .box tag a =>
-      let rest := collectUnownedTags p a
-      if p.isOwnedTag tag then rest else tag :: rest
-
 private def oblToJson (o : OblCheckResult) : OblReportJson := {
   kind           := o.kind
   fnName         := o.fnName
@@ -478,11 +402,14 @@ private def oblToJson (o : OblCheckResult) : OblReportJson := {
   abstractDetail := o.abstractDetail
 }
 
+private def oblDescParts (kind fnName : String) (calleeMod calleeName : Option String) : String :=
+  match kind, calleeMod, calleeName with
+  | "callRequires", some cm, some cn => s!"callRequires {fnName} -> {cm}.{cn}"
+  | "refinement",   some cm, some cn => s!"refinement {fnName} -> {cm}.{cn}"
+  | _, _, _ => s!"{kind} {fnName}"
+
 private def oblDesc (o : OblReportJson) : String :=
-  match o.kind, o.calleeMod, o.calleeName with
-  | "callRequires", some cm, some cn => s!"callRequires {o.fnName} -> {cm}.{cn}"
-  | "refinement",   some cm, some cn => s!"refinement {o.fnName} -> {cm}.{cn}"
-  | _, _, _ => s!"{o.kind} {o.fnName}"
+  oblDescParts o.kind o.fnName o.calleeMod o.calleeName
 
 private def renderOblLine (o : OblReportJson) : String :=
   let locPart :=
@@ -516,13 +443,10 @@ private def claimToJson (c : ClaimCheckResult) : ClaimReportJson := {
   }
 }
 
-private def claimCountsToJson (cc : ClaimCounts) : ClaimCountsJson := {
-  proved  := cc.proved
-  tested  := cc.tested
-  sparse  := cc.sparse
-  vacuous := cc.vacuous
-  refuted := cc.refuted
-}
+private def formatEffRow (allowedCaps allowedRes : List String) : String :=
+  let rowAll := allowedCaps ++ allowedRes
+  if rowAll.isEmpty then "never"
+  else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
 
 private def renderClaimLine (modStratum : String) (c : ClaimReportJson) : String :=
   let base := s!"    - [{c.verdict} {c.stratum}] {c.fnName}"
@@ -568,10 +492,7 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
     s!"  export {n}: {ty}"
   let effLines := mm.effects.map fun e =>
     let pStr := String.intercalate ", " (e.params.map fun (n, t) => s!"{n}: {t}")
-    let rowAll := e.allowedCaps ++ e.allowedRes
-    let rowStr :=
-      if rowAll.isEmpty then "never"
-      else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
+    let rowStr := formatEffRow e.allowedCaps e.allowedRes
     let capsStr := "[" ++ String.intercalate ", " e.allowedCaps ++ "]"
     let resStr := "[" ++ String.intercalate ", " e.allowedRes ++ "]"
     let bTag := if e.isBoundary then "[boundary] " else "[internal] "
@@ -601,59 +522,101 @@ private def renderModuleText (dumpIr : Bool) (mm : ModuleManifestJson) : String 
 private def placeholderParamNames (n : Nat) : List String :=
   (List.range n).map fun k => s!"p{k}"
 
-private def brandSpecToJson (b : BrandMeta) : CanonicalBrandSpecJson := {
-  localName := b.localName
-  tag       := b.tag
-  owner     := b.owner
-  mode      := b.mode.pretty
-  carrier   := canonicalBaseTy b.carrier
-}
+mutual
+  private def canonicalBaseTy : BaseTy → String
+    | .str        => "str"
+    | .big        => "big"
+    | .bool       => "bool"
+    | .strEnum ls => s!"enum({String.intercalate "|" (ls.map reprStr)})"
+    | .list opt b => s!"list({canonicalDataTy ⟨opt, b⟩})"
+    | .brand t c  => s!"brand({reprStr t},{canonicalBaseTy c})"
+    | .record fs  => s!"rec({canonicalFieldsTy fs})"
+    | .union d vs => s!"union({reprStr d},{canonicalVariantsTy vs})"
+  termination_by b => (sizeOf b, 0)
 
-private def projectSpecToJson (ps : ProjectSpec) : CanonicalProjectSpecJson := {
-  brands  := ps.brands.map brandSpecToJson
-  modules := ps.modules.map fun m => {
-    modName         := m.modName
-    depNames        := m.depNames
-    exports         := m.exports.map fun (n, s) => (n, canonicalExportSig s)
-    exportedShapes  := m.exportedShapes
-    exportedSecrets := m.exportedSecrets
-    brands          := m.brands.map brandSpecToJson
-    secrets         := m.secrets
-    wrapGateTags          := m.wrapGateTags
-    contracts             := m.contracts.map fun c => {
-      fnName      := c.fnName
-      sig         := canonicalFnSig c.sig
-      hasReq      := c.hasReq
-      hasEns      := c.hasEns
-      reqIr       := c.reqIr
-      ensIr       := c.ensIr
-      paramRefsIr := c.paramRefsIr
-      retRefIr    := c.retRefIr
-    }
-    effects               := m.effects.map fun e => {
-      fnName        := e.fnName
-      isBoundary    := e.isBoundary
-      params        := e.params.map canonicalDataTy
-      paramRefsIr   := e.paramRefsIr
-      retTy         := canonicalDataTy e.retTy
-      retRefIr      := e.retRefIr
-      allowedCaps   := e.allowedCaps
-      allowedRes    := e.allowedRes
-      capSpecs      := e.capSpecs.map fun s => {
-        capName := s.capName
-        argTy   := canonicalDataTy s.argTy
-        resTy   := canonicalDataTy s.resTy
-      }
-      resSpecs      := e.resSpecs.map fun s => {
-        resName  := s.resName
-        argTy    := canonicalDataTy s.argTy
-        handleTy := canonicalDataTy s.handleTy
-      }
-      allPurePublic := e.allPurePublic
-    }
-    specReferencedExports := m.specReferencedExports
-  }
-}
+  private def canonicalDataTy (d : DataTy) : String :=
+    if d.opt then s!"opt({canonicalBaseTy d.base})" else canonicalBaseTy d.base
+  termination_by (sizeOf d.base, 1)
+
+  private def canonicalFieldsTy : List (String × Bool × BaseTy) → String
+    | [] => ""
+    | (k, opt, b) :: rest =>
+        let head := s!"{reprStr k}:{canonicalDataTy ⟨opt, b⟩}"
+        let tail := canonicalFieldsTy rest
+        if tail.isEmpty then head else head ++ "," ++ tail
+  termination_by fs => (sizeOf fs, 0)
+
+  private def canonicalVariantsTy : List (String × List (String × Bool × BaseTy)) → String
+    | [] => ""
+    | (t, fs) :: rest =>
+        let head := s!"{reprStr t}:({canonicalFieldsTy fs})"
+        let tail := canonicalVariantsTy rest
+        if tail.isEmpty then head else head ++ "|" ++ tail
+  termination_by vs => (sizeOf vs, 0)
+end
+
+private def canonicalFnSig (sig : FnSig) : String :=
+  let kind := if sig.isBoundary then "boundary" else "internal"
+  let ps := String.intercalate "," (sig.params.map canonicalDataTy)
+  s!"fn({kind},[{ps}],{canonicalDataTy sig.ret})"
+
+private def canonicalExportSig : ExportSig → String
+  | .val d => s!"val({canonicalDataTy d})"
+  | .fn f  => canonicalFnSig f
+
+private def brandSpecToJson (b : BrandMeta) : Json := Json.mkObj [
+  ("localName", toJson b.localName),
+  ("tag",       toJson b.tag),
+  ("owner",     toJson b.owner),
+  ("mode",      toJson b.mode.pretty),
+  ("carrier",   toJson (canonicalBaseTy b.carrier))
+]
+
+private def projectSpecToJson (ps : ProjectSpec) : Json := Json.mkObj [
+  ("brands",  toJson (ps.brands.map brandSpecToJson)),
+  ("modules", toJson (ps.modules.map fun m => Json.mkObj [
+    ("modName",         toJson m.modName),
+    ("depNames",        toJson m.depNames),
+    ("exports",         toJson (m.exports.map fun (n, s) => (n, canonicalExportSig s))),
+    ("exportedShapes",  toJson m.exportedShapes),
+    ("exportedSecrets", toJson m.exportedSecrets),
+    ("brands",          toJson (m.brands.map brandSpecToJson)),
+    ("secrets",         toJson m.secrets),
+    ("wrapGateTags",    toJson m.wrapGateTags),
+    ("contracts",       toJson (m.contracts.map fun c => Json.mkObj [
+      ("fnName",      toJson c.fnName),
+      ("sig",         toJson (canonicalFnSig c.sig)),
+      ("hasReq",      toJson c.hasReq),
+      ("hasEns",      toJson c.hasEns),
+      ("reqIr",       toJson c.reqIr),
+      ("ensIr",       toJson c.ensIr),
+      ("paramRefsIr", toJson c.paramRefsIr),
+      ("retRefIr",    toJson c.retRefIr)
+    ])),
+    ("effects",         toJson (m.effects.map fun e => Json.mkObj [
+      ("fnName",        toJson e.fnName),
+      ("isBoundary",    toJson e.isBoundary),
+      ("params",        toJson (e.params.map canonicalDataTy)),
+      ("paramRefsIr",   toJson e.paramRefsIr),
+      ("retTy",         toJson (canonicalDataTy e.retTy)),
+      ("retRefIr",      toJson e.retRefIr),
+      ("allowedCaps",   toJson e.allowedCaps),
+      ("allowedRes",    toJson e.allowedRes),
+      ("capSpecs",      toJson (e.capSpecs.map fun s => Json.mkObj [
+        ("capName", toJson s.capName),
+        ("argTy",   toJson (canonicalDataTy s.argTy)),
+        ("resTy",   toJson (canonicalDataTy s.resTy))
+      ])),
+      ("resSpecs",      toJson (e.resSpecs.map fun s => Json.mkObj [
+        ("resName",  toJson s.resName),
+        ("argTy",    toJson (canonicalDataTy s.argTy)),
+        ("handleTy", toJson (canonicalDataTy s.handleTy))
+      ])),
+      ("allPurePublic", toJson e.allPurePublic)
+    ])),
+    ("specReferencedExports", toJson m.specReferencedExports)
+  ]))
+]
 
 private def buildSpecSurface (p : LinkedProject) (modList : List ModuleManifestJson) : SpecSurfaceJson :=
   let items : List SpecItemJson :=
@@ -666,10 +629,7 @@ private def buildSpecSurface (p : LinkedProject) (modList : List ModuleManifestJ
         { kind := "contract", modName := m.modName, fnName := c.fnName,
           detail := s!"{c.sig} ({tag}; verify spec matches human intent)" }
       let effSpecs : List SpecItemJson := m.effects.map fun e =>
-        let rowAll := e.allowedCaps ++ e.allowedRes
-        let rowStr :=
-          if rowAll.isEmpty then "never"
-          else String.intercalate " | " (rowAll.map fun c => s!"\"{c}\"")
+        let rowStr := formatEffRow e.allowedCaps e.allowedRes
         { kind := "effect", modName := m.modName, fnName := e.fnName,
           detail := s!"Eff<{rowStr}, {e.retTy}> (verify capability/resource row matches human intent)" }
       contractSpecs ++ effSpecs
@@ -808,10 +768,7 @@ private def renderResidualChecklistText (rc : ResidualChecklistJson) : String :=
   let kernelHeader :=
     s!"//   [T] Kernel residuals (undischarged by frameTool): {rc.counts.kernel} item(s)"
   let kernelLines := rc.kernel.map fun t =>
-    let desc := match t.kind, t.calleeMod, t.calleeName with
-      | "callRequires", some cm, some cn => s!"callRequires {t.fnName} -> {cm}.{cn}"
-      | "refinement",   some cm, some cn => s!"refinement {t.fnName} -> {cm}.{cn}"
-      | _, _, _ => s!"{t.kind} {t.fnName}"
+    let desc := oblDescParts t.kind t.fnName t.calleeMod t.calleeName
     let loc := if t.span.line > 0 then s!" at {t.span.line}:{t.span.col}" else ""
     s!"//     - [T {t.verdict}] {t.modName}.{desc}{loc} (valid={t.valid}/{t.trials})"
   let envHeader :=
@@ -836,12 +793,8 @@ def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJ
       mode     := b.mode.pretty
       carrier  := b.carrier.pretty
     }
-    let effSecretTags := cm.effFns.flatMap fun fn =>
-      (fn.paramTys.flatMap fun d => collectUnownedTags p d.toRTy) ++
-      collectUnownedTags p fn.retTy.toRTy ++
-      (fn.capSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.resTy.toRTy) ++
-      (fn.resSpecs.flatMap fun s => collectUnownedTags p s.argTy.toRTy ++ collectUnownedTags p s.handleTy.toRTy)
-    let secretTags := dedupKeepFirst (collectUnownedTags p cm.base.expTy ++ effSecretTags)
+    let effSecretTags := cm.effFns.flatMap p.effFnSecretTags
+    let secretTags := dedupKeepFirst (p.collectSecretTags cm.base.expTy ++ effSecretTags)
     let effJsons : List EffFnManifestJson := cm.effFns.map fun fn => {
       fnName        := fn.fnName
       isBoundary    := fn.isBoundary
@@ -896,7 +849,7 @@ def buildCheckReport (p : LinkedProject) (dumpIr : Bool := false) : CheckReportJ
       wrapGates       := gates
       grade           := pbtRes.grade.pretty
       stratum         := stratumLabel pbtRes.stratum
-      claimCounts     := claimCountsToJson pbtRes.claimCounts
+      claimCounts     := pbtRes.claimCounts
       claims          := pbtRes.claims.map claimToJson
       contracts       := contractJsons
       effects         := effJsons

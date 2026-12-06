@@ -157,6 +157,13 @@ def memWeakenLeft {τ : RTy tsPrimSig} :
   | [],      _, x => x
   | _ :: ps, _, x => .there (memWeakenLeft ps x)
 
+def memInsertList {τ : RTy tsPrimSig} :
+    ∀ (pre mid : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)},
+      Mem (sig := tsPrimSig) τ (pre ++ Γ) → Mem (sig := tsPrimSig) τ (pre ++ (mid ++ Γ))
+  | [],      mid, _, x        => memWeakenLeft mid x
+  | _ :: _,  _,   _, .here    => .here
+  | _ :: ps, mid, _, .there x => .there (memInsertList ps mid x)
+
 theorem lookup_memWeakenLeft {τ : RTy tsPrimSig} :
     ∀ (ps : List (RTy tsPrimSig)) {Γ : List (RTy tsPrimSig)}
       (x : Mem (sig := tsPrimSig) τ Γ)
@@ -717,21 +724,6 @@ private def emitPredListObls {pol : BoundaryPolicy} {m : Mod}
         spanCol       := sp.col
       }
 
-private def memSkipHead {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (a :: b :: Γ)
-  | _, .here    => .here
-  | _, .there x => .there (.there x)
-
-private def memSkip2 {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (a :: b :: c :: Γ)
-  | _, .here    => .here
-  | _, .there x => .there (.there (.there x))
-
-private def memPushUnder {a b : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
-    ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: a :: Γ)
-  | _, .here    => .there .here
-  | _, .there x => .there (.there x)
-
 private def memLiftListPred {a b c : RTy tsPrimSig} {Γ : List (RTy tsPrimSig)} :
     ∀ {σ}, Mem (sig := tsPrimSig) σ (a :: Γ) → Mem (sig := tsPrimSig) σ (b :: a :: c :: Γ)
   | _, .here    => .there .here
@@ -749,38 +741,38 @@ private def liftPredRefToList {pol : BoundaryPolicy} {elemRTy : RTy tsPrimSig}
 private def liftPredRefToOpt {pol : BoundaryPolicy} {b : BaseTy}
     (pr : PredRef pol b.toRTy) : PredRef pol (optRTy true b.toRTy) :=
   let predInl : Term tsPrimSig pol pr.predMod (b.toRTy :: (optRTy true b.toRTy :: pr.predImpTys)) .bool :=
-    pr.predTerm.rename memSkipHead
+    pr.predTerm.rename (memInsertList [b.toRTy] [optRTy true b.toRTy])
   { pr with predTerm := .caseSum (.var .here) predInl (.litBool true) }
 
 private def liftPredRefToPairFst {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
     (pr : PredRef pol a) : PredRef pol (.pair a b) :=
   let body : Term tsPrimSig pol pr.predMod (a :: (.pair a b :: pr.predImpTys)) .bool :=
-    pr.predTerm.rename memSkipHead
+    pr.predTerm.rename (memInsertList [a] [.pair a b])
   { pr with predTerm := termLetIn (.fst (.var .here)) body }
 
 private def liftPredRefToPairSnd {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
     (pr : PredRef pol b) : PredRef pol (.pair a b) :=
   let body : Term tsPrimSig pol pr.predMod (b :: (.pair a b :: pr.predImpTys)) .bool :=
-    pr.predTerm.rename memSkipHead
+    pr.predTerm.rename (memInsertList [b] [.pair a b])
   { pr with predTerm := termLetIn (.snd (.var .here)) body }
 
 private def liftPredRefToSumInl {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
     (pr : PredRef pol a) : PredRef pol (.sum a b) :=
   let body : Term tsPrimSig pol pr.predMod (a :: (.sum a b :: pr.predImpTys)) .bool :=
-    pr.predTerm.rename memSkipHead
+    pr.predTerm.rename (memInsertList [a] [.sum a b])
   { pr with predTerm := .caseSum (.var .here) body (.litBool true) }
 
 private def liftPredRefToSumInr {pol : BoundaryPolicy} {a b : RTy tsPrimSig}
     (pr : PredRef pol b) : PredRef pol (.sum a b) :=
   let body : Term tsPrimSig pol pr.predMod (b :: (.sum a b :: pr.predImpTys)) .bool :=
-    pr.predTerm.rename memSkipHead
+    pr.predTerm.rename (memInsertList [b] [.sum a b])
   { pr with predTerm := .caseSum (.var .here) (.litBool true) body }
 
 private def liftPredRefToBrand {pol : BoundaryPolicy} (tag : Tag) {car : BaseTy}
     (pr : PredRef pol car.toRTy) : Option (PredRef pol (.box tag car.toRTy)) :=
   if hElim : pol.canElim tag pr.predMod = true then
     let body : Term tsPrimSig pol pr.predMod (car.toRTy :: (.box tag car.toRTy :: pr.predImpTys)) .bool :=
-      pr.predTerm.rename memSkipHead
+      pr.predTerm.rename (memInsertList [car.toRTy] [.box tag car.toRTy])
     some { pr with predTerm := termLetIn (.unwrap tag hElim (.var .here)) body }
   else none
 
@@ -1054,7 +1046,7 @@ mutual
                   | false, false =>
                       (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
                         let elemInStep : Term tsPrimSig (projectPol brands) m (.list b₂.toRTy :: b₁.toRTy :: Γ) b₂.toRTy :=
-                          elemT.rename memPushUnder
+                          elemT.rename Mem.there
                         let step : Term tsPrimSig (projectPol brands) m Γ
                             (.arr b₁.toRTy (.arr (.list b₂.toRTy) (.list b₂.toRTy))) :=
                           .lam (.lam (.cons elemInStep (.var .here)))
@@ -1063,7 +1055,7 @@ mutual
                       (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
                         let elemInStep : Term tsPrimSig (projectPol brands) m
                             (.list (optRTy true b₂.toRTy) :: b₁.toRTy :: Γ) b₂.toRTy :=
-                          elemT.rename memPushUnder
+                          elemT.rename Mem.there
                         let step : Term tsPrimSig (projectPol brands) m Γ
                             (.arr b₁.toRTy (.arr (.list (optRTy true b₂.toRTy)) (.list (optRTy true b₂.toRTy)))) :=
                           .lam (.lam (.cons (.inl elemInStep) (.var .here)))
@@ -1072,7 +1064,7 @@ mutual
                       (coerceRefBase (Γ := b₁.toRTy :: Γ) eb₁ eb₂ (.var .here)).map fun (eb', elemT) =>
                         let elemInCase : Term tsPrimSig (projectPol brands) m
                             (b₁.toRTy :: .list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) b₂.toRTy :=
-                          elemT.rename memSkip2
+                          elemT.rename (memInsertList [b₁.toRTy] [.list (optRTy true b₂.toRTy), optRTy true b₁.toRTy])
                         let mappedElem : Term tsPrimSig (projectPol brands) m
                             (.list (optRTy true b₂.toRTy) :: optRTy true b₁.toRTy :: Γ) (optRTy true b₂.toRTy) :=
                           .caseSum (.var (.there .here)) (.inl elemInCase) (.inr (.var .here))

@@ -300,8 +300,6 @@ inductive BranchCert where
   | boolConflict (trueIdx falseIdx : Nat)
   deriving DecidableEq, Repr
 
-abbrev EqContradictionCert := BranchCert
-
 def extractLeZero : List SymAtom → List LinExpr
   | []                => []
   | .leZero e :: rest => e :: extractLeZero rest
@@ -917,24 +915,6 @@ theorem mergeSymStr_spec (c : SymBool) (t e : SymStr) (n : Nat) (env : SymValEnv
           SymAtom.evalBool, hn, (he env'' hAg).2, decide_true]
       · rw [SymStr.eval, ← hA.2.1 n (Nat.lt_succ_self n)]; simp [SymValEnv.setStr]
 
-def SymPrimSig.empty : SymPrimSig PrimSig.empty where
-  SymBase := fun b => Empty.elim b
-  evalSymBase := fun _ {b} => Empty.elim b
-  freshBase := fun b _ => Empty.elim b
-  freshBase_spec := fun b => Empty.elim b
-  mergeBase := fun {b} => Empty.elim b
-  mergeBase_spec := fun {b} => Empty.elim b
-  symLit := fun {b} => Empty.elim b
-  symLit_spec := fun {b} => Empty.elim b
-  symOp1 := fun {a} => Empty.elim a
-  symOp1_spec := fun {a} => Empty.elim a
-  symOp2 := fun {a} => Empty.elim a
-  symOp2_spec := fun {a} => Empty.elim a
-  symPred1 := fun {a} => Empty.elim a
-  symPred1_spec := fun {a} => Empty.elim a
-  symPred2 := fun {a} => Empty.elim a
-  symPred2_spec := fun {a} => Empty.elim a
-
 /-- Policy-erased symbolic value domain (`.box _ a` erases to `SymVal a`; `.arr` uses O(1) closures). -/
 @[reducible] def SymVal {sig : PrimSig} (sps : SymPrimSig sig) (ρ : String → Type) : RTy sig → Type
   | .int      => LinExpr
@@ -1089,7 +1069,7 @@ theorem appendSymEnv_rel {sig : PrimSig} {sps : SymPrimSig sig} {ρ : String →
 def guardConstraints (p : SymBool) (cs : List SymBool) : List SymBool :=
   match p with | .const true => [] | _ => cs.map (SymBool.mkOr p)
 
-private theorem guardConstraints_of_guard {n : Nat} {env : SymValEnv} {p : SymBool} {cs : List SymBool}
+theorem guardConstraints_of_guard {n : Nat} {env : SymValEnv} {p : SymBool} {cs : List SymBool}
     (hp : StableTrue n env p) : ∀ g ∈ guardConstraints p cs, StableTrue n env g := by
   dsimp [guardConstraints]; split
   · intro _ h; cases h
@@ -1097,7 +1077,7 @@ private theorem guardConstraints_of_guard {n : Nat} {env : SymValEnv} {p : SymBo
     rcases List.mem_map.mp hg with ⟨x, _, rfl⟩
     simp [SymBool.eval_mkOr, hp env' hAg]
 
-private theorem guardConstraints_of_all {n : Nat} {env : SymValEnv} {p : SymBool} {cs : List SymBool}
+theorem guardConstraints_of_all {n : Nat} {env : SymValEnv} {p : SymBool} {cs : List SymBool}
     (hcs : ∀ g ∈ cs, StableTrue n env g) : ∀ g ∈ guardConstraints p cs, StableTrue n env g := by
   dsimp [guardConstraints]; split
   · intro _ h; cases h
@@ -2669,21 +2649,10 @@ theorem symCheckPath_sound {sig : PrimSig} (sps : SymPrimSig sig) {pol : Boundar
     have hEv := symCheckGuardedBool_sound _ _ maxBranches (List.all_eq_true.mp hCheck br' hm') env2 hGs2
     exact (hr2 env2 (AgreesBelow.refl _ env2)).symm.trans hEv
 
-/-! ### Memoized O(n) Symbolic `ModuleDAG` Evaluator (`evalSymDAGTable` & `evalSymDAG`) -/
+/-! ### Symbolic Module Export Table Types (`SymExport` & `SymDAGTable`) -/
 
 abbrev SymExport {sig : PrimSig} (sps : SymPrimSig sig) (ρ : String → Type) :=
   Σ (τ : RTy sig), SymVal sps ρ τ
-
-structure SymEnvResult {sig : PrimSig} (sps : SymPrimSig sig) (ρ : String → Type)
-    (Γ : List (RTy sig)) where
-  senv   : SymEnv sps ρ Γ
-  guards : List SymBool
-  nextId : Nat
-
-structure SymDAGResult {sig : PrimSig} (sps : SymPrimSig sig) (ρ : String → Type) where
-  exportVal : SymExport sps ρ
-  guards    : List SymBool
-  nextId    : Nat
 
 structure SymDAGTable {sig : PrimSig} (sps : SymPrimSig sig) (ρ : String → Type) (n : Nat) where
   exports : Array (Option (SymExport sps ρ))
