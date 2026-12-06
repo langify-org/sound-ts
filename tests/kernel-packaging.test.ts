@@ -2,17 +2,18 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
-import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { findKernelBin } from "@sound-ts/cli";
+import {
+  CLI_PKG_DIR,
+  REPO_ROOT,
+  RUNTIME_PKG_DIR,
+  copyDirRecursive,
+  makeTempDir,
+} from "./helpers.ts";
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, "..");
 const PACKAGE_KERNEL_SCRIPT = path.join(REPO_ROOT, "scripts", "package-kernel.mjs");
-const RUNTIME_PKG_DIR = path.join(REPO_ROOT, "packages", "sound-ts");
-const CLI_PKG_DIR = path.join(REPO_ROOT, "packages", "cli");
 
 const HOST_TARGET = `${process.platform}-${process.arch}`;
 const HOST_BIN_NAME = process.platform === "win32" ? "sound-ts-kernel.exe" : "sound-ts-kernel";
@@ -42,23 +43,6 @@ function readCliVersion(): string {
   const raw = fs.readFileSync(path.join(CLI_PKG_DIR, "package.json"), "utf8");
   const parsed = JSON.parse(raw) as { readonly version: string };
   return parsed.version;
-}
-
-function copyDirRecursive(src: string, dst: string): void {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const srcPath = path.join(src, entry.name);
-    const dstPath = path.join(dst, entry.name);
-    if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, dstPath);
-    } else {
-      fs.copyFileSync(srcPath, dstPath);
-    }
-  }
-}
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 function assertNoLakeInAncestors(dir: string): void {

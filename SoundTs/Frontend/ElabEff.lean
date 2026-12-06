@@ -104,7 +104,8 @@ private def mkBindEffRes {pol : BoundaryPolicy} {m : Mod}
     (kLam : Term tsPrimSig pol m
       (extra ++ (effΓ ++ (kSlots.map EffSlot.toRTy ++ Γ_mod)))
       (.arr mRes.retTy.erased.toRTy (.tvar "Eff")))
-    (kObls : List (CallObl pol impTys)) :
+    (kObls : List (CallObl pol impTys))
+    (kVarRow : List String := []) :
     EffTermRes pol m extra effΓ Γ_mod impTys allowedCaps allowedRes :=
   let bindSlot : EffSlot := .bind mRes.retTy.erased
   let allTail := mRes.slots ++ kSlots
@@ -128,6 +129,7 @@ private def mkBindEffRes {pol : BoundaryPolicy} {m : Mod}
     hSlotsAllowed := hSlotsAllowed_cons trivial (hSlotsAllowed_append mRes.hSlotsAllowed hKAllowed)
     term          := .app (.app bindVar mFull) kFull
     obls          := mRes.obls ++ kObls
+    varRow        := mRes.varRow ++ kVarRow
   }
 
 private def coerceEffRes {brands : List BrandMeta}
@@ -371,6 +373,7 @@ mutual
           hSlotsAllowed := hSlotsAllowed_cons trivial (hSlotsAllowed_append r1.hSlotsAllowed r2.hSlotsAllowed)
           term          := .app (.app parVar t1) t2
           obls          := r1.obls ++ r2.obls
+          varRow        := r1.varRow ++ r2.varRow
         }
         match expected? with
         | some exp => coerceEffRes env octx pf parRes exp sp
@@ -394,7 +397,7 @@ mutual
             ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
             (.arr a.toRTy (.tvar "Eff")) :=
           .lam (moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ (kRes.slots.map EffSlot.toRTy) Γ_mod kRes.term)
-        pure (mkBindEffRes mRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+        pure (mkBindEffRes mRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls kRes.varRow)
     | .effBracket resExpr argExpr hName hTy? body sp => do
         checkEffImportVal env.fp env.hasEffImport sp
         checkFreshEffName env ctx effVars capScope hName sp
@@ -430,6 +433,7 @@ mutual
             hSlotsAllowed := hSlotsAllowed_cons hAllow bodyRes.hSlotsAllowed
             term          := .app (.app resVar argLift) useLam
             obls          := argRt.obls ++ bodyRes.obls
+            varRow        := bodyRes.varRow
           }
         else
           elabFail env.fp "E_UNDECLARED_CAP"
@@ -484,6 +488,7 @@ mutual
                   hSlotsAllowed := hSlotsAllowed_cons trivial bodyRes.hSlotsAllowed
                   term          := .app (.app feVar listLift) fnLam
                   obls          := xsObs ++ bodyRes.obls
+                  varRow        := bodyRes.varRow
                 }
                 match expected? with
                 | some exp => coerceEffRes env octx pf feRes exp sp
@@ -508,18 +513,24 @@ mutual
             elabFail env.fp "E_SYNTAX" s!"Method call '{objName}.{methName}(...)' is not a capability in scope." sp
     | .var name sp => do
         match effVars.lookup name with
-        | some (τ, mem) =>
-            let extra := loc ++ octx.paramTys.map DataTy.toRTy
-            let varRes : EffTermRes (projectPol brands) env.modName extra effΓ Γ_mod impTys allowedCaps allowedRes := {
-              retTy         := τ
-              slots         := []
-              hSlotsAllowed := fun _ h => by cases h
-              term          := mkEffVarTerm extra mem Γ_mod
-              obls          := []
-            }
-            match expected? with
-            | some exp => coerceEffRes env octx pf varRes exp sp
-            | none     => pure varRes
+        | some (τ, vRow, mem) =>
+            let missing := vRow.filter fun c => !(allowedCaps.contains c || allowedRes.contains c)
+            if let some badCap := missing.head? then
+              elabFail env.fp "E_UNDECLARED_CAP"
+                s!"Effect binding '{name}' uses capability/resource '{badCap}' which is not declared in this 'Eff<...>' capability row." sp
+            else
+              let extra := loc ++ octx.paramTys.map DataTy.toRTy
+              let varRes : EffTermRes (projectPol brands) env.modName extra effΓ Γ_mod impTys allowedCaps allowedRes := {
+                retTy         := τ
+                slots         := []
+                hSlotsAllowed := fun _ h => by cases h
+                term          := mkEffVarTerm extra mem Γ_mod
+                obls          := []
+                varRow        := vRow
+              }
+              match expected? with
+              | some exp => coerceEffRes env octx pf varRes exp sp
+              | none     => pure varRes
         | none =>
             elabFail env.fp "E_TYPE_MISMATCH" s!"Identifier '{name}' is not an 'Eff<...>' descriptor." sp
     | .ite cond thn els sp =>
@@ -608,38 +619,13 @@ mutual
             paramRefs  := .cons effRes.retTy.ref octx.paramRefs
           }
           let pf' := PathFrame.insertParam a.toRTy loc pf
-          match resolvedAnn? with
-          | none =>
-              let ctx' := Ctx.insertParam loc name effRes.retTy ctx
-              let kRes ← elabEffStmts true env capScope octx' pf' ctx' effVars expected? rest sp unitMode
-              let kLam : Term tsPrimSig (projectPol brands) env.modName
-                  ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
-                  (.arr a.toRTy (.tvar "Eff")) :=
-                .lam (moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ (kRes.slots.map EffSlot.toRTy) Γ_mod kRes.term)
-              pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
-          | some annTy =>
-              let rawMem : Mem a.toRTy ((loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-                have h : loc ++ a.toRTy :: (octx.paramTys.map DataTy.toRTy ++ Γ_mod) =
-                         (loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ Γ_mod := by simp [List.append_assoc]
-                h ▸ memHereAfter loc
-              let rawRt : RefTerm (projectPol brands) env.modName
-                  ((loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy) ++ Γ_mod) impTys effRes.retTy :=
-                ⟨.var rawMem, []⟩
-              let coercedRt ← coerceRefTermM env.fp sp octx' pf' rawRt annTy
-              let extra' := loc ++ a.toRTy :: octx.paramTys.map DataTy.toRTy
-              let rhsC := octx'.lc.closeSmart extra' coercedRt.term
-              let pfNext := pf'.append (.bindLet rhsC .nil)
-              let ctxRaw := Ctx.insertParam loc "<yield-raw>" effRes.retTy ctx
-              let ctxNext : Ctx (projectPol brands) (((annTy.erased.toRTy :: loc) ++ octx'.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-                .cons name (.val annTy) ctxRaw
-              let kRes ← elabEffStmts true (loc := annTy.erased.toRTy :: loc) env capScope octx' pfNext ctxNext effVars expected? rest sp unitMode
-              let rhsLift := liftPureTermToEff extra' effΓ kRes.slots coercedRt.term
-              let letWrapped := termLetIn rhsLift kRes.term
-              let kLam : Term tsPrimSig (projectPol brands) env.modName
-                  ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
-                  (.arr a.toRTy (.tvar "Eff")) :=
-                .lam (moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ (kRes.slots.map EffSlot.toRTy) Γ_mod letWrapped)
-              pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam (coercedRt.obls ++ kRes.obls))
+          let ctx' := Ctx.insertParam loc name effRes.retTy ctx
+          let kRes ← elabEffStmts true env capScope octx' pf' ctx' effVars expected? rest sp unitMode
+          let kLam : Term tsPrimSig (projectPol brands) env.modName
+              ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
+              (.arr a.toRTy (.tvar "Eff")) :=
+            .lam (moveParamToHead loc (octx.paramTys.map DataTy.toRTy) effΓ (kRes.slots.map EffSlot.toRTy) Γ_mod kRes.term)
+          pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls kRes.varRow)
     | .yieldStmt effExpr sp :: rest => do
         if !inDo then
           elabFail env.fp "E_EFF_UNSUPPORTED_STMT"
@@ -651,22 +637,33 @@ mutual
               ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
               (.arr effRes.retTy.erased.toRTy (.tvar "Eff")) :=
             .lam (kRes.term.rename Mem.there)
-          pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+          pure (mkBindEffRes effRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls kRes.varRow)
     | .constDecl name ty? init sp :: rest => do
         checkFreshEffName env ctx effVars capScope name sp
         let isEffInit := isEffRawExpr capScope effVars init ||
           (match ty? with | some t => isEffReturnRawType t | none => false)
         if isEffInit then
-          let annRet? ← match ty? with
+          let (annCaps?, annRet?) ← match ty? with
             | some rawTy =>
                 match ← resolveEffReturn env.fp env.typeResCtx sp rawTy with
-                | some (_, rRef) => pure (some rRef)
+                | some (annCaps, rRef) => pure (some annCaps, some rRef)
                 | none =>
                     elabFail env.fp "E_TYPE_MISMATCH"
                       s!"Effect binding '{name}' must have an 'Eff<...>' type annotation." sp
-            | none => pure none
-          let rhsRes ← elabEffExpr env capScope octx pf ctx effVars annRet? init
-          let bodyRes ← elabEffStmts inDo env capScope octx pf ctx (.cons name rhsRes.retTy effVars) expected? rest sp unitMode
+            | none => pure (none, none)
+          let (rhsRes, boundRow) ← match annCaps? with
+            | some annCaps =>
+                let subCaps := allowedCaps.filter (· ∈ annCaps)
+                let subRes  := allowedRes.filter (· ∈ annCaps)
+                let r ← elabEffExpr (allowedCaps := subCaps) (allowedRes := subRes)
+                  env capScope octx pf ctx effVars annRet? init
+                pure (r.weakenAllowed (fun _ h => (List.mem_filter.mp h).1)
+                        (fun _ h => (List.mem_filter.mp h).1),
+                      annCaps)
+            | none =>
+                let r ← elabEffExpr env capScope octx pf ctx effVars none init
+                pure (r, r.usedEffRow)
+          let bodyRes ← elabEffStmts inDo env capScope octx pf ctx (.cons name rhsRes.retTy boundRow effVars) expected? rest sp unitMode
           let extra := loc ++ octx.paramTys.map DataTy.toRTy
           let rhsW := rhsRes.weakenSlotsRight bodyRes.slots
           let bodyW := bodyRes.weakenSlotsLeft rhsRes.slots
@@ -677,6 +674,7 @@ mutual
             hSlotsAllowed := hSlotsAllowed_append rhsRes.hSlotsAllowed bodyRes.hSlotsAllowed
             term          := termLetIn rhsW bodyHead
             obls          := rhsRes.obls ++ bodyRes.obls
+            varRow        := rhsRes.varRow ++ bodyRes.varRow
           }
         else
           let extra := loc ++ octx.paramTys.map DataTy.toRTy
@@ -693,6 +691,7 @@ mutual
             hSlotsAllowed := bodyRes.hSlotsAllowed
             term          := termLetIn rhsLift bodyRes.term
             obls          := rhsRt.obls ++ bodyRes.obls
+            varRow        := bodyRes.varRow
           }
     | .ifStmt cond thn els sp :: rest => do
         if inDo && unitMode then
@@ -707,7 +706,7 @@ mutual
                 ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
                 (.arr branchRes.retTy.erased.toRTy (.tvar "Eff")) :=
               .lam (kRes.term.rename Mem.there)
-            pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+            pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls kRes.varRow)
         else if inDo && !rest.isEmpty && !stmtsHasReturn thn && !stmtsHasReturn els then
           let branchRes ← elabCondBranchEff env octx pf ctx cond sp
             (fun pf' ctx' => elabEffStmts true env capScope octx pf' ctx' effVars none thn sp true)
@@ -717,7 +716,7 @@ mutual
               ((loc ++ octx.paramTys.map DataTy.toRTy) ++ (effΓ ++ (kRes.slots.map EffSlot.toRTy ++ Γ_mod)))
               (.arr branchRes.retTy.erased.toRTy (.tvar "Eff")) :=
             .lam (kRes.term.rename Mem.there)
-          pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls)
+          pure (mkBindEffRes branchRes kRes.retTy kRes.slots kRes.hSlotsAllowed kLam kRes.obls kRes.varRow)
         else
           let ⟨elsStmts, _hEls, _hWEls⟩ ← splitIfElseStmts env.fp cond thn els rest sp
           elabCondBranchEff env octx pf ctx cond sp
@@ -738,6 +737,7 @@ mutual
             hSlotsAllowed := bodyRes.hSlotsAllowed
             term          := termLetIn (liftPureTermToEff (toExtra loc) effΓ bodyRes.slots rhsRt.term) bodyRes.term
             obls          := rhsRt.obls ++ bodyRes.obls
+            varRow        := bodyRes.varRow
           })
           (fun pf' ctx' body hLt _ sp' =>
             have : sizeOf body < 1 + (1 + sizeOf scrut + sizeOf cases + sizeOf sp) + sizeOf rest := by omega

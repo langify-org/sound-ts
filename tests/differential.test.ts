@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
   collectSoundFiles,
   runKernelCheck,
@@ -15,9 +15,9 @@ import {
 } from "@sound-ts/cli";
 import { Eff, Shape } from "sound-ts";
 import type { TsProjectSnapshot } from "@sound-ts/cli/snapshot";
+import { REPO_ROOT, makeV8SoundTempDir } from "./helpers.ts";
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const TMP_DIR = path.join(TESTS_DIR, `.tmp-diff-${process.pid}`);
+let TMP_DIR = "";
 
 const DIFF_FILES: Readonly<Record<string, string>> = {
   "auth.sound.ts": `
@@ -406,7 +406,7 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
   let apiMod: Record<string, unknown>;
 
   before(async () => {
-    fs.mkdirSync(TMP_DIR, { recursive: true });
+    TMP_DIR = makeV8SoundTempDir("soundts-diff-");
     const absFiles: string[] = [];
     for (const [rel, code] of Object.entries(DIFF_FILES)) {
       const abs = path.join(TMP_DIR, rel);
@@ -644,7 +644,7 @@ describe("SoundTS Term-Seam & Non-Interference Differential Oracle", () => {
 });
 
 describe("Effect Differential Oracle: Lean runScriptedValEff vs Node 26 V8 Eff.runTraced", () => {
-  const ORDER_FLOW_DIR = path.resolve(TESTS_DIR, "../examples/order-flow");
+  const ORDER_FLOW_DIR = path.join(REPO_ROOT, "examples/order-flow");
   const orderFlowFiles = collectSoundFiles([ORDER_FLOW_DIR]);
   const orderFlowProject = snapshotProjectFromFiles(ORDER_FLOW_DIR, orderFlowFiles);
 
@@ -972,8 +972,7 @@ export const startsWithCheck = boundary(
     // Erasable syntax check + real Node 26 module execution!
     const stripped = stripTypeScriptTypes(src, { mode: "strip" });
     assert.ok(stripped.length > 0);
-    const tmpListDir = path.join(TESTS_DIR, `.tmp-diff-lists-${process.pid}`);
-    fs.mkdirSync(tmpListDir, { recursive: true });
+    const tmpListDir = makeV8SoundTempDir("soundts-diff-lists-");
     try {
       const listFile = path.join(tmpListDir, "diff_lists.sound.ts");
       fs.writeFileSync(listFile, src, "utf8");
@@ -1071,8 +1070,7 @@ export const runSecretBatch = boundary(
     }),
 );
 `;
-    const tmpEffDir = path.join(TESTS_DIR, `.tmp-diff-foreach-${process.pid}`);
-    fs.mkdirSync(tmpEffDir, { recursive: true });
+    const tmpEffDir = makeV8SoundTempDir("soundts-diff-foreach-");
     try {
       const batchFile = path.join(tmpEffDir, "diff_foreach.sound.ts");
       fs.writeFileSync(batchFile, src, "utf8");

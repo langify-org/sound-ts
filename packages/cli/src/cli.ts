@@ -9,10 +9,9 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Eff } from "sound-ts";
+import { Eff, type EffRunResult, type EffTraceEvent } from "sound-ts";
 import {
   CLI_USAGE_TEXT,
-  CLI_VERSION_JSON,
   CliCapsShape,
   CliCheckOutcomeShape,
   CliCommandShape,
@@ -22,6 +21,7 @@ import {
   IoChannelShape,
   NonEmptyTargetsShape,
   TargetFilesShape,
+  formatVersionJson,
   runCli,
   type CliCaps,
   type CliCheckOutcome,
@@ -52,6 +52,7 @@ import { checkOuterImports } from "./outer-imports.ts";
 import {
   snapshotFiles,
   snapshotSource,
+  walkFiles,
   type TsCstNode,
   type TsFileSnapshot,
   type TsParseError,
@@ -62,7 +63,6 @@ import {
 export {
   BASELINE_SCHEMA_VERSION,
   CLI_USAGE_TEXT,
-  CLI_VERSION_JSON,
   CliCapsShape,
   CliCheckOutcomeShape,
   CliCommandShape,
@@ -76,6 +76,7 @@ export {
   checkOuterImports,
   compareGradeBaseline,
   formatGradeBaseline,
+  formatVersionJson,
   parseGradeBaseline,
   readGradeBaseline,
   runCli,
@@ -300,9 +301,7 @@ export type KernelEvalResult =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
 
-export type ScriptedEffResponse =
-  | { readonly kind: "ok"; readonly value: unknown }
-  | { readonly kind: "err"; readonly reason: string };
+export type ScriptedEffResponse = EffRunResult<unknown>;
 
 export type ScriptedEffHandler =
   | ScriptedEffResponse
@@ -311,17 +310,12 @@ export type ScriptedEffHandler =
       readonly default?: ScriptedEffResponse;
     };
 
-export type KernelEffTraceEvent =
-  | { readonly kind: "ext"; readonly name: string; readonly arg: unknown; readonly resp: unknown }
-  | { readonly kind: "acquire"; readonly resource: string; readonly handle: unknown }
-  | { readonly kind: "release"; readonly resource: string; readonly handle: unknown };
+export type KernelEffTraceEvent = EffTraceEvent;
 
 export type KernelRunEffResult =
   | {
       readonly ok: true;
-      readonly outcome:
-        | { readonly kind: "ok"; readonly value: unknown }
-        | { readonly kind: "err"; readonly reason: string };
+      readonly outcome: EffRunResult<unknown>;
       readonly trace: readonly KernelEffTraceEvent[];
     }
   | { readonly ok: false; readonly diagnostics?: readonly Diagnostic[]; readonly error?: string };
@@ -365,6 +359,13 @@ function readPackageVersion(pkgJsonPath: string): string | undefined {
     return undefined;
   }
 }
+
+export const CLI_VERSION: string =
+  readPackageVersion(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../package.json"),
+  ) ?? "0.0.0";
+
+export const CLI_VERSION_JSON: string = formatVersionJson(CLI_VERSION);
 
 export function findKernelBin(): string {
   const fromEnv = process.env["SOUND_TS_KERNEL"];
@@ -540,21 +541,7 @@ export function runKernelEff(
 }
 
 export function collectSoundFiles(targets: readonly string[]): string[] {
-  const out: string[] = [];
-  const walk = (p: string): void => {
-    const abs = path.resolve(p);
-    const stat = fs.statSync(abs);
-    if (stat.isDirectory()) {
-      for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
-        if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith(".")) continue;
-        walk(path.join(abs, entry.name));
-      }
-    } else if (abs.endsWith(".sound.ts")) {
-      out.push(abs);
-    }
-  };
-  for (const t of targets) walk(t);
-  return out.sort();
+  return walkFiles(targets, (abs) => abs.endsWith(".sound.ts"));
 }
 
 export function snapshotProjectFromFiles(
@@ -642,7 +629,7 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     return { cmd: "help" };
   }
   if (values.version) {
-    return { cmd: "version" };
+    return { cmd: "version", version: CLI_VERSION };
   }
 
   if (positionals.length === 0) {
@@ -672,7 +659,7 @@ export function parseCliArgv(argv: readonly string[]): CliCommand {
     return { cmd: "help" };
   }
   if (commandName === "version") {
-    return { cmd: "version" };
+    return { cmd: "version", version: CLI_VERSION };
   }
 
   let format: OutputFormat = values.json ? "json" : "text";

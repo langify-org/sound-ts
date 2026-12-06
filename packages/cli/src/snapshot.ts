@@ -54,7 +54,7 @@ function syntaxKindName(kind: ts.SyntaxKind): string {
   return SYNTAX_KIND_NAMES.get(kind) ?? ts.SyntaxKind[kind] ?? String(kind);
 }
 
-function spanAt(sf: ts.SourceFile, pos: number): TsSpan {
+export function spanAt(sf: ts.SourceFile, pos: number): TsSpan {
   const { line, character } = sf.getLineAndCharacterOfPosition(pos);
   return { line: line + 1, col: character + 1 };
 }
@@ -99,9 +99,39 @@ function dumpCst(sf: ts.SourceFile, node: ts.Node): TsCstNode {
   };
 }
 
-function toPosixPath(filePath: string): string {
+export function toPosixPath(filePath: string): string {
   const posix = filePath.replaceAll("\\", "/");
   return posix === "" ? "" : path.posix.normalize(posix);
+}
+
+export const SKIP_DIRS: ReadonlySet<string> = new Set(["node_modules", "dist", ".lake", ".git"]);
+
+export function walkFiles(
+  targets: readonly string[],
+  predicate: (absPath: string) => boolean,
+): string[] {
+  const out: string[] = [];
+  const walkDir = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+        walkDir(path.join(dir, entry.name));
+      } else if (entry.isFile()) {
+        const full = path.join(dir, entry.name);
+        if (predicate(full)) out.push(full);
+      }
+    }
+  };
+  for (const t of targets) {
+    const abs = path.resolve(t);
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      walkDir(abs);
+    } else if (stat.isFile() && predicate(abs)) {
+      out.push(abs);
+    }
+  }
+  return out.sort();
 }
 
 export function snapshotSource(filePath: string, code: string): TsFileSnapshot {

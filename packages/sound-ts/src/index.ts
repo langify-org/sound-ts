@@ -185,11 +185,6 @@ export interface Resource<ResName extends string, Arg, Handle> {
   readonly [RES_HANDLE]: Handle;
 }
 
-export type CapArg =
-  | Capability<string, any, any>
-  | Resource<string, any, any>
-  | { readonly [key: string]: CapArg };
-
 export type EffRunResult<A> =
   | { readonly kind: "ok"; readonly value: A }
   | { readonly kind: "err"; readonly reason: string };
@@ -219,7 +214,11 @@ type ShapeNode =
       readonly variants: ReadonlyMap<string, readonly (readonly [string, ShapeNode])[]>;
     }
   | { readonly kind: "secret"; readonly name: string; readonly inner: ShapeNode }
-  | { readonly kind: "refined"; readonly inner: ShapeNode; readonly pred: (v: unknown) => boolean };
+  | { readonly kind: "refined"; readonly inner: ShapeNode; readonly pred: (v: unknown) => boolean }
+  | { readonly kind: "anyData" };
+
+// Private internal node used solely by `cloneAndFreezeValue` (NEVER exposed via `Shape.*`).
+const ANY_DATA_NODE: ShapeNode = { kind: "anyData" };
 
 type SecretShapeNode = Extract<ShapeNode, { readonly kind: "secret" }>;
 
@@ -296,6 +295,37 @@ function describeStringSet(items: Iterable<string>): string {
   return arr.length > 6 ? `${shown.join(" | ")} | ...` : shown.join(" | ");
 }
 
+function assertNonEmptyName(
+  value: unknown,
+  context: string,
+  forbidProto = false,
+): asserts value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    !value.isWellFormed() ||
+    (forbidProto && value === "__proto__")
+  ) {
+    throw new TypeError(
+      `${context}: must be a non-empty well-formed string${forbidProto ? " (and not '__proto__')" : ""}.`,
+    );
+  }
+}
+
+function lookupVault<T>(
+  vault: WeakMap<object, T>,
+  value: unknown,
+  label: string,
+  context: string,
+): T {
+  if (typeof value !== "object" || value === null) {
+    throw new TypeError(`${context}: expected a SoundTS ${label}.`);
+  }
+  const node = vault.get(value);
+  if (!node) throw new TypeError(`${context}: unrecognized ${label}.`);
+  return node;
+}
+
 function registerShape<T>(node: ShapeNode): Shape<T> {
   const handle = Object.freeze({}) as Shape<T>;
   shapeVault.set(handle, node);
@@ -303,12 +333,7 @@ function registerShape<T>(node: ShapeNode): Shape<T> {
 }
 
 function getShapeNode(s: unknown, context: string): ShapeNode {
-  if (typeof s !== "object" || s === null) {
-    throw new TypeError(`${context}: expected a SoundTS Shape.`);
-  }
-  const node = shapeVault.get(s);
-  if (!node) throw new TypeError(`${context}: unrecognized Shape descriptor.`);
-  return node;
+  return lookupVault(shapeVault, s, "Shape descriptor", context);
 }
 
 function registerCapShape<T extends object>(node: CapShapeNode): T {
@@ -318,12 +343,7 @@ function registerCapShape<T extends object>(node: CapShapeNode): T {
 }
 
 function getCapShapeNode(s: unknown, context: string): CapShapeNode {
-  if (typeof s !== "object" || s === null) {
-    throw new TypeError(`${context}: expected a SoundTS CapShape, ResShape, or CapRecordShape.`);
-  }
-  const node = capShapeVault.get(s);
-  if (!node) throw new TypeError(`${context}: unrecognized capability/resource Shape descriptor.`);
-  return node;
+  return lookupVault(capShapeVault, s, "capability/resource Shape descriptor", context);
 }
 
 function recordFieldsEqual(
@@ -350,6 +370,7 @@ function shapeNodesEqual(a: ShapeNode, b: ShapeNode): boolean {
     case "str":
     case "big":
     case "bool":
+    case "anyData":
       return true;
     case "enum": {
       const bEnum = b as Extract<ShapeNode, { readonly kind: "enum" }>;
@@ -404,6 +425,147 @@ function defineFrozenProp(out: object, key: string, value: unknown): void {
     writable: false,
     configurable: false,
   });
+}
+
+function extractPlainObjectEntries<V>(
+  obj: unknown,
+  context: string,
+  parseValue: (key: string, value: unknown) => V,
+  opts?: { readonly minEntries?: number; readonly minError?: string; readonly checkWellFormedKeys?: boolean },
+): readonly (readonly [string, V])[] {
+  if (!isPlainObject(obj) || Object.getOwnPropertySymbols(obj).length > 0) {
+    throw new TypeError(`${context}: must be a plain object.`);
+  }
+  const ownNames = Object.getOwnPropertyNames(obj);
+  if (opts?.minEntries !== undefined && ownNames.length < opts.minEntries) {
+    throw new TypeError(opts.minError ?? `${context}: requires at least ${opts.minEntries} entries.`);
+  }
+  const entries: [string, V][] = [];
+  for (const key of ownNames) {
+    if (key === "__proto__") {
+      throw new TypeError(`${context}: '__proto__' field is forbidden.`);
+    }
+    if (opts?.checkWellFormedKeys && !key.isWellFormed()) {
+      throw new TypeError(`${context}: keys must be well-formed strings.`);
+    }
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || !("value" in desc) || !desc.enumerable) {
+      throw new TypeError(`${context}: property '${key}' must be an enumerable data property.`);
+    }
+    entries.push([key, parseValue(key, desc.value)]);
+  }
+  return Object.freeze(entries);
+}
+
+function readDensePlainArray(
+  input: unknown,
+  path: string,
+  active: WeakSet<object> | undefined,
+  failBox: ValidateFailBox,
+): readonly unknown[] | typeof FAIL {
+  if (!Array.isArray(input)) {
+    failBox.detail = `${path}: expected list, received ${describeReceivedKind(input)}`;
+    return FAIL;
+  }
+  if (Object.getPrototypeOf(input) !== Array.prototype) {
+    failBox.detail = `${path}: expected plain array, received array subclass`;
+    return FAIL;
+  }
+  if (active?.has(input)) {
+    failBox.detail = `${path}: cyclic array is not allowed`;
+    return FAIL;
+  }
+  if (Object.getOwnPropertySymbols(input).length > 0) {
+    failBox.detail = `${path}: symbol properties are not allowed on array`;
+    return FAIL;
+  }
+  if (Object.getOwnPropertyNames(input).length !== input.length + 1) {
+    failBox.detail = `${path}: sparse or extra-property array is not allowed`;
+    return FAIL;
+  }
+  const items: unknown[] = new Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(input, i);
+    if (!desc || !("value" in desc) || !desc.enumerable) {
+      failBox.detail = `${path}[${i}]: expected enumerable data element`;
+      return FAIL;
+    }
+    items[i] = desc.value;
+  }
+  return items;
+}
+
+function checkPlainObjectHeader(
+  input: unknown,
+  path: string,
+  kindLabel: string,
+  expectedLabel: string,
+  active: WeakSet<object>,
+  failBox: ValidateFailBox,
+): Record<string, unknown> | typeof FAIL {
+  if (!isPlainObject(input)) {
+    failBox.detail = `${path}: expected ${expectedLabel}, received ${describeReceivedKind(input)}`;
+    return FAIL;
+  }
+  if (active.has(input)) {
+    failBox.detail = `${path}: cyclic ${kindLabel} is not allowed`;
+    return FAIL;
+  }
+  if (Object.getOwnPropertySymbols(input).length > 0) {
+    failBox.detail = `${path}: symbol properties are not allowed on ${kindLabel}`;
+    return FAIL;
+  }
+  return input;
+}
+
+function validatePlainObjectFields<F>(
+  input: Record<string, unknown>,
+  path: string,
+  kindLabel: string,
+  fields: readonly (readonly [string, F])[],
+  extraExpectedKeys: number,
+  active: WeakSet<object>,
+  failBox: ValidateFailBox,
+  validateField: (fieldSpec: F, value: unknown, fieldPath: string) => unknown,
+  seedOut?: readonly [string, unknown],
+  fieldLabel = "field",
+): Record<string, unknown> | typeof FAIL {
+  const ownNames = Object.getOwnPropertyNames(input);
+  const rawValues: unknown[] = new Array(fields.length);
+  for (let i = 0; i < fields.length; i++) {
+    const [key] = fields[i]!;
+    const fieldPath = formatFieldPath(path, key);
+    const desc = Object.getOwnPropertyDescriptor(input, key);
+    if (!desc) {
+      failBox.detail = `${fieldPath}: missing required ${fieldLabel}`;
+      return FAIL;
+    }
+    if (!("value" in desc) || !desc.enumerable) {
+      failBox.detail = `${fieldPath}: field must be an enumerable data property`;
+      return FAIL;
+    }
+    rawValues[i] = desc.value;
+  }
+  if (ownNames.length !== fields.length + extraExpectedKeys) {
+    failBox.detail = `${path}: unexpected extra field(s) in ${kindLabel}`;
+    return FAIL;
+  }
+  active.add(input);
+  try {
+    const out: Record<string, unknown> = {};
+    if (seedOut !== undefined) {
+      defineFrozenProp(out, seedOut[0], seedOut[1]);
+    }
+    for (let i = 0; i < fields.length; i++) {
+      const [key, fieldSpec] = fields[i]!;
+      const v = validateField(fieldSpec, rawValues[i], formatFieldPath(path, key));
+      if (v === FAIL) return FAIL;
+      defineFrozenProp(out, key, v);
+    }
+    return Object.freeze(out);
+  } finally {
+    active.delete(input);
+  }
 }
 
 function validateAndFreeze(
@@ -464,105 +626,34 @@ function validateAndFreeze(
         ? undefined
         : validateAndFreeze(node.inner, input, path, active, failBox);
     case "list": {
-      if (!Array.isArray(input)) {
-        failBox.detail = `${path}: expected list, received ${describeReceivedKind(input)}`;
-        return FAIL;
-      }
-      if (Object.getPrototypeOf(input) !== Array.prototype) {
-        failBox.detail = `${path}: expected plain array, received array subclass`;
-        return FAIL;
-      }
-      if (active.has(input)) {
-        failBox.detail = `${path}: cyclic array is not allowed`;
-        return FAIL;
-      }
-      if (Object.getOwnPropertySymbols(input).length > 0) {
-        failBox.detail = `${path}: symbol properties are not allowed on array`;
-        return FAIL;
-      }
-      if (Object.getOwnPropertyNames(input).length !== input.length + 1) {
-        failBox.detail = `${path}: sparse or extra-property array is not allowed`;
-        return FAIL;
-      }
-      active.add(input);
+      const items = readDensePlainArray(input, path, active, failBox);
+      if (items === FAIL) return FAIL;
+      active.add(input as object);
       try {
         const out: unknown[] = [];
-        for (let i = 0; i < input.length; i++) {
-          const elemPath = `${path}[${i}]`;
-          const desc = Object.getOwnPropertyDescriptor(input, i);
-          if (!desc || !("value" in desc) || !desc.enumerable) {
-            failBox.detail = `${elemPath}: expected enumerable data element`;
-            return FAIL;
-          }
-          const v = validateAndFreeze(node.elem, desc.value, elemPath, active, failBox);
+        for (let i = 0; i < items.length; i++) {
+          const v = validateAndFreeze(node.elem, items[i], `${path}[${i}]`, active, failBox);
           if (v === FAIL) return FAIL;
           defineFrozenProp(out, String(i), v);
         }
         return Object.freeze(out);
       } finally {
-        active.delete(input);
+        active.delete(input as object);
       }
     }
     case "record": {
-      if (!isPlainObject(input)) {
-        failBox.detail = `${path}: expected record, received ${describeReceivedKind(input)}`;
-        return FAIL;
-      }
-      if (active.has(input)) {
-        failBox.detail = `${path}: cyclic object is not allowed`;
-        return FAIL;
-      }
-      if (Object.getOwnPropertySymbols(input).length > 0) {
-        failBox.detail = `${path}: symbol properties are not allowed on record`;
-        return FAIL;
-      }
-      const ownNames = Object.getOwnPropertyNames(input);
-      for (const [key] of node.fields) {
-        const fieldPath = formatFieldPath(path, key);
-        const desc = Object.getOwnPropertyDescriptor(input, key);
-        if (!desc) {
-          failBox.detail = `${fieldPath}: missing required field`;
-          return FAIL;
-        }
-        if (!("value" in desc) || !desc.enumerable) {
-          failBox.detail = `${fieldPath}: field must be an enumerable data property`;
-          return FAIL;
-        }
-      }
-      if (ownNames.length !== node.fields.length) {
-        failBox.detail = `${path}: unexpected extra field(s) in record`;
-        return FAIL;
-      }
-      active.add(input);
-      try {
-        const out: Record<string, unknown> = {};
-        for (const [key, fieldNode] of node.fields) {
-          const fieldPath = formatFieldPath(path, key);
-          const desc = Object.getOwnPropertyDescriptor(input, key)!;
-          const v = validateAndFreeze(fieldNode, desc.value, fieldPath, active, failBox);
-          if (v === FAIL) return FAIL;
-          defineFrozenProp(out, key, v);
-        }
-        return Object.freeze(out);
-      } finally {
-        active.delete(input);
-      }
+      const obj = checkPlainObjectHeader(input, path, "record", "record", active, failBox);
+      if (obj === FAIL) return FAIL;
+      return validatePlainObjectFields(obj, path, "record", node.fields, 0, active, failBox, (f, v, p) =>
+        validateAndFreeze(f, v, p, active, failBox),
+      );
     }
     case "union": {
-      if (!isPlainObject(input)) {
-        failBox.detail = `${path}: expected union(${node.disc}: ${describeStringSet(node.variants.keys())}), received ${describeReceivedKind(input)}`;
-        return FAIL;
-      }
-      if (active.has(input)) {
-        failBox.detail = `${path}: cyclic object is not allowed`;
-        return FAIL;
-      }
-      if (Object.getOwnPropertySymbols(input).length > 0) {
-        failBox.detail = `${path}: symbol properties are not allowed on union`;
-        return FAIL;
-      }
+      const expectedUnion = `union(${node.disc}: ${describeStringSet(node.variants.keys())})`;
+      const obj = checkPlainObjectHeader(input, path, "union", expectedUnion, active, failBox);
+      if (obj === FAIL) return FAIL;
       const discPath = formatFieldPath(path, node.disc);
-      const discDesc = Object.getOwnPropertyDescriptor(input, node.disc);
+      const discDesc = Object.getOwnPropertyDescriptor(obj, node.disc);
       if (!discDesc) {
         failBox.detail = `${discPath}: missing union discriminant`;
         return FAIL;
@@ -585,38 +676,17 @@ function validateAndFreeze(
         failBox.detail = `${discPath}: expected union discriminant (${describeStringSet(node.variants.keys())}), received string`;
         return FAIL;
       }
-      const ownNames = Object.getOwnPropertyNames(input);
-      for (const [key] of variantFields) {
-        const fieldPath = formatFieldPath(path, key);
-        const desc = Object.getOwnPropertyDescriptor(input, key);
-        if (!desc) {
-          failBox.detail = `${fieldPath}: missing required field`;
-          return FAIL;
-        }
-        if (!("value" in desc) || !desc.enumerable) {
-          failBox.detail = `${fieldPath}: field must be an enumerable data property`;
-          return FAIL;
-        }
-      }
-      if (ownNames.length !== variantFields.length + 1) {
-        failBox.detail = `${path}: unexpected extra field(s) in union variant`;
-        return FAIL;
-      }
-      active.add(input);
-      try {
-        const out: Record<string, unknown> = {};
-        defineFrozenProp(out, node.disc, tag);
-        for (const [key, fieldNode] of variantFields) {
-          const fieldPath = formatFieldPath(path, key);
-          const desc = Object.getOwnPropertyDescriptor(input, key)!;
-          const v = validateAndFreeze(fieldNode, desc.value, fieldPath, active, failBox);
-          if (v === FAIL) return FAIL;
-          defineFrozenProp(out, key, v);
-        }
-        return Object.freeze(out);
-      } finally {
-        active.delete(input);
-      }
+      return validatePlainObjectFields(
+        obj,
+        path,
+        "union variant",
+        variantFields,
+        1,
+        active,
+        failBox,
+        (f, v, p) => validateAndFreeze(f, v, p, active, failBox),
+        [node.disc, tag],
+      );
     }
     case "refined": {
       const frozen = validateAndFreeze(node.inner, input, path, active, failBox);
@@ -633,73 +703,77 @@ function validateAndFreeze(
       }
       return frozen;
     }
+    case "anyData": {
+      if (input === undefined || typeof input === "boolean" || typeof input === "bigint") {
+        return input;
+      }
+      if (typeof input === "string") {
+        if (!input.isWellFormed()) {
+          failBox.detail = `${path}: string contains lone UTF-16 surrogates`;
+          return FAIL;
+        }
+        return input;
+      }
+      if (Array.isArray(input)) {
+        const items = readDensePlainArray(input, path, active, failBox);
+        if (items === FAIL) return FAIL;
+        active.add(input);
+        try {
+          const out: unknown[] = [];
+          for (let i = 0; i < items.length; i++) {
+            const v = validateAndFreeze(ANY_DATA_NODE, items[i], `${path}[${i}]`, active, failBox);
+            if (v === FAIL) return FAIL;
+            defineFrozenProp(out, String(i), v);
+          }
+          return Object.freeze(out);
+        } finally {
+          active.delete(input);
+        }
+      }
+      if (isPlainObject(input)) {
+        if (active.has(input)) {
+          failBox.detail = `${path}: cyclic object is not allowed`;
+          return FAIL;
+        }
+        if (Object.getOwnPropertySymbols(input).length > 0) {
+          failBox.detail = `${path}: symbol properties are not allowed`;
+          return FAIL;
+        }
+        active.add(input);
+        try {
+          const out: Record<string, unknown> = {};
+          for (const key of Object.getOwnPropertyNames(input)) {
+            if (key === "__proto__") {
+              failBox.detail = `${path}: '__proto__' field is forbidden`;
+              return FAIL;
+            }
+            const desc = Object.getOwnPropertyDescriptor(input, key);
+            if (!desc || !("value" in desc) || !desc.enumerable) {
+              failBox.detail = `${formatFieldPath(path, key)}: non-data or non-enumerable property`;
+              return FAIL;
+            }
+            const v = validateAndFreeze(ANY_DATA_NODE, desc.value, formatFieldPath(path, key), active, failBox);
+            if (v === FAIL) return FAIL;
+            defineFrozenProp(out, key, v);
+          }
+          return Object.freeze(out);
+        } finally {
+          active.delete(input);
+        }
+      }
+      failBox.detail = `${path}: unsupported value at SoundTS boundary`;
+      return FAIL;
+    }
   }
 }
 
 function cloneAndFreezeValue(input: unknown, active: WeakSet<object>): unknown {
-  if (input === undefined || typeof input === "boolean" || typeof input === "bigint") {
-    return input;
+  const failBox: ValidateFailBox = { detail: "" };
+  const frozen = validateAndFreeze(ANY_DATA_NODE, input, "value", active, failBox);
+  if (frozen === FAIL) {
+    throw new TypeError(`SoundTS runtime: ${failBox.detail}.`);
   }
-  if (typeof input === "string") {
-    if (!input.isWellFormed()) {
-      throw new TypeError("SoundTS runtime: string contains lone UTF-16 surrogates.");
-    }
-    return input;
-  }
-  if (Array.isArray(input)) {
-    if (Object.getPrototypeOf(input) !== Array.prototype) {
-      throw new TypeError("SoundTS runtime: array subclasses are not allowed.");
-    }
-    if (active.has(input)) {
-      throw new TypeError("SoundTS runtime: cyclic array is not allowed.");
-    }
-    if (Object.getOwnPropertySymbols(input).length > 0) {
-      throw new TypeError("SoundTS runtime: symbol properties are not allowed on arrays.");
-    }
-    if (Object.getOwnPropertyNames(input).length !== input.length + 1) {
-      throw new TypeError("SoundTS runtime: sparse or extra-property arrays are not allowed.");
-    }
-    active.add(input);
-    try {
-      const out: unknown[] = [];
-      for (let i = 0; i < input.length; i++) {
-        const desc = Object.getOwnPropertyDescriptor(input, i);
-        if (!desc || !("value" in desc) || !desc.enumerable) {
-          throw new TypeError(`SoundTS runtime: non-data or non-enumerable array element [${i}].`);
-        }
-        defineFrozenProp(out, String(i), cloneAndFreezeValue(desc.value, active));
-      }
-      return Object.freeze(out);
-    } finally {
-      active.delete(input);
-    }
-  }
-  if (isPlainObject(input)) {
-    if (active.has(input)) {
-      throw new TypeError("SoundTS runtime: cyclic object is not allowed.");
-    }
-    if (Object.getOwnPropertySymbols(input).length > 0) {
-      throw new TypeError("SoundTS runtime: symbol properties are not allowed.");
-    }
-    active.add(input);
-    try {
-      const out: Record<string, unknown> = {};
-      for (const key of Object.getOwnPropertyNames(input)) {
-        if (key === "__proto__") {
-          throw new TypeError("SoundTS runtime: '__proto__' field is forbidden.");
-        }
-        const desc = Object.getOwnPropertyDescriptor(input, key);
-        if (!desc || !("value" in desc) || !desc.enumerable) {
-          throw new TypeError(`SoundTS runtime: non-data or non-enumerable property '${key}'.`);
-        }
-        defineFrozenProp(out, key, cloneAndFreezeValue(desc.value, active));
-      }
-      return Object.freeze(out);
-    } finally {
-      active.delete(input);
-    }
-  }
-  throw new TypeError("SoundTS runtime: unsupported value at SoundTS boundary.");
+  return frozen;
 }
 
 // --- Public API: Shape, Brand, Opaque, Secret, boundary ---
@@ -734,9 +808,7 @@ export const Shape = Object.freeze({
   },
 
   literal<const S extends string>(lit: S): Shape<S> {
-    if (typeof lit !== "string" || lit.length === 0 || !lit.isWellFormed()) {
-      throw new TypeError("Shape.literal: requires a non-empty well-formed string literal.");
-    }
+    assertNonEmptyName(lit, "Shape.literal");
     return registerShape<S>({ kind: "enum", lits: new Set([lit]) });
   },
 
@@ -798,85 +870,53 @@ export const Shape = Object.freeze({
   record<const Fields extends Record<string, Shape<any>>>(
     fields: Fields,
   ): Shape<{ readonly [K in keyof Fields]: InferShape<Fields[K]> }> {
-    if (!isPlainObject(fields) || Object.getOwnPropertySymbols(fields).length > 0) {
-      throw new TypeError("Shape.record: fields must be a plain object.");
-    }
-    const entries: [string, ShapeNode][] = [];
-    for (const key of Object.getOwnPropertyNames(fields)) {
-      if (key === "__proto__") {
-        throw new TypeError("Shape.record: '__proto__' field is forbidden.");
-      }
-      const desc = Object.getOwnPropertyDescriptor(fields, key);
-      if (!desc || !("value" in desc) || !desc.enumerable) {
-        throw new TypeError(`Shape.record: field '${key}' must be an enumerable data property.`);
-      }
-      entries.push([key, getShapeNode(desc.value, `Shape.record.${key}`)]);
-    }
-    return registerShape({ kind: "record", fields: Object.freeze(entries) });
+    const entries = extractPlainObjectEntries(fields, "Shape.record", (key, val) =>
+      getShapeNode(val, `Shape.record.${key}`),
+    );
+    return registerShape({ kind: "record", fields: entries });
   },
 
   union<
     const Disc extends string,
     const V extends Record<string, Shape<Record<string, unknown>>>,
   >(discriminant: Disc, variants: V): Shape<UnionFromVariants<Disc, V>> {
-    if (
-      typeof discriminant !== "string" ||
-      discriminant.length === 0 ||
-      !discriminant.isWellFormed() ||
-      discriminant === "__proto__"
-    ) {
-      throw new TypeError(
-        "Shape.union: discriminant must be a non-empty well-formed string (and not '__proto__').",
-      );
-    }
-    if (!isPlainObject(variants) || Object.getOwnPropertySymbols(variants).length > 0) {
-      throw new TypeError("Shape.union: variants must be a plain object.");
-    }
-    const ownNames = Object.getOwnPropertyNames(variants);
-    if (ownNames.length < 2) {
-      throw new TypeError("Shape.union: requires at least 2 variants.");
-    }
-    const variantMap = new Map<string, readonly (readonly [string, ShapeNode])[]>();
-    for (const tag of ownNames) {
-      if (tag === "__proto__") {
-        throw new TypeError("Shape.union: '__proto__' variant tag is forbidden.");
-      }
-      if (!tag.isWellFormed()) {
-        throw new TypeError("Shape.union: variant tags must be well-formed strings.");
-      }
-      const desc = Object.getOwnPropertyDescriptor(variants, tag);
-      if (!desc || !("value" in desc) || !desc.enumerable) {
-        throw new TypeError(`Shape.union: variant '${tag}' must be an enumerable data property.`);
-      }
-      const vNode = getShapeNode(desc.value, `Shape.union.${tag}`);
-      if (vNode.kind !== "record") {
-        throw new TypeError(`Shape.union: variant '${tag}' must be a Shape.record descriptor.`);
-      }
-      for (const [fieldKey] of vNode.fields) {
-        if (fieldKey === discriminant) {
-          throw new TypeError(
-            `Shape.union: variant '${tag}' payload cannot shadow discriminant '${discriminant}'.`,
-          );
+    assertNonEmptyName(discriminant, "Shape.union discriminant", true);
+    const variantEntries = extractPlainObjectEntries(
+      variants,
+      "Shape.union",
+      (tag, val) => {
+        const vNode = getShapeNode(val, `Shape.union.${tag}`);
+        if (vNode.kind !== "record") {
+          throw new TypeError(`Shape.union: variant '${tag}' must be a Shape.record descriptor.`);
         }
-      }
-      variantMap.set(tag, vNode.fields);
-    }
+        for (const [fieldKey] of vNode.fields) {
+          if (fieldKey === discriminant) {
+            throw new TypeError(
+              `Shape.union: variant '${tag}' payload cannot shadow discriminant '${discriminant}'.`,
+            );
+          }
+        }
+        return vNode.fields;
+      },
+      {
+        minEntries: 2,
+        minError: "Shape.union: requires at least 2 variants.",
+        checkWellFormedKeys: true,
+      },
+    );
     return registerShape<UnionFromVariants<Disc, V>>({
       kind: "union",
       disc: discriminant,
-      variants: variantMap,
+      variants: new Map(variantEntries),
     });
   },
 
   secret<Name extends string, T extends string | bigint | boolean>(
     secret: SecretBrand<Name, T>,
   ): Shape<SecretValue<Name, T>> {
-    if (typeof secret !== "object" || secret === null) {
-      throw new TypeError("Shape.secret: expected a Secret descriptor.");
-    }
-    const node = secretVault.get(secret);
-    if (!node) throw new TypeError("Shape.secret: unrecognized Secret object.");
-    return registerShape<SecretValue<Name, T>>(node);
+    return registerShape<SecretValue<Name, T>>(
+      lookupVault(secretVault, secret, "Secret descriptor", "Shape.secret"),
+    );
   },
 
   refined<T>(inner: Shape<T>, pred: (value: T) => boolean): Shape<T> {
@@ -895,9 +935,7 @@ export const Shape = Object.freeze({
     name: Name,
     resShape: Shape<Res>,
   ): CapShape<Name, Res> {
-    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-      throw new TypeError("Shape.cap: name must be a non-empty well-formed string.");
-    }
+    assertNonEmptyName(name, "Shape.cap name");
     const resNode = getShapeNode(resShape, `Shape.cap(${name})`);
     return registerCapShape<CapShape<Name, Res>>({ kind: "cap", name, resNode });
   },
@@ -906,9 +944,7 @@ export const Shape = Object.freeze({
     name: Name,
     handleShape: Shape<Handle>,
   ): ResShape<Name, Handle> {
-    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-      throw new TypeError("Shape.res: name must be a non-empty well-formed string.");
-    }
+    assertNonEmptyName(name, "Shape.res name");
     const handleNode = getShapeNode(handleShape, `Shape.res(${name})`);
     return registerCapShape<ResShape<Name, Handle>>({ kind: "res", name, handleNode });
   },
@@ -916,30 +952,13 @@ export const Shape = Object.freeze({
   capRecord<const Fields extends Record<string, CapSlotShape>>(
     fields: Fields,
   ): CapRecordShape<Fields> {
-    if (!isPlainObject(fields) || Object.getOwnPropertySymbols(fields).length > 0) {
-      throw new TypeError("Shape.capRecord: fields must be a plain object.");
-    }
-    const ownNames = Object.getOwnPropertyNames(fields);
-    if (ownNames.length === 0) {
-      throw new TypeError("Shape.capRecord: fields cannot be empty.");
-    }
-    const entries: [string, CapShapeNode][] = [];
-    for (const key of ownNames) {
-      if (key === "__proto__") {
-        throw new TypeError("Shape.capRecord: '__proto__' field is forbidden.");
-      }
-      const desc = Object.getOwnPropertyDescriptor(fields, key);
-      if (!desc || !("value" in desc) || !desc.enumerable) {
-        throw new TypeError(
-          `Shape.capRecord: field '${key}' must be an enumerable data property.`,
-        );
-      }
-      entries.push([key, getCapShapeNode(desc.value, `Shape.capRecord.${key}`)]);
-    }
-    return registerCapShape<CapRecordShape<Fields>>({
-      kind: "capRecord",
-      fields: Object.freeze(entries),
-    });
+    const entries = extractPlainObjectEntries(
+      fields,
+      "Shape.capRecord",
+      (key, val) => getCapShapeNode(val, `Shape.capRecord.${key}`),
+      { minEntries: 1, minError: "Shape.capRecord: fields cannot be empty." },
+    );
+    return registerCapShape<CapRecordShape<Fields>>({ kind: "capRecord", fields: entries });
   },
 
   // Outer-TS safe validator (forbidden inside *.sound.ts)
@@ -964,9 +983,7 @@ export function Brand<const Name extends string, T>(
   name: Name,
   shape: Shape<T>,
 ): TransparentBrand<Name, T> {
-  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-    throw new TypeError("Brand: name must be a non-empty well-formed string.");
-  }
+  assertNonEmptyName(name, "Brand name");
   const shapeNode = getShapeNode(shape, `Brand(${name})`);
   if (unwrapRefinedNode(shapeNode).kind === "opt") {
     throw new TypeError(`Brand(${name}): carrier cannot be optional (Shape.opt).`);
@@ -984,9 +1001,7 @@ export function Opaque<const Name extends string, T>(
   name: Name,
   shape: Shape<T>,
 ): OpaqueBrand<Name, T> {
-  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-    throw new TypeError("Opaque: name must be a non-empty well-formed string.");
-  }
+  assertNonEmptyName(name, "Opaque name");
   const shapeNode = getShapeNode(shape, `Opaque(${name})`);
   if (unwrapRefinedNode(shapeNode).kind === "opt") {
     throw new TypeError(`Opaque(${name}): carrier cannot be optional (Shape.opt).`);
@@ -1007,9 +1022,7 @@ export function Secret<const Name extends string, T extends string | bigint | bo
   name: Name,
   shape: Shape<T>,
 ): SecretBrand<Name, T> {
-  if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-    throw new TypeError("Secret: secret name must be a non-empty well-formed string.");
-  }
+  assertNonEmptyName(name, "Secret name");
   const shapeNode = getShapeNode(shape, `Secret(${name})`);
   if (shapeNode.kind !== "str" && shapeNode.kind !== "big" && shapeNode.kind !== "bool") {
     throw new TypeError(`Secret(${name}): secret carrier must be a primitive Shape (str, big, or bool).`);
@@ -1070,41 +1083,24 @@ type IsDataThenCap<
       : false
   : SeenCap;
 
-type ExactKeyMatch<A, B> =
-  [keyof A] extends [keyof B]
-    ? [keyof B] extends [keyof A]
-      ? true
-      : false
-    : false;
+type ExactEq<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
 type MatchCapSlot<S, P> =
   S extends CapShape<infer Name, infer Res>
     ? P extends Capability<infer PName, never, infer PRes>
-      ? [PName] extends [Name]
-        ? [Name] extends [PName]
-          ? [PRes] extends [Res]
-            ? [Res] extends [PRes]
-              ? true
-              : false
-            : false
-          : false
+      ? ExactEq<PName, Name> extends true
+        ? ExactEq<PRes, Res>
         : false
       : false
     : S extends ResShape<infer Name, infer H>
       ? P extends Resource<infer PName, any, infer PH>
-        ? [PName] extends [Name]
-          ? [Name] extends [PName]
-            ? [PH] extends [H]
-              ? [H] extends [PH]
-                ? true
-                : false
-              : false
-            : false
+        ? ExactEq<PName, Name> extends true
+          ? ExactEq<PH, H>
           : false
         : false
       : S extends CapRecordShape<infer Fields>
         ? P extends Record<string, any>
-          ? ExactKeyMatch<Fields, P> extends true
+          ? ExactEq<keyof Fields, keyof P> extends true
             ? ({
                 [K in keyof Fields]: K extends keyof P ? MatchCapSlot<Fields[K], P[K]> : false;
               }[keyof Fields] extends true
@@ -1138,6 +1134,32 @@ type ValidBoundaryEff<
   ? MatchBoundarySlots<Shapes, All>
   : false;
 
+function validateCapLeaf(
+  kindLabel: "Capability" | "Resource",
+  builderName: "Eff.capability" | "Eff.resource",
+  shapeRole: "response" | "handle",
+  expectedName: string,
+  expectedShape: ShapeNode,
+  actual: { readonly name: string; readonly shapeNode: ShapeNode } | undefined,
+  path: string,
+): void {
+  if (!actual) {
+    throw new TypeError(
+      `${path}: unrecognized ${kindLabel} for '${expectedName}' (must be created with ${builderName}).`,
+    );
+  }
+  if (actual.name !== expectedName) {
+    throw new TypeError(
+      `${path}: ${kindLabel.toLowerCase()} name mismatch (expected '${expectedName}', received '${actual.name}').`,
+    );
+  }
+  if (!shapeNodesEqual(actual.shapeNode, expectedShape)) {
+    throw new TypeError(
+      `${path}: ${kindLabel.toLowerCase()} '${expectedName}' ${shapeRole} Shape does not match expected Shape.`,
+    );
+  }
+}
+
 function validateCapSlot(
   expected: CapShapeNode,
   input: unknown,
@@ -1152,21 +1174,15 @@ function validateCapSlot(
         );
       }
       const meta = capVault.get(input);
-      if (!meta) {
-        throw new TypeError(
-          `${path}: unrecognized or raw capability function for '${expected.name}' (must be created with Eff.capability).`,
-        );
-      }
-      if (meta.name !== expected.name) {
-        throw new TypeError(
-          `${path}: capability name mismatch (expected '${expected.name}', received '${meta.name}').`,
-        );
-      }
-      if (!shapeNodesEqual(meta.resNode, expected.resNode)) {
-        throw new TypeError(
-          `${path}: capability '${expected.name}' response Shape does not match expected Shape.`,
-        );
-      }
+      validateCapLeaf(
+        "Capability",
+        "Eff.capability",
+        "response",
+        expected.name,
+        expected.resNode,
+        meta ? { name: meta.name, shapeNode: meta.resNode } : undefined,
+        path,
+      );
       return input;
     }
     case "res": {
@@ -1176,66 +1192,45 @@ function validateCapSlot(
         );
       }
       const node = resVault.get(input);
-      if (!node) {
-        throw new TypeError(
-          `${path}: unrecognized Resource for '${expected.name}' (must be created with Eff.resource).`,
-        );
-      }
-      if (node.name !== expected.name) {
-        throw new TypeError(
-          `${path}: resource name mismatch (expected '${expected.name}', received '${node.name}').`,
-        );
-      }
-      if (!shapeNodesEqual(node.handleNode, expected.handleNode)) {
-        throw new TypeError(
-          `${path}: resource '${expected.name}' handle Shape does not match expected Shape.`,
-        );
-      }
+      validateCapLeaf(
+        "Resource",
+        "Eff.resource",
+        "handle",
+        expected.name,
+        expected.handleNode,
+        node ? { name: node.name, shapeNode: node.handleNode } : undefined,
+        path,
+      );
       return input;
     }
     case "capRecord": {
-      if (!isPlainObject(input)) {
-        throw new TypeError(
-          `${path}: expected capability record, received ${describeReceivedKind(input)}.`,
-        );
-      }
-      if (resVault.has(input)) {
+      const failBox: ValidateFailBox = { detail: "" };
+      const obj = checkPlainObjectHeader(
+        input,
+        path,
+        "capability record",
+        "capability record",
+        active,
+        failBox,
+      );
+      if (obj === FAIL) throw new TypeError(`${failBox.detail}.`);
+      if (resVault.has(obj)) {
         throw new TypeError(`${path}: expected capability record, received Resource.`);
       }
-      if (active.has(input)) {
-        throw new TypeError(`${path}: cyclic capability record is not allowed.`);
-      }
-      if (Object.getOwnPropertySymbols(input).length > 0) {
-        throw new TypeError(`${path}: symbol properties are not allowed on capability records.`);
-      }
-      const ownNames = Object.getOwnPropertyNames(input);
-      for (const [key] of expected.fields) {
-        const fieldPath = formatFieldPath(path, key);
-        const desc = Object.getOwnPropertyDescriptor(input, key);
-        if (!desc) {
-          throw new TypeError(`${fieldPath}: missing required capability/resource field.`);
-        }
-        if (!("value" in desc) || !desc.enumerable) {
-          throw new TypeError(
-            `${fieldPath}: capability record field must be an enumerable data property.`,
-          );
-        }
-      }
-      if (ownNames.length !== expected.fields.length) {
-        throw new TypeError(`${path}: unexpected extra field(s) in capability record.`);
-      }
-      active.add(input);
-      try {
-        const out: Record<string, unknown> = {};
-        for (const [key, fieldExpected] of expected.fields) {
-          const fieldPath = formatFieldPath(path, key);
-          const desc = Object.getOwnPropertyDescriptor(input, key)!;
-          defineFrozenProp(out, key, validateCapSlot(fieldExpected, desc.value, fieldPath, active));
-        }
-        return Object.freeze(out);
-      } finally {
-        active.delete(input);
-      }
+      const frozen = validatePlainObjectFields(
+        obj,
+        path,
+        "capability record",
+        expected.fields,
+        0,
+        active,
+        failBox,
+        (fieldExpected, val, fieldPath) => validateCapSlot(fieldExpected, val, fieldPath, active),
+        undefined,
+        "capability/resource field",
+      );
+      if (frozen === FAIL) throw new TypeError(`${failBox.detail}.`);
+      return frozen;
     }
   }
 }
@@ -1347,25 +1342,46 @@ function makeEff<Cap extends string, A>(node: EffNode): Eff<Cap, A> {
 }
 
 function getEffNode(eff: unknown, context: string): EffNode {
-  if (typeof eff !== "object" || eff === null) {
-    throw new TypeError(`${context}: expected a SoundTS Eff descriptor.`);
-  }
-  const node = effVault.get(eff);
-  if (!node) throw new TypeError(`${context}: unrecognized Eff descriptor.`);
-  return node;
+  return lookupVault(effVault, eff, "Eff descriptor", context);
 }
 
 function getResNode(res: unknown, context: string): ResNode {
-  if (typeof res !== "object" || res === null) {
-    throw new TypeError(`${context}: expected a SoundTS Resource descriptor.`);
-  }
-  const node = resVault.get(res);
-  if (!node) throw new TypeError(`${context}: unrecognized Resource descriptor.`);
-  return node;
+  return lookupVault(resVault, res, "Resource descriptor", context);
 }
 
 function errorReason(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+async function runInboundQuarantine(
+  kindLabel: "capability" | "resource",
+  name: string,
+  expectedNode: ShapeNode,
+  pathLabel: "response" | "handle",
+  verb: "returned invalid value" | "acquired invalid handle",
+  runFn: (arg: unknown) => unknown | Promise<unknown>,
+  arg: unknown,
+): Promise<EffRunResult<unknown>> {
+  let raw: unknown;
+  try {
+    raw = await runFn(arg);
+  } catch (err) {
+    return { kind: "err", reason: errorReason(err) };
+  }
+  const failBox: ValidateFailBox = { detail: "" };
+  let validated: unknown;
+  try {
+    validated = validateAndFreeze(expectedNode, raw, pathLabel, new WeakSet(), failBox);
+  } catch (err) {
+    return { kind: "err", reason: errorReason(err) };
+  }
+  if (validated === FAIL) {
+    return {
+      kind: "err",
+      reason: `SoundTS runtime: ${kindLabel} '${name}' ${verb} (${failBox.detail}).`,
+    };
+  }
+  return { kind: "ok", value: validated };
 }
 
 async function execEff(
@@ -1386,29 +1402,22 @@ async function execEff(
     case "fail":
       return { kind: "err", reason: node.reason };
     case "ext": {
-      let rawResp: unknown;
-      try {
-        rawResp = await node.handler(node.arg);
-      } catch (err) {
-        return { kind: "err", reason: errorReason(err) };
-      }
-      let validated: unknown;
-      const failBox: ValidateFailBox = { detail: "" };
-      try {
-        validated = validateAndFreeze(node.resNode, rawResp, "response", new WeakSet(), failBox);
-      } catch (err) {
-        return { kind: "err", reason: errorReason(err) };
-      }
-      if (validated === FAIL) {
-        return {
-          kind: "err",
-          reason: `SoundTS runtime: capability '${node.name}' returned invalid value (${failBox.detail}).`,
-        };
-      }
+      const checked = await runInboundQuarantine(
+        "capability",
+        node.name,
+        node.resNode,
+        "response",
+        "returned invalid value",
+        node.handler,
+        node.arg,
+      );
+      if (checked.kind === "err") return checked;
       if (trace) {
-        trace.push(Object.freeze({ kind: "ext", name: node.name, arg: node.arg, resp: validated }));
+        trace.push(
+          Object.freeze({ kind: "ext", name: node.name, arg: node.arg, resp: checked.value }),
+        );
       }
-      return { kind: "ok", value: validated };
+      return checked;
     }
     case "bind": {
       const first = await execEff(node.m, trace, mode);
@@ -1439,31 +1448,17 @@ async function execEff(
       return r1.kind === "err" ? r1 : r2;
     }
     case "bracket": {
-      let rawHandle: unknown;
-      try {
-        rawHandle = await node.res.acquire(node.arg);
-      } catch (err) {
-        return { kind: "err", reason: errorReason(err) };
-      }
-      let validatedHandle: unknown;
-      const failBox: ValidateFailBox = { detail: "" };
-      try {
-        validatedHandle = validateAndFreeze(
-          node.res.handleNode,
-          rawHandle,
-          "handle",
-          new WeakSet(),
-          failBox,
-        );
-      } catch (err) {
-        return { kind: "err", reason: errorReason(err) };
-      }
-      if (validatedHandle === FAIL) {
-        return {
-          kind: "err",
-          reason: `SoundTS runtime: resource '${node.res.name}' acquired invalid handle (${failBox.detail}).`,
-        };
-      }
+      const acq = await runInboundQuarantine(
+        "resource",
+        node.res.name,
+        node.res.handleNode,
+        "handle",
+        "acquired invalid handle",
+        node.res.acquire,
+        node.arg,
+      );
+      if (acq.kind === "err") return acq;
+      const validatedHandle = acq.value;
       if (trace) {
         trace.push(
           Object.freeze({ kind: "acquire", resource: node.res.name, handle: validatedHandle }),
@@ -1610,24 +1605,17 @@ export const Eff = Object.freeze({
     xs: readonly A[],
     fn: (item: A) => Eff<C, B>,
   ): Eff<C, readonly B[]> {
-    if (
-      !Array.isArray(xs) ||
-      Object.getPrototypeOf(xs) !== Array.prototype ||
-      Object.getOwnPropertySymbols(xs).length > 0 ||
-      Object.getOwnPropertyNames(xs).length !== xs.length + 1
-    ) {
-      throw new TypeError("Eff.forEach: first argument must be a dense plain array.");
+    const failBox: ValidateFailBox = { detail: "" };
+    const items = readDensePlainArray(xs, "Eff.forEach", undefined, failBox);
+    if (items === FAIL) {
+      throw new TypeError(`Eff.forEach: ${failBox.detail}.`);
     }
     if (typeof fn !== "function") {
       throw new TypeError("Eff.forEach: second argument must be a function.");
     }
     const snapshot: unknown[] = [];
-    for (let i = 0; i < xs.length; i++) {
-      const desc = Object.getOwnPropertyDescriptor(xs, i);
-      if (!desc || !("value" in desc) || !desc.enumerable) {
-        throw new TypeError(`Eff.forEach: element ${i} must be an enumerable data property.`);
-      }
-      defineFrozenProp(snapshot, String(i), desc.value);
+    for (let i = 0; i < items.length; i++) {
+      defineFrozenProp(snapshot, String(i), items[i]);
     }
     return makeEff<C, readonly B[]>({
       kind: "forEach",
@@ -1642,9 +1630,7 @@ export const Eff = Object.freeze({
     resShape: Shape<Res>,
     handler: (arg: Arg) => Res | Promise<Res>,
   ): Capability<Cap, Arg, Res> {
-    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-      throw new TypeError("Eff.capability: name must be a non-empty well-formed string.");
-    }
+    assertNonEmptyName(name, "Eff.capability name");
     const resNode = getShapeNode(resShape, `Eff.capability(${name})`);
     if (typeof handler !== "function") {
       throw new TypeError(`Eff.capability(${name}): handler must be a function.`);
@@ -1667,9 +1653,7 @@ export const Eff = Object.freeze({
     acquire: (arg: Arg) => H | Promise<H>,
     release: (handle: H) => void | Promise<void>,
   ): Resource<R, Arg, H> {
-    if (typeof name !== "string" || name.length === 0 || !name.isWellFormed()) {
-      throw new TypeError("Eff.resource: name must be a non-empty well-formed string.");
-    }
+    assertNonEmptyName(name, "Eff.resource name");
     const handleNode = getShapeNode(handleShape, `Eff.resource(${name})`);
     if (typeof acquire !== "function" || typeof release !== "function") {
       throw new TypeError(`Eff.resource(${name}): acquire and release must be functions.`);

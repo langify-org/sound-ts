@@ -614,38 +614,6 @@ where
     | [],     .nil       => .nil
     | _ :: _, .cons h tl => .cons (h.rename Mem.there) (liftArgTerms tl)
 
-def buildEnsVarArgs {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)}
-    (ret : DataTy) (ps : List DataTy) :
-    ArgTerms pol m (ret.toRTy :: (ps.map DataTy.toRTy ++ Γ)) (ps ++ [ret]) :=
-  go ps (.cons (.var .here) .nil)
-where
-  liftArgTerms {a : RTy tsPrimSig} {Δ : List (RTy tsPrimSig)} :
-      {qs : List DataTy} → ArgTerms pol m Δ qs → ArgTerms pol m (a :: Δ) qs
-    | [],     .nil       => .nil
-    | _ :: _, .cons h tl => .cons (h.rename Mem.there) (liftArgTerms tl)
-
-  go {Δ : List (RTy tsPrimSig)} :
-      (qs : List DataTy) → ArgTerms pol m (ret.toRTy :: Δ) [ret] →
-      ArgTerms pol m (ret.toRTy :: (qs.map DataTy.toRTy ++ Δ)) (qs ++ [ret])
-    | [],     retArg => retArg
-    | _ :: qs, retArg =>
-        let inner := go qs retArg
-        let shifted : ArgTerms pol m (_ :: ret.toRTy :: (qs.map DataTy.toRTy ++ Δ)) (qs ++ [ret]) :=
-          liftArgTerms inner
-        let swapped := swapFirstTwoArgs shifted
-        .cons (.var (.there .here)) swapped
-
-  swapMem {a b τ : RTy tsPrimSig} {Δ : List (RTy tsPrimSig)} :
-      Mem τ (a :: b :: Δ) → Mem τ (b :: a :: Δ)
-    | .here           => .there .here
-    | .there .here    => .here
-    | .there (.there m) => .there (.there m)
-
-  swapFirstTwoArgs {a b : RTy tsPrimSig} {Δ : List (RTy tsPrimSig)} :
-      {qs : List DataTy} → ArgTerms pol m (a :: b :: Δ) qs → ArgTerms pol m (b :: a :: Δ) qs
-    | [],     .nil       => .nil
-    | _ :: _, .cons h tl => .cons (h.rename swapMem) (swapFirstTwoArgs tl)
-
 /-! ## 3. Indexed `RefTerm` & Single Audited `coerceRefTerm` Funnel (`subtyping_orthogonal`) -/
 
 /-- True iff `tag` is a transparent `Brand` (`(owner, all)`). Strictly false for `Opaque` and `Secret`,
@@ -1552,6 +1520,154 @@ def findPredNarrow {brands : List BrandMeta} {Γ : List (RTy tsPrimSig)}
         else none
     | _ => none
 
+def discMissEntry {pol : BoundaryPolicy} (disc : String) (origBase : BaseTy)
+    (origRef : RefBaseTy pol origBase) :
+    {remVs : List (String × List (String × Bool × BaseTy))} →
+    RefVariants pol remVs → remVs ≠ [] →
+    { e : CtxEntry pol // e.toRTy = variantsToRTy remVs }
+  | [], _, hNe => False.elim (hNe rfl)
+  | [(otherTag, _)], .cons _ otherRefFs .nil, _ =>
+      ⟨.narrowedSingle disc otherTag otherRefFs origBase origRef, rfl⟩
+  | _ :: _ :: _, rvs, _ =>
+      ⟨.narrowedSub disc rvs origBase origRef, rfl⟩
+
+def strEnumMissEntry {pol : BoundaryPolicy} (origBase : BaseTy)
+    (origRef : RefBaseTy pol origBase) :
+    (remLits : List String) → remLits ≠ [] →
+    { e : CtxEntry pol // e.toRTy = strEnumToRTy remLits }
+  | [], hNe => False.elim (hNe rfl)
+  | [otherLit], _ => ⟨.narrowedStrLit otherLit origBase origRef, rfl⟩
+  | l₁ :: l₂ :: rest, _ => ⟨.narrowedStrEnum (l₁ :: l₂ :: rest) origBase origRef, rfl⟩
+
+/-- Unified result of recognizing a single sum-splitting narrowing condition
+    (`x !== undefined`, `x.disc === "tag"`, or `x === "lit"`). -/
+structure SumSplitNarrow (pol : BoundaryPolicy) (m : Mod) (Γ : List (RTy tsPrimSig)) where
+  inlName   : String
+  inlEntry  : CtxEntry pol
+  inrName   : String
+  inrEntry  : CtxEntry pol
+  inlIsThn  : Bool
+  splitTerm : Term tsPrimSig pol m Γ (.sum inlEntry.toRTy inrEntry.toRTy)
+
+def findSumSplitNarrow {brands : List BrandMeta} {m : Mod} {Γ : List (RTy tsPrimSig)}
+    (ctx : Ctx (projectPol brands) Γ) (cond : RawExpr) :
+    Option (SumSplitNarrow (projectPol brands) m Γ) :=
+  match findUndefNarrow ctx cond with
+  | some ⟨vName, base, baseRef, isEqUndef, mem⟩ =>
+      some {
+        inlName   := vName
+        inlEntry  := .val ⟨.plain base, ⟨baseRef, []⟩⟩
+        inrName   := "<undef>"
+        inrEntry  := .val (RefDataTy.plain (.plain .bool))
+        inlIsThn  := !isEqUndef
+        splitTerm := .var mem
+      }
+  | none =>
+      match findDiscNarrow (brands := brands) (m := m) ctx cond with
+      | some ⟨vName, disc, tag, isEq, origBase, origRef,
+              ⟨_, targetRefFs, _, remRefVs, hRemNe, splitTerm⟩⟩ =>
+          let ⟨missEntry, hMiss⟩ := discMissEntry disc origBase origRef remRefVs hRemNe
+          some {
+            inlName   := vName
+            inlEntry  := .narrowedSingle disc tag targetRefFs origBase origRef
+            inrName   := vName
+            inrEntry  := missEntry
+            inlIsThn  := isEq
+            splitTerm := hMiss.symm ▸ splitTerm
+          }
+      | none =>
+          match findStrEnumNarrow (brands := brands) (m := m) ctx cond with
+          | some ⟨vName, lit, isEq, origBase, origRef, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
+              let ⟨missEntry, hMiss⟩ := strEnumMissEntry origBase origRef remLits hRemNe
+              some {
+                inlName   := vName
+                inlEntry  := .narrowedStrLit lit origBase origRef
+                inrName   := vName
+                inrEntry  := missEntry
+                inlIsThn  := isEq
+                splitTerm := hMiss.symm ▸ splitTerm
+              }
+          | none => none
+
+/-- Abstract branch-combining algebra unifying Checked (`RefTerm`), Synthesized
+    (`Σ τ, RefTerm τ`), and Effectful (`EffTermRes`) single-condition narrowing and
+    compound `&&`-bundle unpacking. -/
+structure BranchAlgebra (pol : BoundaryPolicy) (m : Mod)
+    (impTys Γ_mod : List (RTy tsPrimSig))
+    (toExtra : List (RTy tsPrimSig) → List (RTy tsPrimSig))
+    (Res : List (RTy tsPrimSig) → Type) where
+  mkCaseSum : ∀ {loc : List (RTy tsPrimSig)} {τ₁ τ₂ : RTy tsPrimSig},
+    Term tsPrimSig pol m (toExtra loc ++ Γ_mod) (.sum τ₁ τ₂) →
+    List (CallObl pol impTys) →
+    Res (τ₁ :: loc) → Res (τ₂ :: loc) → ElabM (Res loc)
+  mkIte : ∀ {loc : List (RTy tsPrimSig)},
+    Term tsPrimSig pol m (toExtra loc ++ Γ_mod) .bool →
+    List (CallObl pol impTys) →
+    Res loc → Res loc → ElabM (Res loc)
+  mkUnpackPair : ∀ {loc : List (RTy tsPrimSig)} {τ₁ τ₂ : RTy tsPrimSig},
+    Res (τ₂ :: τ₁ :: (.pair τ₁ τ₂) :: loc) → ElabM (Res ((.pair τ₁ τ₂) :: loc))
+
+def elabSingleNarrowBranchWith {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod loc : List (RTy tsPrimSig)}
+    (toExtra : List (RTy tsPrimSig) → List (RTy tsPrimSig))
+    (hCons : ∀ a xs, toExtra (a :: xs) = a :: toExtra xs)
+    (Res : List (RTy tsPrimSig) → Type)
+    (alg : BranchAlgebra (projectPol brands) m impTys Γ_mod toExtra Res)
+    (env : ElabEnv brands)
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m
+      (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc ++ impTys))
+    (ctx : Ctx (projectPol brands) (toExtra loc ++ Γ_mod)) (cond : RawExpr)
+    (elabCond : ElabM (RefTerm (projectPol brands) m (toExtra loc ++ Γ_mod) impTys (RefDataTy.plain (.plain .bool))))
+    (elabThn : ∀ {loc'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc' ++ impTys) →
+      Ctx (projectPol brands) (toExtra loc' ++ Γ_mod) → ElabM (Res loc'))
+    (elabEls : ∀ {loc'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc' ++ impTys) →
+      Ctx (projectPol brands) (toExtra loc' ++ Γ_mod) → ElabM (Res loc')) :
+    ElabM (Res loc) := do
+  match findSumSplitNarrow (brands := brands) (m := m) ctx cond with
+  | some s =>
+      let splitC := octx.lc.closeSmart (toExtra loc) s.splitTerm
+      let pfInl : PathFrame tsPrimSig (projectPol brands) m
+          (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra (s.inlEntry.toRTy :: loc) ++ impTys) :=
+        hCons s.inlEntry.toRTy loc ▸ pf.append (.assumeInl splitC .nil)
+      let pfInr : PathFrame tsPrimSig (projectPol brands) m
+          (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra (s.inrEntry.toRTy :: loc) ++ impTys) :=
+        hCons s.inrEntry.toRTy loc ▸ pf.append (.assumeInr splitC .nil)
+      let ctxInl : Ctx (projectPol brands) (toExtra (s.inlEntry.toRTy :: loc) ++ Γ_mod) :=
+        hCons s.inlEntry.toRTy loc ▸ Ctx.cons s.inlName s.inlEntry ctx
+      let ctxInr : Ctx (projectPol brands) (toExtra (s.inrEntry.toRTy :: loc) ++ Γ_mod) :=
+        hCons s.inrEntry.toRTy loc ▸ Ctx.cons s.inrName s.inrEntry ctx
+      if s.inlIsThn then
+        let inlRes ← elabThn (loc' := s.inlEntry.toRTy :: loc) pfInl ctxInl
+        let inrRes ← elabEls (loc' := s.inrEntry.toRTy :: loc) pfInr ctxInr
+        alg.mkCaseSum s.splitTerm [] inlRes inrRes
+      else
+        let inrRes ← elabThn (loc' := s.inrEntry.toRTy :: loc) pfInr ctxInr
+        let inlRes ← elabEls (loc' := s.inlEntry.toRTy :: loc) pfInl ctxInl
+        alg.mkCaseSum s.splitTerm [] inlRes inrRes
+  | none =>
+      let condRt ← elabCond
+      let condC := octx.lc.closeSmart (toExtra loc) condRt.term
+      let (ctxThn, ctxEls) := match findPredNarrow env ctx cond with
+        | some ⟨vName, true, _, pr⟩  => (ctx.refineVar vName pr, ctx)
+        | some ⟨vName, false, _, pr⟩ => (ctx, ctx.refineVar vName pr)
+        | none                       => (ctx, ctx)
+      let thnRes ← elabThn (loc' := loc) (pf.append (.assumeTrue condC .nil)) ctxThn
+      let elsRes ← elabEls (loc' := loc) (pf.append (.assumeFalse condC .nil)) ctxEls
+      alg.mkIte condRt.term condRt.obls thnRes elsRes
+
+private def checkedBranchAlg {pol : BoundaryPolicy} {m : Mod}
+    {impTys Γ_mod : List (RTy tsPrimSig)} (τ : RefDataTy pol) :
+    BranchAlgebra pol m impTys Γ_mod id (fun extra => RefTerm pol m (extra ++ Γ_mod) impTys τ) where
+  mkCaseSum scrut extraObls inlRt inrRt :=
+    pure ⟨.caseSum scrut inlRt.term inrRt.term, extraObls ++ inlRt.obls ++ inrRt.obls⟩
+  mkIte condT extraObls thnRt elsRt :=
+    pure ⟨.ite condT thnRt.term elsRt.term, extraObls ++ thnRt.obls ++ elsRt.obls⟩
+  mkUnpackPair innerRt :=
+    pure ⟨termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRt.term), innerRt.obls⟩
+
 def elabSingleNarrowBranch {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)} {τ : RefDataTy (projectPol brands)}
     (env : ElabEnv brands)
@@ -1567,81 +1683,8 @@ def elabSingleNarrowBranch {brands : List BrandMeta} {m : Mod}
       PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (projectPol brands) (extra' ++ Γ_mod) →
       ElabM (RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
-    ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
-  match findUndefNarrow ctx cond with
-  | some ⟨vName, base, baseRef, isEqUndef, mem⟩ =>
-      let scrutC := octx.lc.closeSmart extra (.var mem)
-      let pfVal := pf.append (.assumeInl scrutC .nil)
-      let pfUndef := pf.append (.assumeInr scrutC .nil)
-      let ctxVal : Ctx (projectPol brands) ((base.toRTy :: extra) ++ Γ_mod) :=
-        Ctx.cons vName (.val ⟨.plain base, ⟨baseRef, []⟩⟩) ctx
-      let ctxUndef : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
-        Ctx.cons "<undef>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      if isEqUndef then
-        let elsRt ← elabEls pfVal ctxVal
-        let thnRt ← elabThn pfUndef ctxUndef
-        pure ⟨.caseSum (.var mem) elsRt.term thnRt.term, elsRt.obls ++ thnRt.obls⟩
-      else
-        let thnRt ← elabThn pfVal ctxVal
-        let elsRt ← elabEls pfUndef ctxUndef
-        pure ⟨.caseSum (.var mem) thnRt.term elsRt.term, thnRt.obls ++ elsRt.obls⟩
-  | none =>
-      match findDiscNarrow (brands := brands) (m := m) ctx cond with
-      | some ⟨vName, disc, tag, isEq, origBase, origRef,
-              ⟨targetFs, targetRefFs, remVs, remRefVs, hRemNe, splitTerm⟩⟩ =>
-          let splitC := octx.lc.closeSmart extra splitTerm
-          let pfHit := pf.append (.assumeInl splitC .nil)
-          let pfMiss := pf.append (.assumeInr splitC .nil)
-          let ctxHit : Ctx (projectPol brands) ((fieldsToRTy targetFs :: extra) ++ Γ_mod) :=
-            Ctx.cons vName (.narrowedSingle disc tag targetRefFs origBase origRef) ctx
-          let ctxMiss : Ctx (projectPol brands) ((variantsToRTy remVs :: extra) ++ Γ_mod) :=
-            match remVs, remRefVs, hRemNe with
-            | [], _, hNe => False.elim (hNe rfl)
-            | [(otherTag, _)], .cons _ otherRefFs .nil, _ =>
-                Ctx.cons vName (.narrowedSingle disc otherTag otherRefFs origBase origRef) ctx
-            | _ :: _ :: _, rvs, _ =>
-                Ctx.cons vName (.narrowedSub disc rvs origBase origRef) ctx
-          if isEq then
-            let thnRt ← elabThn pfHit ctxHit
-            let elsRt ← elabEls pfMiss ctxMiss
-            pure ⟨.caseSum splitTerm thnRt.term elsRt.term, thnRt.obls ++ elsRt.obls⟩
-          else
-            let thnRt ← elabThn pfMiss ctxMiss
-            let elsRt ← elabEls pfHit ctxHit
-            pure ⟨.caseSum splitTerm elsRt.term thnRt.term, thnRt.obls ++ elsRt.obls⟩
-      | none =>
-          match findStrEnumNarrow (brands := brands) (m := m) ctx cond with
-          | some ⟨vName, lit, isEq, origBase, origRef, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
-              let splitC := octx.lc.closeSmart extra splitTerm
-              let pfHit := pf.append (.assumeInl splitC .nil)
-              let pfMiss := pf.append (.assumeInr splitC .nil)
-              let ctxHit : Ctx (projectPol brands) ((.base .unit :: extra) ++ Γ_mod) :=
-                Ctx.cons vName (.narrowedStrLit lit origBase origRef) ctx
-              let ctxMiss : Ctx (projectPol brands) ((strEnumToRTy remLits :: extra) ++ Γ_mod) :=
-                match remLits, hRemNe with
-                | [], hNe => False.elim (hNe rfl)
-                | [otherLit], _ =>
-                    Ctx.cons vName (.narrowedStrLit otherLit origBase origRef) ctx
-                | l₁ :: l₂ :: rest, _ =>
-                    Ctx.cons vName (.narrowedStrEnum (l₁ :: l₂ :: rest) origBase origRef) ctx
-              if isEq then
-                let thnRt ← elabThn pfHit ctxHit
-                let elsRt ← elabEls pfMiss ctxMiss
-                pure ⟨.caseSum splitTerm thnRt.term elsRt.term, thnRt.obls ++ elsRt.obls⟩
-              else
-                let thnRt ← elabThn pfMiss ctxMiss
-                let elsRt ← elabEls pfHit ctxHit
-                pure ⟨.caseSum splitTerm elsRt.term thnRt.term, thnRt.obls ++ elsRt.obls⟩
-          | none =>
-              let condRt ← elabCond
-              let condC := octx.lc.closeSmart extra condRt.term
-              let (ctxThn, ctxEls) := match findPredNarrow env ctx cond with
-                | some ⟨vName, true, _, pr⟩  => (ctx.refineVar vName pr, ctx)
-                | some ⟨vName, false, _, pr⟩ => (ctx, ctx.refineVar vName pr)
-                | none                       => (ctx, ctx)
-              let thnRt ← elabThn (pf.append (.assumeTrue condC .nil)) ctxThn
-              let elsRt ← elabEls (pf.append (.assumeFalse condC .nil)) ctxEls
-              pure ⟨.ite condRt.term thnRt.term elsRt.term, condRt.obls ++ thnRt.obls ++ elsRt.obls⟩
+    ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) :=
+  elabSingleNarrowBranchWith id (fun _ _ => rfl) _ (checkedBranchAlg τ) env octx pf ctx cond elabCond elabThn elabEls
 
 /-! ## 5. Compound `&&` / `||` Flattening & Narrowing Bundle Helpers -/
 
@@ -1776,25 +1819,6 @@ def flattenOrPair (l r : RawExpr) (sp : Span) :
     omega,
     by simp only [exprWeight, exprsWeight] at hrW ⊢; omega⟩
 
-def discMissEntry {pol : BoundaryPolicy} (disc : String) (origBase : BaseTy)
-    (origRef : RefBaseTy pol origBase) :
-    {remVs : List (String × List (String × Bool × BaseTy))} →
-    RefVariants pol remVs → remVs ≠ [] →
-    { e : CtxEntry pol // e.toRTy = variantsToRTy remVs }
-  | [], _, hNe => False.elim (hNe rfl)
-  | [(otherTag, _)], .cons _ otherRefFs .nil, _ =>
-      ⟨.narrowedSingle disc otherTag otherRefFs origBase origRef, rfl⟩
-  | _ :: _ :: _, rvs, _ =>
-      ⟨.narrowedSub disc rvs origBase origRef, rfl⟩
-
-def strEnumMissEntry {pol : BoundaryPolicy} (origBase : BaseTy)
-    (origRef : RefBaseTy pol origBase) :
-    (remLits : List String) → remLits ≠ [] →
-    { e : CtxEntry pol // e.toRTy = strEnumToRTy remLits }
-  | [], hNe => False.elim (hNe rfl)
-  | [otherLit], _ => ⟨.narrowedStrLit otherLit origBase origRef, rfl⟩
-  | l₁ :: l₂ :: rest, _ => ⟨.narrowedStrEnum (l₁ :: l₂ :: rest) origBase origRef, rfl⟩
-
 def bundleRTy {pol : BoundaryPolicy} : List (String × CtxEntry pol) → RTy tsPrimSig
   | []           => .base .unit
   | (_, e) :: rs => .pair e.toRTy (bundleRTy rs)
@@ -1879,31 +1903,92 @@ def wrapAndNarrowInr {pol : BoundaryPolicy} {m : Mod} {Γ : List (RTy tsPrimSig)
             (.inl (.pair (.var (.there .here)) (.var .here)))
             (.inr (.litBool false))))
 
-private def unpackAndBundle {brands : List BrandMeta} {m : Mod}
-    {impTys Γ_mod : List (RTy tsPrimSig)} {τ : RefDataTy (projectPol brands)}
+private def unpackAndBundleWith {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod : List (RTy tsPrimSig)}
+    (toExtra : List (RTy tsPrimSig) → List (RTy tsPrimSig))
+    (hCons : ∀ a xs, toExtra (a :: xs) = a :: toExtra xs)
+    (Res : List (RTy tsPrimSig) → Type)
+    (alg : BranchAlgebra (projectPol brands) m impTys Γ_mod toExtra Res)
     (octx : OblCtx (projectPol brands) m impTys Γ_mod) :
     (remBindings : List (String × CtxEntry (projectPol brands))) →
-    {extraBase : List (RTy tsPrimSig)} →
+    {locBase : List (RTy tsPrimSig)} →
     PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
-      ((bundleRTy remBindings :: extraBase) ++ impTys) →
-    Ctx (projectPol brands) ((bundleRTy remBindings :: extraBase) ++ Γ_mod) →
-    (∀ {extra'},
-      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
-      Ctx (projectPol brands) (extra' ++ Γ_mod) →
-      ElabM (RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) →
-    ElabM (RefTerm (projectPol brands) m ((bundleRTy remBindings :: extraBase) ++ Γ_mod) impTys τ)
+      (toExtra (bundleRTy remBindings :: locBase) ++ impTys) →
+    Ctx (projectPol brands) (toExtra (bundleRTy remBindings :: locBase) ++ Γ_mod) →
+    (∀ {loc'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc' ++ impTys) →
+      Ctx (projectPol brands) (toExtra loc' ++ Γ_mod) → ElabM (Res loc')) →
+    ElabM (Res (bundleRTy remBindings :: locBase))
   | [], _, pfCur, ctxCur, k => k pfCur ctxCur
-  | (vName, entry) :: rest, extraBase, pfCur, ctxCur, k => do
-      let pf1 := pfCur.append (.bindLet (.fst (.var .here)) .nil)
-      let ctx1 : Ctx (projectPol brands) ((entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
-        Ctx.cons vName entry ctxCur
-      let pf2 := pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
-      let ctx2 : Ctx (projectPol brands) ((bundleRTy rest :: entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
-      let innerRt ←
-        unpackAndBundle (extraBase := entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase)
-          octx rest pf2 ctx2 k
-      pure ⟨termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRt.term), innerRt.obls⟩
+  | (vName, entry) :: rest, locBase, pfCur, ctxCur, k => do
+      let bTy := bundleRTy ((vName, entry) :: rest)
+      let pf0 : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
+          ((.pair entry.toRTy (bundleRTy rest) :: toExtra locBase) ++ impTys) :=
+        hCons bTy locBase ▸ pfCur
+      let pf1 : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
+          ((entry.toRTy :: bTy :: toExtra locBase) ++ impTys) :=
+        pf0.append (.bindLet (.fst (.var .here)) .nil)
+      let pf2 : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
+          (toExtra (bundleRTy rest :: entry.toRTy :: bTy :: locBase) ++ impTys) :=
+        have h : toExtra (bundleRTy rest :: entry.toRTy :: bTy :: locBase) =
+                 bundleRTy rest :: entry.toRTy :: bTy :: toExtra locBase := by
+          simp [hCons]
+        h.symm ▸ pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
+      let ctx1 : Ctx (projectPol brands) ((entry.toRTy :: bTy :: toExtra locBase) ++ Γ_mod) :=
+        Ctx.cons vName entry (hCons bTy locBase ▸ ctxCur)
+      let ctx2 : Ctx (projectPol brands) (toExtra (bundleRTy rest :: entry.toRTy :: bTy :: locBase) ++ Γ_mod) :=
+        have h : toExtra (bundleRTy rest :: entry.toRTy :: bTy :: locBase) =
+                 bundleRTy rest :: entry.toRTy :: bTy :: toExtra locBase := by
+          simp [hCons]
+        h.symm ▸ Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
+      let innerRes ←
+        unpackAndBundleWith toExtra hCons Res alg octx rest
+          (locBase := entry.toRTy :: bTy :: locBase) pf2 ctx2 k
+      alg.mkUnpackPair innerRes
+
+def finishAndBranchWith {brands : List BrandMeta} {m : Mod}
+    {impTys Γ_mod loc : List (RTy tsPrimSig)}
+    (toExtra : List (RTy tsPrimSig) → List (RTy tsPrimSig))
+    (hCons : ∀ a xs, toExtra (a :: xs) = a :: toExtra xs)
+    (Res : List (RTy tsPrimSig) → Type)
+    (alg : BranchAlgebra (projectPol brands) m impTys Γ_mod toExtra Res)
+    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
+    (pf : PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc ++ impTys))
+    (ctx : Ctx (projectPol brands) (toExtra loc ++ Γ_mod))
+    (andRes : AndRes (projectPol brands) m (toExtra loc ++ Γ_mod))
+    (condObs : List (CallObl (projectPol brands) impTys))
+    (elabThn : ∀ {loc'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc' ++ impTys) →
+      Ctx (projectPol brands) (toExtra loc' ++ Γ_mod) → ElabM (Res loc'))
+    (elabEls : ∀ {loc'},
+      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra loc' ++ impTys) →
+      Ctx (projectPol brands) (toExtra loc' ++ Γ_mod) → ElabM (Res loc')) :
+    ElabM (Res loc) := do
+  match andRes with
+  | .plain condT refs =>
+      let condC := octx.lc.closeSmart (toExtra loc) condT
+      let thnRes ← elabThn (loc' := loc) (pf.append (.assumeTrue condC .nil)) (applyRefinedVars ctx refs)
+      let elsRes ← elabEls (loc' := loc) (pf.append (.assumeFalse condC .nil)) ctx
+      alg.mkIte condT condObs thnRes elsRes
+  | .narrow bindings refs bundleT =>
+      let bundleC := octx.lc.closeSmart (toExtra loc) bundleT
+      let pfThn0 : PathFrame tsPrimSig (projectPol brands) m
+          (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra (bundleRTy bindings :: loc) ++ impTys) :=
+        hCons (bundleRTy bindings) loc ▸
+          match bundleT with
+          | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
+          | _      => pf.append (.assumeInl bundleC .nil)
+      let ctxThn0 : Ctx (projectPol brands) (toExtra (bundleRTy bindings :: loc) ++ Γ_mod) :=
+        hCons (bundleRTy bindings) loc ▸ Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
+      let thnRes ← unpackAndBundleWith toExtra hCons Res alg octx bindings (locBase := loc) pfThn0 ctxThn0
+        fun pf' ctx' => elabThn pf' (applyRefinedVars ctx' refs)
+      let pfEls : PathFrame tsPrimSig (projectPol brands) m
+          (octx.paramTys.map DataTy.toRTy ++ impTys) (toExtra (.bool :: loc) ++ impTys) :=
+        hCons .bool loc ▸ pf.append (.assumeInr bundleC .nil)
+      let ctxEls : Ctx (projectPol brands) (toExtra (.bool :: loc) ++ Γ_mod) :=
+        hCons .bool loc ▸ Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
+      let elsRes ← elabEls (loc' := .bool :: loc) pfEls ctxEls
+      alg.mkCaseSum bundleT condObs thnRes elsRes
 
 def finishAndBranch {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)} {τ : RefDataTy (projectPol brands)}
@@ -1920,27 +2005,8 @@ def finishAndBranch {brands : List BrandMeta} {m : Mod}
       PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (projectPol brands) (extra' ++ Γ_mod) →
       ElabM (RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
-    ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
-  match andRes with
-  | .plain condT refs =>
-      let condC := octx.lc.closeSmart extra condT
-      let thnRt ← elabThn (pf.append (.assumeTrue condC .nil)) (applyRefinedVars ctx refs)
-      let elsRt ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
-      pure ⟨.ite condT thnRt.term elsRt.term, condObs ++ thnRt.obls ++ elsRt.obls⟩
-  | .narrow bindings refs bundleT =>
-      let bundleC := octx.lc.closeSmart extra bundleT
-      let pfThn0 := match bundleT with
-        | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
-        | _      => pf.append (.assumeInl bundleC .nil)
-      let ctxThn0 : Ctx (projectPol brands) ((bundleRTy bindings :: extra) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
-      let thnRt ← unpackAndBundle octx bindings pfThn0 ctxThn0 fun pf' ctx' =>
-        elabThn pf' (applyRefinedVars ctx' refs)
-      let pfEls := pf.append (.assumeInr bundleC .nil)
-      let ctxEls : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
-        Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      let elsRt ← elabEls pfEls ctxEls
-      pure ⟨.caseSum bundleT thnRt.term elsRt.term, condObs ++ thnRt.obls ++ elsRt.obls⟩
+    ElabM (RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) :=
+  finishAndBranchWith id (fun _ _ => rfl) _ (checkedBranchAlg τ) octx pf ctx andRes condObs elabThn elabEls
 
 def mergeSynthBranches {pol : BoundaryPolicy} {m : Mod} {Γ₁ Γ₂ impTys : List (RTy tsPrimSig)}
     (fp : String) (sp : Span)
@@ -1964,6 +2030,20 @@ def mergeSynthBranches {pol : BoundaryPolicy} {m : Mod} {Γ₁ Γ₂ impTys : Li
     elabFail fp "E_ITE_NEEDS_TYPE"
       s!"Ternary expression arms have incompatible types '{τ₁.erased.pretty}' and '{τ₂.erased.pretty}' and require an expected type." sp
 
+private def synthBranchAlg {pol : BoundaryPolicy} {m : Mod}
+    {impTys Γ_mod : List (RTy tsPrimSig)} (fp : String) (sp : Span) :
+    BranchAlgebra pol m impTys Γ_mod id
+      (fun extra => Σ τ : RefDataTy pol, RefTerm pol m (extra ++ Γ_mod) impTys τ) where
+  mkCaseSum scrut extraObls inlR inrR := do
+    let ⟨τ, inlT, inrT, obs⟩ ← mergeSynthBranches fp sp inlR inrR
+    pure ⟨τ, ⟨.caseSum scrut inlT inrT, extraObls ++ obs⟩⟩
+  mkIte condT extraObls thnR elsR := do
+    let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches fp sp thnR elsR
+    pure ⟨τ, ⟨.ite condT thnT elsT, extraObls ++ obs⟩⟩
+  mkUnpackPair innerR :=
+    let ⟨τ, innerRt⟩ := innerR
+    pure ⟨τ, ⟨termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRt.term), innerRt.obls⟩⟩
+
 def elabSingleNarrowBranchSynth {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)}
     (env : ElabEnv brands)
@@ -1979,115 +2059,8 @@ def elabSingleNarrowBranchSynth {brands : List BrandMeta} {m : Mod}
       PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (projectPol brands) (extra' ++ Γ_mod) →
       ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
-    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
-  match findUndefNarrow ctx cond with
-  | some ⟨vName, base, baseRef, isEqUndef, mem⟩ =>
-      let scrutC := octx.lc.closeSmart extra (.var mem)
-      let pfVal := pf.append (.assumeInl scrutC .nil)
-      let pfUndef := pf.append (.assumeInr scrutC .nil)
-      let ctxVal : Ctx (projectPol brands) ((base.toRTy :: extra) ++ Γ_mod) :=
-        Ctx.cons vName (.val ⟨.plain base, ⟨baseRef, []⟩⟩) ctx
-      let ctxUndef : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
-        Ctx.cons "<undef>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      if isEqUndef then
-        let elsR ← elabEls pfVal ctxVal
-        let thnR ← elabThn pfUndef ctxUndef
-        let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
-        pure ⟨τ, ⟨.caseSum (.var mem) elsT thnT, obs⟩⟩
-      else
-        let thnR ← elabThn pfVal ctxVal
-        let elsR ← elabEls pfUndef ctxUndef
-        let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
-        pure ⟨τ, ⟨.caseSum (.var mem) thnT elsT, obs⟩⟩
-  | none =>
-      match findDiscNarrow (brands := brands) (m := m) ctx cond with
-      | some ⟨vName, disc, tag, isEq, origBase, origRef,
-              ⟨targetFs, targetRefFs, remVs, remRefVs, hRemNe, splitTerm⟩⟩ =>
-          let splitC := octx.lc.closeSmart extra splitTerm
-          let pfHit := pf.append (.assumeInl splitC .nil)
-          let pfMiss := pf.append (.assumeInr splitC .nil)
-          let ctxHit : Ctx (projectPol brands) ((fieldsToRTy targetFs :: extra) ++ Γ_mod) :=
-            Ctx.cons vName (.narrowedSingle disc tag targetRefFs origBase origRef) ctx
-          let ctxMiss : Ctx (projectPol brands) ((variantsToRTy remVs :: extra) ++ Γ_mod) :=
-            match remVs, remRefVs, hRemNe with
-            | [], _, hNe => False.elim (hNe rfl)
-            | [(otherTag, _)], .cons _ otherRefFs .nil, _ =>
-                Ctx.cons vName (.narrowedSingle disc otherTag otherRefFs origBase origRef) ctx
-            | _ :: _ :: _, rvs, _ =>
-                Ctx.cons vName (.narrowedSub disc rvs origBase origRef) ctx
-          if isEq then
-            let thnR ← elabThn pfHit ctxHit
-            let elsR ← elabEls pfMiss ctxMiss
-            let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
-            pure ⟨τ, ⟨.caseSum splitTerm thnT elsT, obs⟩⟩
-          else
-            let thnR ← elabThn pfMiss ctxMiss
-            let elsR ← elabEls pfHit ctxHit
-            let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
-            pure ⟨τ, ⟨.caseSum splitTerm elsT thnT, obs⟩⟩
-      | none =>
-          match findStrEnumNarrow (brands := brands) (m := m) ctx cond with
-          | some ⟨vName, lit, isEq, origBase, origRef, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
-              let splitC := octx.lc.closeSmart extra splitTerm
-              let pfHit := pf.append (.assumeInl splitC .nil)
-              let pfMiss := pf.append (.assumeInr splitC .nil)
-              let ctxHit : Ctx (projectPol brands) ((.base .unit :: extra) ++ Γ_mod) :=
-                Ctx.cons vName (.narrowedStrLit lit origBase origRef) ctx
-              let ctxMiss : Ctx (projectPol brands) ((strEnumToRTy remLits :: extra) ++ Γ_mod) :=
-                match remLits, hRemNe with
-                | [], hNe => False.elim (hNe rfl)
-                | [otherLit], _ =>
-                    Ctx.cons vName (.narrowedStrLit otherLit origBase origRef) ctx
-                | l₁ :: l₂ :: rest, _ =>
-                    Ctx.cons vName (.narrowedStrEnum (l₁ :: l₂ :: rest) origBase origRef) ctx
-              if isEq then
-                let thnR ← elabThn pfHit ctxHit
-                let elsR ← elabEls pfMiss ctxMiss
-                let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
-                pure ⟨τ, ⟨.caseSum splitTerm thnT elsT, obs⟩⟩
-              else
-                let thnR ← elabThn pfMiss ctxMiss
-                let elsR ← elabEls pfHit ctxHit
-                let ⟨τ, elsT, thnT, obs⟩ ← mergeSynthBranches env.fp sp elsR thnR
-                pure ⟨τ, ⟨.caseSum splitTerm elsT thnT, obs⟩⟩
-          | none =>
-              let condRt ← elabCond
-              let condC := octx.lc.closeSmart extra condRt.term
-              let (ctxThn, ctxEls) := match findPredNarrow env ctx cond with
-                | some ⟨vName, true, _, pr⟩  => (ctx.refineVar vName pr, ctx)
-                | some ⟨vName, false, _, pr⟩ => (ctx, ctx.refineVar vName pr)
-                | none                       => (ctx, ctx)
-              let thnR ← elabThn (pf.append (.assumeTrue condC .nil)) ctxThn
-              let elsR ← elabEls (pf.append (.assumeFalse condC .nil)) ctxEls
-              let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches env.fp sp thnR elsR
-              pure ⟨τ, ⟨.ite condRt.term thnT elsT, condRt.obls ++ obs⟩⟩
-
-private def unpackAndBundleSynth {brands : List BrandMeta} {m : Mod}
-    {impTys Γ_mod : List (RTy tsPrimSig)}
-    (octx : OblCtx (projectPol brands) m impTys Γ_mod) :
-    (remBindings : List (String × CtxEntry (projectPol brands))) →
-    {extraBase : List (RTy tsPrimSig)} →
-    PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
-      ((bundleRTy remBindings :: extraBase) ++ impTys) →
-    Ctx (projectPol brands) ((bundleRTy remBindings :: extraBase) ++ Γ_mod) →
-    (∀ {extra'},
-      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
-      Ctx (projectPol brands) (extra' ++ Γ_mod) →
-      ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) →
-    ElabM (Σ τ : RefDataTy (projectPol brands),
-      RefTerm (projectPol brands) m ((bundleRTy remBindings :: extraBase) ++ Γ_mod) impTys τ)
-  | [], _, pfCur, ctxCur, k => k pfCur ctxCur
-  | (vName, entry) :: rest, extraBase, pfCur, ctxCur, k => do
-      let pf1 := pfCur.append (.bindLet (.fst (.var .here)) .nil)
-      let ctx1 : Ctx (projectPol brands) ((entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
-        Ctx.cons vName entry ctxCur
-      let pf2 := pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
-      let ctx2 : Ctx (projectPol brands) ((bundleRTy rest :: entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
-      let ⟨τ, innerRt⟩ ←
-        unpackAndBundleSynth (extraBase := entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: extraBase)
-          octx rest pf2 ctx2 k
-      pure ⟨τ, ⟨termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRt.term), innerRt.obls⟩⟩
+    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) :=
+  elabSingleNarrowBranchWith id (fun _ _ => rfl) _ (synthBranchAlg env.fp sp) env octx pf ctx cond elabCond elabThn elabEls
 
 def finishAndBranchSynth {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod extra : List (RTy tsPrimSig)}
@@ -2105,29 +2078,8 @@ def finishAndBranchSynth {brands : List BrandMeta} {m : Mod}
       PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys) (extra' ++ impTys) →
       Ctx (projectPol brands) (extra' ++ Γ_mod) →
       ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra' ++ Γ_mod) impTys τ)) :
-    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) := do
-  match andRes with
-  | .plain condT refs =>
-      let condC := octx.lc.closeSmart extra condT
-      let thnR ← elabThn (pf.append (.assumeTrue condC .nil)) (applyRefinedVars ctx refs)
-      let elsR ← elabEls (pf.append (.assumeFalse condC .nil)) ctx
-      let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches fp sp thnR elsR
-      pure ⟨τ, ⟨.ite condT thnT elsT, condObs ++ obs⟩⟩
-  | .narrow bindings refs bundleT =>
-      let bundleC := octx.lc.closeSmart extra bundleT
-      let pfThn0 := match bundleT with
-        | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
-        | _      => pf.append (.assumeInl bundleC .nil)
-      let ctxThn0 : Ctx (projectPol brands) ((bundleRTy bindings :: extra) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
-      let thnR ← unpackAndBundleSynth octx bindings pfThn0 ctxThn0 fun pf' ctx' =>
-        elabThn pf' (applyRefinedVars ctx' refs)
-      let pfEls := pf.append (.assumeInr bundleC .nil)
-      let ctxEls : Ctx (projectPol brands) ((.bool :: extra) ++ Γ_mod) :=
-        Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      let elsR ← elabEls pfEls ctxEls
-      let ⟨τ, thnT, elsT, obs⟩ ← mergeSynthBranches fp sp thnR elsR
-      pure ⟨τ, ⟨.caseSum bundleT thnT elsT, condObs ++ obs⟩⟩
+    ElabM (Σ τ : RefDataTy (projectPol brands), RefTerm (projectPol brands) m (extra ++ Γ_mod) impTys τ) :=
+  finishAndBranchWith id (fun _ _ => rfl) _ (synthBranchAlg fp sp) octx pf ctx andRes condObs elabThn elabEls
 
 /-! ## 6. Algebraic Effect Context, Renamings, `EffTermRes`, & Branch Narrowing Helpers -/
 
@@ -2304,18 +2256,21 @@ def enterCallbackParam {pol : BoundaryPolicy} {m : Mod}
   }
 
 /-- Local typing context for cold `Eff` variables (`const job = Eff.do(...)`), kept strictly
-    separate from pure `Ctx` so `.tvar "Eff"` never leaks into pure `CallObl`s. -/
+    separate from pure `Ctx` so `.tvar "Eff"` never leaks into pure `CallObl`s.
+    Each binding records both its return type and its capability/resource row so local
+    `Eff<Row, T>` annotations cannot silently launder effects through intermediate variables. -/
 inductive EffVarCtx (pol : BoundaryPolicy) : List (RTy tsPrimSig) → Type where
   | nil  : EffVarCtx pol []
-  | cons (name : String) (retTy : RefDataTy pol) {Γ : List (RTy tsPrimSig)} (rest : EffVarCtx pol Γ) :
+  | cons (name : String) (retTy : RefDataTy pol) (effRow : List String)
+      {Γ : List (RTy tsPrimSig)} (rest : EffVarCtx pol Γ) :
       EffVarCtx pol (.tvar "Eff" :: Γ)
 
 def EffVarCtx.lookup {pol : BoundaryPolicy} :
-    ∀ {Γ}, EffVarCtx pol Γ → String → Option (RefDataTy pol × Mem (sig := tsPrimSig) (.tvar "Eff") Γ)
+    ∀ {Γ}, EffVarCtx pol Γ → String → Option (RefDataTy pol × List String × Mem (sig := tsPrimSig) (.tvar "Eff") Γ)
   | _, .nil, _ => none
-  | _, .cons n r rest, target =>
-      if n == target then some (r, .here)
-      else (rest.lookup target).map fun (r', m) => (r', .there m)
+  | _, .cons n r row rest, target =>
+      if n == target then some (r, row, .here)
+      else (rest.lookup target).map fun (r', row', m) => (r', row', .there m)
 
 def EffVarCtx.contains {pol : BoundaryPolicy} {Γ} (ev : EffVarCtx pol Γ) (name : String) : Bool :=
   (ev.lookup name).isSome
@@ -2330,6 +2285,34 @@ structure EffTermRes (pol : BoundaryPolicy) (m : Mod)
   hSlotsAllowed : ∀ s ∈ slots, s.allowedIn allowedCaps allowedRes
   term          : Term tsPrimSig pol m (extra ++ (effΓ ++ (slots.map EffSlot.toRTy ++ Γ_mod))) (.tvar "Eff")
   obls          : List (CallObl pol impTys)
+  varRow        : List String := []
+
+def EffTermRes.usedEffRow {pol : BoundaryPolicy} {m : Mod}
+    {extra effΓ Γ_mod impTys : List (RTy tsPrimSig)} {allowedCaps allowedRes : List String}
+    (r : EffTermRes pol m extra effΓ Γ_mod impTys allowedCaps allowedRes) : List String :=
+  let slotNames := r.slots.filterMap fun
+    | .cap s => some s.capName
+    | .res s => some s.resName
+    | _ => none
+  dedupList (slotNames ++ r.varRow)
+
+def EffTermRes.weakenAllowed {pol : BoundaryPolicy} {m : Mod}
+    {extra effΓ Γ_mod impTys : List (RTy tsPrimSig)}
+    {subCaps subRes allowedCaps allowedRes : List String}
+    (hCaps : ∀ c ∈ subCaps, c ∈ allowedCaps)
+    (hRes : ∀ r ∈ subRes, r ∈ allowedRes)
+    (r : EffTermRes pol m extra effΓ Γ_mod impTys subCaps subRes) :
+    EffTermRes pol m extra effΓ Γ_mod impTys allowedCaps allowedRes :=
+  { r with
+    hSlotsAllowed := fun s hs =>
+      match s, r.hSlotsAllowed s hs with
+      | .pure _,    _  => trivial
+      | .fail,      _  => trivial
+      | .bind _,    _  => trivial
+      | .par,       _  => trivial
+      | .forEach _, _  => trivial
+      | .cap sc,    hc => hCaps sc.capName hc
+      | .res sr,    hr => hRes sr.resName hr }
 
 def mergeEffRetTy {pol : BoundaryPolicy} (fp : String) (sp : Span)
     (τ₁ τ₂ : RefDataTy pol) : ElabM (RefDataTy pol) :=
@@ -2393,9 +2376,41 @@ theorem hSlotsAllowed_cons {allowedCaps allowedRes : List String} {hd : EffSlot}
     ∀ s ∈ hd :: tl, s.allowedIn allowedCaps allowedRes :=
   fun s hm => (List.mem_cons.mp hm).elim (fun heq => heq ▸ hh) (ht s)
 
+private def effBranchAlg {pol : BoundaryPolicy} {m : Mod}
+    {impTys Γ_mod effΓ : List (RTy tsPrimSig)} {allowedCaps allowedRes : List String}
+    (paramΓ : List (RTy tsPrimSig)) (fp : String) (sp : Span) :
+    BranchAlgebra pol m impTys Γ_mod (fun loc => loc ++ paramΓ)
+      (fun loc => EffTermRes pol m (loc ++ paramΓ) effΓ Γ_mod impTys allowedCaps allowedRes) where
+  mkCaseSum {loc _ _} scrut extraObls inlRes inrRes := do
+    let retTy ← mergeEffRetTy fp sp inlRes.retTy inrRes.retTy
+    let s := liftPureTermToEff (loc ++ paramΓ) effΓ (inlRes.slots ++ inrRes.slots) scrut
+    pure {
+      retTy         := retTy
+      slots         := inlRes.slots ++ inrRes.slots
+      hSlotsAllowed := hSlotsAllowed_append inlRes.hSlotsAllowed inrRes.hSlotsAllowed
+      term          := .caseSum s (inlRes.weakenSlotsRight inrRes.slots) (inrRes.weakenSlotsLeft inlRes.slots)
+      obls          := extraObls ++ inlRes.obls ++ inrRes.obls
+      varRow        := inlRes.varRow ++ inrRes.varRow
+    }
+  mkIte {loc} condT extraObls thnRes elsRes := do
+    let retTy ← mergeEffRetTy fp sp thnRes.retTy elsRes.retTy
+    let c := liftPureTermToEff (loc ++ paramΓ) effΓ (thnRes.slots ++ elsRes.slots) condT
+    pure {
+      retTy         := retTy
+      slots         := thnRes.slots ++ elsRes.slots
+      hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
+      term          := .ite c (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
+      obls          := extraObls ++ thnRes.obls ++ elsRes.obls
+      varRow        := thnRes.varRow ++ elsRes.varRow
+    }
+  mkUnpackPair innerRes :=
+    pure {
+      innerRes with
+      term := termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRes.term)
+    }
+
 /-- Single-condition narrowing branch combinator for algebraic effect branches (`EffTermRes`),
-    reusing all pure narrowing detectors (`findUndefNarrow`, `findDiscNarrow`, `findStrEnumNarrow`,
-    `findPredNarrow`) and merging branch `slots` cleanly. -/
+    delegating to the unified `elabSingleNarrowBranchWith` + `effBranchAlg`. -/
 def elabSingleNarrowBranchEff {brands : List BrandMeta}
     {impTys Γ_mod loc effΓ : List (RTy tsPrimSig)}
     {allowedCaps allowedRes : List String}
@@ -2420,179 +2435,10 @@ def elabSingleNarrowBranchEff {brands : List BrandMeta}
       ElabM (EffTermRes (projectPol brands) env.modName
         (loc' ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes)) :
     ElabM (EffTermRes (projectPol brands) env.modName
-      (loc ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes) := do
-  let extra := loc ++ octx.paramTys.map DataTy.toRTy
-  match findUndefNarrow ctx cond with
-  | some ⟨vName, base, baseRef, isEq, mem⟩ =>
-      let splitC := octx.lc.closeSmart extra (.var mem)
-      let pfInl := pf.append (.assumeInl splitC .nil)
-      let pfInr := pf.append (.assumeInr splitC .nil)
-      let ctxInl : Ctx (projectPol brands) (((base.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        .cons vName (.val ⟨.plain base, ⟨baseRef, []⟩⟩) ctx
-      let ctxInr : Ctx (projectPol brands) (((.bool :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        .cons "<undef-branch>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      if isEq then
-        let thnRes ← elabThn (loc' := .bool :: loc) pfInr ctxInr
-        let elsRes ← elabEls (loc' := base.toRTy :: loc) pfInl ctxInl
-        let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-        let scrut : Term tsPrimSig (projectPol brands) env.modName
-            (extra ++ (effΓ ++ ((elsRes.slots ++ thnRes.slots).map EffSlot.toRTy ++ Γ_mod)))
-            (.sum base.toRTy .bool) :=
-          liftPureTermToEff extra effΓ (elsRes.slots ++ thnRes.slots) (.var mem)
-        pure {
-          retTy         := retTy
-          slots         := elsRes.slots ++ thnRes.slots
-          hSlotsAllowed := hSlotsAllowed_append elsRes.hSlotsAllowed thnRes.hSlotsAllowed
-          term          := .caseSum scrut (elsRes.weakenSlotsRight thnRes.slots) (thnRes.weakenSlotsLeft elsRes.slots)
-          obls          := thnRes.obls ++ elsRes.obls
-        }
-      else
-        let thnRes ← elabThn (loc' := base.toRTy :: loc) pfInl ctxInl
-        let elsRes ← elabEls (loc' := .bool :: loc) pfInr ctxInr
-        let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-        let scrut : Term tsPrimSig (projectPol brands) env.modName
-            (extra ++ (effΓ ++ ((thnRes.slots ++ elsRes.slots).map EffSlot.toRTy ++ Γ_mod)))
-            (.sum base.toRTy .bool) :=
-          liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) (.var mem)
-        pure {
-          retTy         := retTy
-          slots         := thnRes.slots ++ elsRes.slots
-          hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-          term          := .caseSum scrut (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-          obls          := thnRes.obls ++ elsRes.obls
-        }
-  | none =>
-      match findDiscNarrow (brands := brands) (m := env.modName) ctx cond with
-      | some ⟨vName, disc, tag, isEq, origBase, origRef,
-              ⟨_, targetRefFs, _, remRefVs, hRemNe, splitTerm⟩⟩ =>
-          let hitEntry : CtxEntry (projectPol brands) := .narrowedSingle disc tag targetRefFs origBase origRef
-          let ⟨missEntry, hMiss⟩ := discMissEntry disc origBase origRef remRefVs hRemNe
-          let splitTerm' : Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod)
-              (.sum hitEntry.toRTy missEntry.toRTy) := hMiss.symm ▸ splitTerm
-          let splitC := octx.lc.closeSmart extra splitTerm'
-          let pfHit := pf.append (.assumeInl splitC .nil)
-          let pfMiss := pf.append (.assumeInr splitC .nil)
-          let ctxHit : Ctx (projectPol brands) (((hitEntry.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-            .cons vName hitEntry ctx
-          let ctxMiss : Ctx (projectPol brands) (((missEntry.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-            .cons vName missEntry ctx
-          if isEq then
-            let thnRes ← elabThn (loc' := hitEntry.toRTy :: loc) pfHit ctxHit
-            let elsRes ← elabEls (loc' := missEntry.toRTy :: loc) pfMiss ctxMiss
-            let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-            let scrut := liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) splitTerm'
-            pure {
-              retTy         := retTy
-              slots         := thnRes.slots ++ elsRes.slots
-              hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-              term          := .caseSum scrut (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-              obls          := thnRes.obls ++ elsRes.obls
-            }
-          else
-            let thnRes ← elabThn (loc' := missEntry.toRTy :: loc) pfMiss ctxMiss
-            let elsRes ← elabEls (loc' := hitEntry.toRTy :: loc) pfHit ctxHit
-            let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-            let scrut := liftPureTermToEff extra effΓ (elsRes.slots ++ thnRes.slots) splitTerm'
-            pure {
-              retTy         := retTy
-              slots         := elsRes.slots ++ thnRes.slots
-              hSlotsAllowed := hSlotsAllowed_append elsRes.hSlotsAllowed thnRes.hSlotsAllowed
-              term          := .caseSum scrut (elsRes.weakenSlotsRight thnRes.slots) (thnRes.weakenSlotsLeft elsRes.slots)
-              obls          := thnRes.obls ++ elsRes.obls
-            }
-      | none =>
-          match findStrEnumNarrow (brands := brands) (m := env.modName) ctx cond with
-          | some ⟨vName, lit, isEq, origBase, origRef, ⟨remLits, hRemNe, splitTerm⟩⟩ =>
-              let hitEntry : CtxEntry (projectPol brands) := .narrowedStrLit lit origBase origRef
-              let ⟨missEntry, hMiss⟩ := strEnumMissEntry origBase origRef remLits hRemNe
-              let splitTerm' : Term tsPrimSig (projectPol brands) env.modName (extra ++ Γ_mod)
-                  (.sum hitEntry.toRTy missEntry.toRTy) := hMiss.symm ▸ splitTerm
-              let splitC := octx.lc.closeSmart extra splitTerm'
-              let pfHit := pf.append (.assumeInl splitC .nil)
-              let pfMiss := pf.append (.assumeInr splitC .nil)
-              let ctxHit : Ctx (projectPol brands) (((hitEntry.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-                .cons vName hitEntry ctx
-              let ctxMiss : Ctx (projectPol brands) (((missEntry.toRTy :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-                .cons vName missEntry ctx
-              if isEq then
-                let thnRes ← elabThn (loc' := hitEntry.toRTy :: loc) pfHit ctxHit
-                let elsRes ← elabEls (loc' := missEntry.toRTy :: loc) pfMiss ctxMiss
-                let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-                let scrut := liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) splitTerm'
-                pure {
-                  retTy         := retTy
-                  slots         := thnRes.slots ++ elsRes.slots
-                  hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-                  term          := .caseSum scrut (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-                  obls          := thnRes.obls ++ elsRes.obls
-                }
-              else
-                let thnRes ← elabThn (loc' := missEntry.toRTy :: loc) pfMiss ctxMiss
-                let elsRes ← elabEls (loc' := hitEntry.toRTy :: loc) pfHit ctxHit
-                let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-                let scrut := liftPureTermToEff extra effΓ (elsRes.slots ++ thnRes.slots) splitTerm'
-                pure {
-                  retTy         := retTy
-                  slots         := elsRes.slots ++ thnRes.slots
-                  hSlotsAllowed := hSlotsAllowed_append elsRes.hSlotsAllowed thnRes.hSlotsAllowed
-                  term          := .caseSum scrut (elsRes.weakenSlotsRight thnRes.slots) (thnRes.weakenSlotsLeft elsRes.slots)
-                  obls          := thnRes.obls ++ elsRes.obls
-                }
-          | none =>
-              let condRt ← fallbackCond
-              let condC := octx.lc.closeSmart extra condRt.term
-              let (ctxThn, ctxEls) := match findPredNarrow env ctx cond with
-                | some ⟨vName, true, _, pr⟩  => (ctx.refineVar vName pr, ctx)
-                | some ⟨vName, false, _, pr⟩ => (ctx, ctx.refineVar vName pr)
-                | none                       => (ctx, ctx)
-              let thnRes ← elabThn (loc' := loc) (pf.append (.assumeTrue condC .nil)) ctxThn
-              let elsRes ← elabEls (loc' := loc) (pf.append (.assumeFalse condC .nil)) ctxEls
-              let retTy ← mergeEffRetTy env.fp (rawSpan cond) thnRes.retTy elsRes.retTy
-              let condLift := liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) condRt.term
-              pure {
-                retTy         := retTy
-                slots         := thnRes.slots ++ elsRes.slots
-                hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-                term          := .ite condLift (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-                obls          := condRt.obls ++ thnRes.obls ++ elsRes.obls
-              }
-
-private def unpackAndBundleEff {brands : List BrandMeta} {m : Mod}
-    {impTys Γ_mod effΓ : List (RTy tsPrimSig)} {allowedCaps allowedRes : List String}
-    (octx : OblCtx (projectPol brands) m impTys Γ_mod) :
-    (remBindings : List (String × CtxEntry (projectPol brands))) →
-    {locBase : List (RTy tsPrimSig)} →
-    PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
-      (((bundleRTy remBindings :: locBase) ++ octx.paramTys.map DataTy.toRTy) ++ impTys) →
-    Ctx (projectPol brands) (((bundleRTy remBindings :: locBase) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) →
-    (∀ {loc' : List (RTy tsPrimSig)},
-      PathFrame tsPrimSig (projectPol brands) m (octx.paramTys.map DataTy.toRTy ++ impTys)
-        ((loc' ++ octx.paramTys.map DataTy.toRTy) ++ impTys) →
-      Ctx (projectPol brands) ((loc' ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) →
-      ElabM (EffTermRes (projectPol brands) m
-        (loc' ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes)) →
-    ElabM (EffTermRes (projectPol brands) m
-      ((bundleRTy remBindings :: locBase) ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes)
-  | [], _, pfCur, ctxCur, k => k pfCur ctxCur
-  | (vName, entry) :: rest, locBase, pfCur, ctxCur, k => do
-      let pf1 := pfCur.append (.bindLet (.fst (.var .here)) .nil)
-      let ctx1 : Ctx (projectPol brands)
-          (((entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: locBase) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        Ctx.cons vName entry ctxCur
-      let pf2 := pf1.append (.bindLet (.snd (.var (.there .here))) .nil)
-      let ctx2 : Ctx (projectPol brands)
-          (((bundleRTy rest :: entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: locBase) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy rest)) ctx1
-      let innerRes ←
-        unpackAndBundleEff (locBase := entry.toRTy :: bundleRTy ((vName, entry) :: rest) :: locBase)
-          octx rest pf2 ctx2 k
-      pure {
-        retTy         := innerRes.retTy
-        slots         := innerRes.slots
-        hSlotsAllowed := innerRes.hSlotsAllowed
-        term          := termLetIn (.fst (.var .here)) (termLetIn (.snd (.var (.there .here))) innerRes.term)
-        obls          := innerRes.obls
-      }
+      (loc ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes) :=
+  elabSingleNarrowBranchWith (fun l => l ++ octx.paramTys.map DataTy.toRTy) (fun _ _ => rfl) _
+    (effBranchAlg (octx.paramTys.map DataTy.toRTy) env.fp (rawSpan cond))
+    env octx pf ctx cond fallbackCond elabThn elabEls
 
 def finishAndBranchEff {brands : List BrandMeta} {m : Mod}
     {impTys Γ_mod loc effΓ : List (RTy tsPrimSig)} {allowedCaps allowedRes : List String}
@@ -2616,43 +2462,9 @@ def finishAndBranchEff {brands : List BrandMeta} {m : Mod}
       ElabM (EffTermRes (projectPol brands) m
         (loc' ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes)) :
     ElabM (EffTermRes (projectPol brands) m
-      (loc ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes) := do
-  let extra := loc ++ octx.paramTys.map DataTy.toRTy
-  match andRes with
-  | .plain condT refs =>
-      let condC := octx.lc.closeSmart extra condT
-      let thnRes ← elabThn (loc' := loc) (pf.append (.assumeTrue condC .nil)) (applyRefinedVars ctx refs)
-      let elsRes ← elabEls (loc' := loc) (pf.append (.assumeFalse condC .nil)) ctx
-      let retTy ← mergeEffRetTy fp sp thnRes.retTy elsRes.retTy
-      let condLift := liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) condT
-      pure {
-        retTy         := retTy
-        slots         := thnRes.slots ++ elsRes.slots
-        hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-        term          := .ite condLift (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-        obls          := condObs ++ thnRes.obls ++ elsRes.obls
-      }
-  | .narrow bindings refs bundleT =>
-      let bundleC := octx.lc.closeSmart extra bundleT
-      let pfThn0 := match bundleT with
-        | .inr _ => pf.append (.assumeTrue (.litBool false) (.assumeInl bundleC .nil))
-        | _      => pf.append (.assumeInl bundleC .nil)
-      let ctxThn0 : Ctx (projectPol brands) (((bundleRTy bindings :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        Ctx.cons "<bundle>" (.hidden (bundleRTy bindings)) ctx
-      let thnRes ← unpackAndBundleEff (locBase := loc) octx bindings pfThn0 ctxThn0 fun pf' ctx' =>
-        elabThn pf' (applyRefinedVars ctx' refs)
-      let pfEls := pf.append (.assumeInr bundleC .nil)
-      let ctxEls : Ctx (projectPol brands) (((.bool :: loc) ++ octx.paramTys.map DataTy.toRTy) ++ Γ_mod) :=
-        Ctx.cons "<and-else>" (.val (RefDataTy.plain (.plain .bool))) ctx
-      let elsRes ← elabEls (loc' := .bool :: loc) pfEls ctxEls
-      let retTy ← mergeEffRetTy fp sp thnRes.retTy elsRes.retTy
-      let scrut := liftPureTermToEff extra effΓ (thnRes.slots ++ elsRes.slots) bundleT
-      pure {
-        retTy         := retTy
-        slots         := thnRes.slots ++ elsRes.slots
-        hSlotsAllowed := hSlotsAllowed_append thnRes.hSlotsAllowed elsRes.hSlotsAllowed
-        term          := .caseSum scrut (thnRes.weakenSlotsRight elsRes.slots) (elsRes.weakenSlotsLeft thnRes.slots)
-        obls          := condObs ++ thnRes.obls ++ elsRes.obls
-      }
+      (loc ++ octx.paramTys.map DataTy.toRTy) effΓ Γ_mod impTys allowedCaps allowedRes) :=
+  finishAndBranchWith (fun l => l ++ octx.paramTys.map DataTy.toRTy) (fun _ _ => rfl) _
+    (effBranchAlg (octx.paramTys.map DataTy.toRTy) fp sp)
+    octx pf ctx andRes condObs elabThn elabEls
 
 end SoundTs

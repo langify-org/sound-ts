@@ -123,114 +123,85 @@ inductive ShapePredMode (pol : BoundaryPolicy) where
   | forbidRefined (reason : String)
   | attachRefined (pr : PredResolver pol)
 
-inductive ResolvedCapType (pol : BoundaryPolicy) where
-  | cap       (capName : String) (argRef : RefDataTy pol) (resRef : RefDataTy pol)
-  | res       (resName : String) (argRef : RefDataTy pol) (handleRef : RefDataTy pol)
-  | capRecord (fields : List (String × ResolvedCapType pol))
+/-- Unified capability/resource descriptor parameterized by the input-argument payload `Arg`:
+    - `ResolvedCapType pol := CapDesc (RefDataTy pol) pol` carries `(argRef, resRef)` / `(argRef, handleRef)`
+    - `ResolvedCapShape pol := CapDesc Unit pol` carries only `(resRef)` / `(handleRef)` for runtime Shapes. -/
+inductive CapDesc (Arg : Type) (pol : BoundaryPolicy) where
+  | cap       (capName : String) (arg : Arg) (resRef : RefDataTy pol)
+  | res       (resName : String) (arg : Arg) (handleRef : RefDataTy pol)
+  | capRecord (fields : List (String × CapDesc Arg pol))
 
-inductive ResolvedCapShape (pol : BoundaryPolicy) where
-  | cap       (capName : String) (resRef : RefDataTy pol)
-  | res       (resName : String) (handleRef : RefDataTy pol)
-  | capRecord (fields : List (String × ResolvedCapShape pol))
+abbrev ResolvedCapType (pol : BoundaryPolicy) := CapDesc (RefDataTy pol) pol
+abbrev ResolvedCapShape (pol : BoundaryPolicy) := CapDesc Unit pol
 
 structure CapShapeInfo (pol : BoundaryPolicy) where
   shape     : ResolvedCapShape pol
   isRuntime : Bool := true
 
 mutual
-  def ResolvedCapShape.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
-      ResolvedCapShape pol → ResolvedCapShape pol
-    | .cap n r      => .cap n (r.pinSelf modIdx)
-    | .res n h      => .res n (h.pinSelf modIdx)
-    | .capRecord fs => .capRecord (pinCapShapeFields modIdx fs)
+  def CapDesc.map {Arg₁ Arg₂ : Type} {pol₁ pol₂ : BoundaryPolicy}
+      (fArg : Arg₁ → Arg₂) (fTy : RefDataTy pol₁ → RefDataTy pol₂) :
+      CapDesc Arg₁ pol₁ → CapDesc Arg₂ pol₂
+    | .cap n a r    => .cap n (fArg a) (fTy r)
+    | .res n a h    => .res n (fArg a) (fTy h)
+    | .capRecord fs => .capRecord (capDescMapFields fArg fTy fs)
 
-  private def pinCapShapeFields {pol : BoundaryPolicy} (modIdx : Nat) :
-      List (String × ResolvedCapShape pol) → List (String × ResolvedCapShape pol)
+  private def capDescMapFields {Arg₁ Arg₂ : Type} {pol₁ pol₂ : BoundaryPolicy}
+      (fArg : Arg₁ → Arg₂) (fTy : RefDataTy pol₁ → RefDataTy pol₂) :
+      List (String × CapDesc Arg₁ pol₁) → List (String × CapDesc Arg₂ pol₂)
     | []           => []
-    | (k, c) :: tl => (k, c.pinSelf modIdx) :: pinCapShapeFields modIdx tl
+    | (k, c) :: tl => (k, c.map fArg fTy) :: capDescMapFields fArg fTy tl
 end
 
 mutual
-  def ResolvedCapShape.hasRefs {pol : BoundaryPolicy} : ResolvedCapShape pol → Bool
-    | .cap _ r      => r.hasRefs
-    | .res _ h      => h.hasRefs
-    | .capRecord fs => capShapeFieldsHasRefs fs
+  def CapDesc.fold {Arg α : Type} {pol : BoundaryPolicy}
+      (empty : α) (combine : α → α → α)
+      (onCap : String → Arg → RefDataTy pol → α)
+      (onRes : String → Arg → RefDataTy pol → α) :
+      CapDesc Arg pol → α
+    | .cap n a r    => onCap n a r
+    | .res n a h    => onRes n a h
+    | .capRecord fs => capDescFoldFields empty combine onCap onRes fs
 
-  private def capShapeFieldsHasRefs {pol : BoundaryPolicy} :
-      List (String × ResolvedCapShape pol) → Bool
-    | []           => false
-    | (_, c) :: tl => c.hasRefs || capShapeFieldsHasRefs tl
+  private def capDescFoldFields {Arg α : Type} {pol : BoundaryPolicy}
+      (empty : α) (combine : α → α → α)
+      (onCap : String → Arg → RefDataTy pol → α)
+      (onRes : String → Arg → RefDataTy pol → α) :
+      List (String × CapDesc Arg pol) → α
+    | []           => empty
+    | (_, c) :: tl => combine (c.fold empty combine onCap onRes) (capDescFoldFields empty combine onCap onRes tl)
 end
 
-mutual
-  def ResolvedCapShape.predMods {pol : BoundaryPolicy} : ResolvedCapShape pol → List Mod
-    | .cap _ r      => r.predMods
-    | .res _ h      => h.predMods
-    | .capRecord fs => capShapeFieldsPredMods fs
+def ResolvedCapShape.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) (c : ResolvedCapShape pol) :
+    ResolvedCapShape pol :=
+  c.map id (·.pinSelf modIdx)
 
-  private def capShapeFieldsPredMods {pol : BoundaryPolicy} :
-      List (String × ResolvedCapShape pol) → List Mod
-    | []           => []
-    | (_, c) :: tl => c.predMods ++ capShapeFieldsPredMods tl
-end
+def ResolvedCapShape.hasRefs {pol : BoundaryPolicy} (c : ResolvedCapShape pol) : Bool :=
+  c.fold false (· || ·) (fun _ _ r => r.hasRefs) (fun _ _ h => h.hasRefs)
+
+def ResolvedCapShape.predMods {pol : BoundaryPolicy} (c : ResolvedCapShape pol) : List Mod :=
+  c.fold [] (· ++ ·) (fun _ _ r => r.predMods) (fun _ _ h => h.predMods)
 
 def isCapRawShape (capShapeNames : List String) : RawShape → Bool
   | .cap _ _ | .res _ _ | .capRecord _ => true
   | .ref name => capShapeNames.contains name
   | _ => false
 
-mutual
-  def ResolvedCapType.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) :
-      ResolvedCapType pol → ResolvedCapType pol
-    | .cap n a r      => .cap n (a.pinSelf modIdx) (r.pinSelf modIdx)
-    | .res n a h      => .res n (a.pinSelf modIdx) (h.pinSelf modIdx)
-    | .capRecord fs   => .capRecord (pinCapFields modIdx fs)
+def ResolvedCapType.pinSelf {pol : BoundaryPolicy} (modIdx : Nat) (c : ResolvedCapType pol) :
+    ResolvedCapType pol :=
+  c.map (·.pinSelf modIdx) (·.pinSelf modIdx)
 
-  private def pinCapFields {pol : BoundaryPolicy} (modIdx : Nat) :
-      List (String × ResolvedCapType pol) → List (String × ResolvedCapType pol)
-    | []           => []
-    | (k, c) :: tl => (k, c.pinSelf modIdx) :: pinCapFields modIdx tl
-end
+def ResolvedCapType.hasRefs {pol : BoundaryPolicy} (c : ResolvedCapType pol) : Bool :=
+  c.fold false (· || ·) (fun _ a r => a.hasRefs || r.hasRefs) (fun _ a h => a.hasRefs || h.hasRefs)
 
-mutual
-  def ResolvedCapType.hasRefs {pol : BoundaryPolicy} : ResolvedCapType pol → Bool
-    | .cap _ a r    => a.hasRefs || r.hasRefs
-    | .res _ a h    => a.hasRefs || h.hasRefs
-    | .capRecord fs => capFieldsHasRefs fs
+def ResolvedCapType.predMods {pol : BoundaryPolicy} (c : ResolvedCapType pol) : List Mod :=
+  c.fold [] (· ++ ·) (fun _ a r => a.predMods ++ r.predMods) (fun _ a h => a.predMods ++ h.predMods)
 
-  private def capFieldsHasRefs {pol : BoundaryPolicy} :
-      List (String × ResolvedCapType pol) → Bool
-    | []           => false
-    | (_, c) :: tl => c.hasRefs || capFieldsHasRefs tl
-end
-
-mutual
-  def ResolvedCapType.predMods {pol : BoundaryPolicy} : ResolvedCapType pol → List Mod
-    | .cap _ a r    => a.predMods ++ r.predMods
-    | .res _ a h    => a.predMods ++ h.predMods
-    | .capRecord fs => capFieldsPredMods fs
-
-  private def capFieldsPredMods {pol : BoundaryPolicy} :
-      List (String × ResolvedCapType pol) → List Mod
-    | []           => []
-    | (_, c) :: tl => c.predMods ++ capFieldsPredMods tl
-end
-
-mutual
-  def ResolvedCapType.collectSpecs {pol : BoundaryPolicy} :
-      ResolvedCapType pol → List CapSpec × List ResSpec
-    | .cap n a r    => ([⟨n, a.erased, r.erased⟩], [])
-    | .res n a h    => ([], [⟨n, a.erased, h.erased⟩])
-    | .capRecord fs => capFieldsCollectSpecs fs
-
-  private def capFieldsCollectSpecs {pol : BoundaryPolicy} :
-      List (String × ResolvedCapType pol) → List CapSpec × List ResSpec
-    | [] => ([], [])
-    | (_, c) :: tl =>
-        let (cs1, rs1) := c.collectSpecs
-        let (cs2, rs2) := capFieldsCollectSpecs tl
-        (cs1 ++ cs2, rs1 ++ rs2)
-end
+def ResolvedCapType.collectSpecs {pol : BoundaryPolicy} (c : ResolvedCapType pol) :
+    List CapSpec × List ResSpec :=
+  c.fold ([], []) (fun (c₁, r₁) (c₂, r₂) => (c₁ ++ c₂, r₁ ++ r₂))
+    (fun n a r => ([⟨n, a.erased, r.erased⟩], []))
+    (fun n a h => ([], [⟨n, a.erased, h.erased⟩]))
 
 /-- Parameterized type resolution environment:
     - Pass 1 uses `pol := pass1Pol`, `predRes? := none`, `pass1Names := []` (erased resolution).
@@ -238,7 +209,6 @@ end
       `pass1Names := env.pass1TypeNames` (full refined resolution + cycle diagnostics). -/
 structure TypeResCtx (pol : BoundaryPolicy) where
   typeEnv         : List (String × RefDataTy pol)
-  varEnv          : List (String × List (String × RefVariantFieldTy pol))
   shapeScope      : List (String × ShapeInfo pol) := []
   capShapeScope   : List (String × CapShapeInfo pol) := []
   capTypeEnv      : List (String × ResolvedCapType pol) := []
@@ -256,7 +226,6 @@ structure ElabEnv (brands : List BrandMeta) where
   fp              : String
   modName         : Mod
   refTypeEnv      : List (String × RefDataTy (projectPol brands))
-  refVarEnv       : List (String × List (String × RefVariantFieldTy (projectPol brands)))
   shapeScope      : List (String × ShapeInfo (projectPol brands))
   capShapeScope   : List (String × CapShapeInfo (projectPol brands)) := []
   capTypeEnv      : List (String × ResolvedCapType (projectPol brands)) := []
@@ -286,7 +255,6 @@ def ElabEnv.typeResCtx {brands : List BrandMeta} (env : ElabEnv brands) :
     TypeResCtx (projectPol brands) :=
   {
     typeEnv         := env.refTypeEnv
-    varEnv          := env.refVarEnv
     shapeScope      := env.shapeScope
     capShapeScope   := env.capShapeScope
     capTypeEnv      := env.capTypeEnv
@@ -482,10 +450,7 @@ private def collectStrEnumLits {pol : BoundaryPolicy} (fp : String)
                 elabFail fp "E_UNSUPPORTED_UNION"
                   s!"Cannot mix string literals with '{τ.erased.pretty}' in a union type." sp
             | none =>
-                if (lookupAssoc tctx.varEnv name).isSome then
-                  elabFail fp "E_UNSUPPORTED_UNION"
-                    s!"Cannot mix string literals with record variant '{name}' in a union type." sp
-                else if tctx.pass1Names.contains name then
+                if tctx.pass1Names.contains name then
                   elabFail fp "E_REFINEMENT_CYCLE"
                     s!"Type '{name}' is referenced before its declaration in source order." sp
                 else
@@ -566,9 +531,6 @@ mutual
             if (lookupAssoc tctx.capTypeEnv name).isSome then
               elabFail fp (if tctx.inPredFn then "E_EFF_IN_PRED" else "E_EFF_IN_PURE")
                 s!"Capability/resource type '{name}' cannot appear inside data types, pure functions, or refinement predicates." sp
-            else if (lookupAssoc tctx.varEnv name).isSome then
-              elabFail fp "E_STRLIT_OUTSIDE_UNION"
-                s!"Variant record alias '{name}' with string-literal field(s) can only be used inside a discriminated union." sp
             else if tctx.pass1Names.contains name then
               elabFail fp "E_REFINEMENT_CYCLE"
                 s!"Type '{name}' is referenced before its declaration in source order (circular or forward-referenced refinement types are forbidden)." sp
@@ -716,25 +678,22 @@ mutual
                 elabFail fp "E_DUPLICATE_FIELD" "Duplicate field name in union variant record." sp
               resolveRawVariantFields fp tctx sp fs
           | .ref name =>
-              match lookupAssoc tctx.varEnv name with
-              | some vfs => pure vfs
+              match lookupAssoc tctx.typeEnv name with
+              | some ⟨⟨false, .record _⟩, ⟨.record rfs refs, _⟩⟩ =>
+                  if !refs.isEmpty then
+                    elabFail fp "E_UNSUPPORTED_UNION"
+                      s!"Discriminated union member '{name}' cannot have a top-level record refinement." sp
+                  else
+                    pure (refFieldsToVariantList rfs)
+              | some τ =>
+                  elabFail fp "E_UNSUPPORTED_UNION"
+                    s!"Discriminated union member '{name}' has non-record type '{τ.erased.pretty}' (nested unions without 'undefined' are not allowed)." sp
               | none =>
-                  match lookupAssoc tctx.typeEnv name with
-                  | some ⟨⟨false, .record _⟩, ⟨.record rfs refs, _⟩⟩ =>
-                      if !refs.isEmpty then
-                        elabFail fp "E_UNSUPPORTED_UNION"
-                          s!"Discriminated union member '{name}' cannot have a top-level record refinement." sp
-                      else
-                        pure (refFieldsToVariantList rfs)
-                  | some τ =>
-                      elabFail fp "E_UNSUPPORTED_UNION"
-                        s!"Discriminated union member '{name}' has non-record type '{τ.erased.pretty}' (nested unions without 'undefined' are not allowed)." sp
-                  | none =>
-                      if tctx.pass1Names.contains name then
-                        elabFail fp "E_REFINEMENT_CYCLE"
-                          s!"Type '{name}' is referenced before its declaration in source order." sp
-                      else
-                        elabFail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
+                  if tctx.pass1Names.contains name then
+                    elabFail fp "E_REFINEMENT_CYCLE"
+                      s!"Type '{name}' is referenced before its declaration in source order." sp
+                  else
+                    elabFail fp "E_UNKNOWN_TYPE" s!"Unknown type reference '{name}'." sp
           | .inferShape shapeName =>
               match lookupAssoc tctx.shapeScope shapeName with
               | some si =>
@@ -763,7 +722,7 @@ mutual
   termination_by ms => sizeOf ms
 end
 
-private def dedupList (xs : List String) : List String :=
+def dedupList (xs : List String) : List String :=
   (xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []).reverse
 
 mutual
@@ -975,12 +934,12 @@ mutual
         if capName.isEmpty then
           elabFail fp "E_INVALID_CAP_NAME" "Shape.cap name must be a non-empty string literal." sp
         let resInfo ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp resRaw
-        pure { shape := .cap capName resInfo.ty }
+        pure { shape := .cap capName () resInfo.ty }
     | .res resName handleRaw => do
         if resName.isEmpty then
           elabFail fp "E_INVALID_CAP_NAME" "Shape.res name must be a non-empty string literal." sp
         let handleInfo ← resolveRawShape fp tagScope shapeScope capShapeScope allShapeNames mode sp handleRaw
-        pure { shape := .res resName handleInfo.ty }
+        pure { shape := .res resName () handleInfo.ty }
     | .capRecord fs => do
         if fs.isEmpty then
           elabFail fp "E_UNSUPPORTED_SHAPE" "Shape.capRecord cannot be empty." sp
@@ -1050,24 +1009,6 @@ def lookupBrandRefBase {pol : BoundaryPolicy}
         (h.2 ▸ innerRef, by cases h.1; cases h.2; exact refs)
       else (RefBaseTy.plain car, [])
   | _ => (RefBaseTy.plain car, [])
-
-def pinRefVariantList {pol : BoundaryPolicy} (modIdx : Nat) :
-    List (String × RefVariantFieldTy pol) → List (String × RefVariantFieldTy pol)
-  | [] => []
-  | (k, .strLit s) :: rest => (k, .strLit s) :: pinRefVariantList modIdx rest
-  | (k, .data τ) :: rest => (k, .data (τ.pinSelf modIdx)) :: pinRefVariantList modIdx rest
-
-def variantListHasRefs {pol : BoundaryPolicy} :
-    List (String × RefVariantFieldTy pol) → Bool
-  | [] => false
-  | (_, .strLit _) :: rest => variantListHasRefs rest
-  | (_, .data τ) :: rest => τ.hasRefs || variantListHasRefs rest
-
-def variantListPredMods {pol : BoundaryPolicy} :
-    List (String × RefVariantFieldTy pol) → List Mod
-  | [] => []
-  | (_, .strLit _) :: rest => variantListPredMods rest
-  | (_, .data τ) :: rest => τ.predMods ++ variantListPredMods rest
 
 def unwrapRefinedBase : RawType → RawType
   | .refined b _ _ => unwrapRefinedBase b
@@ -1143,20 +1084,41 @@ private def checkResImport (fp : String) (hasResImport : Bool) (sp : Span) : Ela
       "'Resource<Res, Arg, Handle>' requires 'import type { Resource } from \"sound-ts\"'." sp
   else pure ()
 
+private def checkCapRowNamesNonEmpty (fp : String) (sp : Span) (ls : List String) : ElabM (List String) :=
+  if ls.any String.isEmpty then
+    elabFail fp "E_INVALID_CAP_NAME" "Capability/resource name must be a non-empty string literal." sp
+  else pure ls
+
 private def collectCapRowNames {pol : BoundaryPolicy} (fp : String) (tctx : TypeResCtx pol) (sp : Span) :
     (t : RawType) → ElabM (List String)
   | .prim "never" => pure []
-  | .strLit s => do
-      if s.isEmpty then
-        elabFail fp "E_INVALID_CAP_NAME" "Capability/resource name must be a non-empty string literal." sp
-      else pure [s]
+  | .strLit s => checkCapRowNamesNonEmpty fp sp [s]
   | .data inner => do
       checkDataImport fp tctx.hasDataImport sp
       collectCapRowNames fp tctx sp inner
   | .ref name =>
       match lookupAssoc tctx.typeEnv name with
-      | some ⟨⟨false, .strEnum ls⟩, _⟩ => pure ls
-      | _ => elabFail fp "E_UNKNOWN_TYPE" s!"Capability row must be string literals or 'never', got '{name}'." sp
+      | some ⟨⟨false, .strEnum ls⟩, _⟩ => checkCapRowNamesNonEmpty fp sp ls
+      | some _ => elabFail fp "E_UNSUPPORTED_TYPE" s!"Capability row must be string literals or 'never', got '{name}'." sp
+      | none =>
+          if tctx.pass1Names.contains name then
+            elabFail fp "E_REFINEMENT_CYCLE"
+              s!"Type '{name}' is referenced before its declaration in source order (circular or forward-referenced refinement types are forbidden)." sp
+          else
+            elabFail fp "E_UNKNOWN_TYPE" s!"Capability row must be string literals or 'never', got '{name}'." sp
+  | .inferShape shapeName =>
+      match lookupAssoc tctx.shapeScope shapeName with
+      | some si =>
+          match si.ty with
+          | ⟨⟨false, .strEnum ls⟩, _⟩ => checkCapRowNamesNonEmpty fp sp ls
+          | _ => elabFail fp "E_UNSUPPORTED_TYPE"
+              s!"Capability row in 'Eff<CapRow, Ret>' must be string literals or 'never', got 'InferShape<typeof {shapeName}>'." sp
+      | none =>
+          if tctx.pass1ShapeNames.contains shapeName then
+            elabFail fp "E_SHAPE_CYCLE"
+              s!"Shape '{shapeName}' is referenced before its declaration in source order (cyclic or forward-referenced Shapes are forbidden)." sp
+          else
+            elabFail fp "E_UNKNOWN_SHAPE" s!"Unknown Shape '{shapeName}' in InferShape<typeof {shapeName}>." sp
   | .union ms => collectCapRowList fp tctx sp ms
   | _ => elabFail fp "E_UNSUPPORTED_TYPE" "Capability row in 'Eff<CapRow, Ret>' must be string literals (e.g. '\"log\" | \"db\"') or 'never'." sp
 termination_by t => sizeOf t
@@ -1267,22 +1229,22 @@ end
 mutual
   def checkBoundaryCapShapeMatch {pol : BoundaryPolicy} (fp pName : String) (sp : Span) :
       ResolvedCapShape pol → ResolvedCapType pol → ElabM Unit
-    | .cap sName sResRef, .cap tName _ tResRef => do
+    | .cap sName () sResRef, .cap tName _ tResRef => do
         if sName != tName then
           elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
             s!"Boundary capability parameter '{pName}': Shape.cap name '{sName}' does not match Capability<\"{tName}\", ...>." sp
         checkBoundaryRefMatch fp s!"{pName} (capability '{tName}' response)" sp sResRef tResRef
-    | .res sName sHandleRef, .res tName _ tHandleRef => do
+    | .res sName () sHandleRef, .res tName _ tHandleRef => do
         if sName != tName then
           elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
             s!"Boundary resource parameter '{pName}': Shape.res name '{sName}' does not match Resource<\"{tName}\", ...>." sp
         checkBoundaryRefMatch fp s!"{pName} (resource '{tName}' handle)" sp sHandleRef tHandleRef
     | .capRecord sFs, .capRecord tFs =>
         checkBoundaryCapRecordFieldsMatch fp pName sp sFs tFs
-    | .cap sName _, .res tName _ _ =>
+    | .cap sName () _, .res tName _ _ =>
         elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
           s!"Boundary parameter '{pName}': expected Shape.res(\"{tName}\", ...) for Resource, got Shape.cap(\"{sName}\", ...)." sp
-    | .res sName _, .cap tName _ _ =>
+    | .res sName () _, .cap tName _ _ =>
         elabFail fp "E_BOUNDARY_TYPE_MISMATCH"
           s!"Boundary parameter '{pName}': expected Shape.cap(\"{tName}\", ...) for Capability, got Shape.res(\"{sName}\", ...)." sp
     | _, _ =>

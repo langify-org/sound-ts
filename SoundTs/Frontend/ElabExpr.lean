@@ -190,15 +190,30 @@ private def memComposeTwo {τB τA : RTy tsPrimSig} {Γ₁ Γ₂ Γ₃ : List (R
   | .here    => .here
   | .there x => .there (fItem x)
 
-private def withCallbackParam {brands : List BrandMeta} {m : Mod}
-    {impTys Γ_mod extra : List (RTy tsPrimSig)} {α : Type}
-    (octx : OblCtx (projectPol brands) m impTys Γ_mod)
-    (pf : PathFrame tsPrimSig (projectPol brands) m
-      (octx.paramTys.map DataTy.toRTy ++ impTys) (extra ++ impTys))
-    (ctx : Ctx (projectPol brands) (extra ++ Γ_mod))
-    (name : String) (ty : RefDataTy (projectPol brands))
-    (k : CallbackScope (projectPol brands) m impTys Γ_mod extra octx ty → ElabM α) : ElabM α :=
-  k (enterCallbackParam octx pf ctx name ty)
+private structure UnwrappedListTarget (pol : BoundaryPolicy) (m : Mod) (Γ impTys : List (RTy tsPrimSig)) where
+  elemOpt     : Bool
+  elemBase    : BaseTy
+  elemRb      : RefBaseTy pol elemBase
+  elemOptRefs : List (PredRef pol (optRTy elemOpt elemBase.toRTy))
+  xsTerm      : Term tsPrimSig pol m Γ (.list (optRTy elemOpt elemBase.toRTy))
+  obs         : List (CallObl pol impTys)
+
+private def unwrapListTarget {brands : List BrandMeta} {m : Mod} {Γ impTys : List (RTy tsPrimSig)}
+    (fp opName : String) (sp : Span)
+    (xsTy : RefDataTy (projectPol brands))
+    (xsRt : RefTerm (projectPol brands) m Γ impTys xsTy) :
+    ElabM (UnwrappedListTarget (projectPol brands) m Γ impTys) :=
+  match xsTy, xsRt with
+  | ⟨⟨true, b⟩, _⟩, _ =>
+      elabFail fp "E_NULLABLE_DEREF"
+        s!"Cannot call '{opName}' on optional '{b.pretty} | undefined' before narrowing." sp
+  | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
+      match unwrapTransparent rb t with
+      | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
+          pure { elemOpt, elemBase, elemRb, elemOptRefs, xsTerm, obs }
+      | ⟨other, _, _⟩ =>
+          elabFail fp "E_TYPE_MISMATCH"
+            s!"'{opName}' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
 
 private theorem lex3_of_le_lt {w₁ w₂ s₁ s₂ t₁ t₂ : Nat}
     (hw : w₁ ≤ w₂) (hs : s₁ < s₂) :
@@ -697,114 +712,80 @@ mutual
         elabListMap env octx pf ctx none target pName pTy? retTy? body sp
     | .listFilter target pName pTy? retTy? body sp => do
         let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-        match xsTy, xsRt with
-        | ⟨⟨true, b⟩, _⟩, _ =>
-            elabFail env.fp "E_NULLABLE_DEREF"
-              s!"Cannot call '.filter' on optional '{b.pretty} | undefined' before narrowing." sp
-        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-            match unwrapTransparent rb t with
-            | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
-                checkFreshBind env ctx pName sp
-                let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
-                checkOptionalAnn env itemTy pTy? s!"'.filter' parameter '{pName}'" sp
-                checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.filter' return type" sp
-                withCallbackParam octx pf ctx pName itemTy fun sc => do
-                  let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
-                  let predInStep := (sc.toHead predRt.term).rename memPushUnderLocal
-                  let step := Term.lam (.lam (.ite predInStep (.cons (.var (.there .here)) (.var .here)) (.var .here)))
-                  pure ⟨⟨.plain (.list elemOpt elemBase), ⟨.list elemOpt elemRb elemOptRefs [], []⟩⟩,
-                        ⟨.foldr step .nil xsTerm, obs ++ predRt.obls⟩⟩
-            | ⟨other, _, _⟩ =>
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"'.filter' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+        let u ← unwrapListTarget env.fp ".filter" sp xsTy xsRt
+        checkFreshBind env ctx pName sp
+        let itemTy : RefDataTy (projectPol brands) := ⟨⟨u.elemOpt, u.elemBase⟩, ⟨u.elemRb, u.elemOptRefs⟩⟩
+        checkOptionalAnn env itemTy pTy? s!"'.filter' parameter '{pName}'" sp
+        checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.filter' return type" sp
+        let sc := enterCallbackParam octx pf ctx pName itemTy
+        let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
+        let predInStep := (sc.toHead predRt.term).rename memPushUnderLocal
+        let step := Term.lam (.lam (.ite predInStep (.cons (.var (.there .here)) (.var .here)) (.var .here)))
+        pure ⟨⟨.plain (.list u.elemOpt u.elemBase), ⟨.list u.elemOpt u.elemRb u.elemOptRefs [], []⟩⟩,
+              ⟨.foldr step .nil u.xsTerm, u.obs ++ predRt.obls⟩⟩
     | .listSome target pName pTy? retTy? body sp => do
         let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-        match xsTy, xsRt with
-        | ⟨⟨true, b⟩, _⟩, _ =>
-            elabFail env.fp "E_NULLABLE_DEREF"
-              s!"Cannot call '.some' on optional '{b.pretty} | undefined' before narrowing." sp
-        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-            match unwrapTransparent rb t with
-            | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
-                checkFreshBind env ctx pName sp
-                let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
-                checkOptionalAnn env itemTy pTy? s!"'.some' parameter '{pName}'" sp
-                checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.some' return type" sp
-                withCallbackParam octx pf ctx pName itemTy fun sc => do
-                  let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
-                  pure ⟨RefDataTy.plain (.plain .bool),
-                        ⟨mkQuantifierTerm true xsTerm (sc.toHead predRt.term), obs ++ predRt.obls⟩⟩
-            | ⟨other, _, _⟩ =>
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"'.some' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+        let u ← unwrapListTarget env.fp ".some" sp xsTy xsRt
+        checkFreshBind env ctx pName sp
+        let itemTy : RefDataTy (projectPol brands) := ⟨⟨u.elemOpt, u.elemBase⟩, ⟨u.elemRb, u.elemOptRefs⟩⟩
+        checkOptionalAnn env itemTy pTy? s!"'.some' parameter '{pName}'" sp
+        checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.some' return type" sp
+        let sc := enterCallbackParam octx pf ctx pName itemTy
+        let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
+        pure ⟨RefDataTy.plain (.plain .bool),
+              ⟨mkQuantifierTerm true u.xsTerm (sc.toHead predRt.term), u.obs ++ predRt.obls⟩⟩
     | .listEvery target pName pTy? retTy? body sp => do
         let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-        match xsTy, xsRt with
-        | ⟨⟨true, b⟩, _⟩, _ =>
-            elabFail env.fp "E_NULLABLE_DEREF"
-              s!"Cannot call '.every' on optional '{b.pretty} | undefined' before narrowing." sp
-        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-            match unwrapTransparent rb t with
-            | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
-                checkFreshBind env ctx pName sp
-                let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
-                checkOptionalAnn env itemTy pTy? s!"'.every' parameter '{pName}'" sp
-                checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.every' return type" sp
-                withCallbackParam octx pf ctx pName itemTy fun sc => do
-                  let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
-                  pure ⟨RefDataTy.plain (.plain .bool),
-                        ⟨mkQuantifierTerm false xsTerm (sc.toHead predRt.term), obs ++ predRt.obls⟩⟩
-            | ⟨other, _, _⟩ =>
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"'.every' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+        let u ← unwrapListTarget env.fp ".every" sp xsTy xsRt
+        checkFreshBind env ctx pName sp
+        let itemTy : RefDataTy (projectPol brands) := ⟨⟨u.elemOpt, u.elemBase⟩, ⟨u.elemRb, u.elemOptRefs⟩⟩
+        checkOptionalAnn env itemTy pTy? s!"'.every' parameter '{pName}'" sp
+        checkOptionalAnn env (RefDataTy.plain (.plain .bool)) retTy? "'.every' return type" sp
+        let sc := enterCallbackParam octx pf ctx pName itemTy
+        let predRt ← checkStmts env sc.octx' sc.pf' sc.ctx' (RefDataTy.plain (.plain .bool)) body sp
+        pure ⟨RefDataTy.plain (.plain .bool),
+              ⟨mkQuantifierTerm false u.xsTerm (sc.toHead predRt.term), u.obs ++ predRt.obls⟩⟩
     | .listIncludes target arg sp => do
         let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-        match xsTy, xsRt with
-        | ⟨⟨true, b⟩, _⟩, _ =>
-            elabFail env.fp "E_NULLABLE_DEREF"
-              s!"Cannot call '.includes' on optional '{b.pretty} | undefined' before narrowing." sp
-        | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-            let primErr := "'.includes' is only supported on lists of immutable primitives (string, bigint, boolean, string-literal enum, or transparent Brand over them) to preserve Lean ≡ V8 equality semantics."
-            match unwrapTransparent rb t with
-            | ⟨.list true _, _, _⟩ =>
-                elabFail env.fp "E_TYPE_MISMATCH" primErr sp
-            | ⟨.list false elemBase, .list _ elemRb _ _, xsTerm⟩ =>
-                let elemRTy := elemBase.toRTy
-                let itemVar : Term tsPrimSig (projectPol brands) env.modName
-                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
-                  .var (.there (.there .here))
-                let valVar : Term tsPrimSig (projectPol brands) env.modName
-                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
-                  .var (.there (.there (.there .here)))
-                let eqTerm? : Option (Term tsPrimSig (projectPol brands) env.modName
-                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool) :=
-                  match unwrapTransparent (brands := brands) (m := env.modName) elemRb itemVar,
-                        unwrapTransparent (brands := brands) (m := env.modName) elemRb valVar with
-                  | ⟨.str, _, iT⟩, ⟨.str, _, vT⟩ => some (.pred2 .strEq iT vT)
-                  | ⟨.big, _, iT⟩, ⟨.big, _, vT⟩ => some (.pred2 .bigEq iT vT)
-                  | ⟨.bool, _, iT⟩, ⟨.bool, _, vT⟩ =>
-                      some (.ite iT vT (.ite vT (.litBool false) (.litBool true)))
-                  | ⟨.strEnum lits, _, iT⟩, ⟨.strEnum lits₂, _, vT⟩ =>
-                      some (.pred2 .strEq (strEnumToStringTerm lits iT) (strEnumToStringTerm lits₂ vT))
-                  | _, _ => none
-                match eqTerm? with
-                | none => elabFail env.fp "E_TYPE_MISMATCH" primErr sp
-                | some eqTerm =>
-                    let valRt ← checkExpr env octx pf ctx (RefDataTy.plain (.plain elemBase)) arg
-                    let stepBody : Term tsPrimSig (projectPol brands) env.modName
-                        (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool :=
-                      .ite (.var .here) (.litBool true) eqTerm
-                    let stepCps : Term tsPrimSig (projectPol brands) env.modName
-                        (elemRTy :: (extra ++ Γ_mod))
-                        (.arr elemRTy (.arr (.arr .bool .bool) (.arr .bool .bool))) :=
-                      .lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
-                    let foldRes : Term tsPrimSig (projectPol brands) env.modName
-                        (elemRTy :: (extra ++ Γ_mod)) .bool :=
-                      .app (.foldr stepCps (.lam (.var .here)) (xsTerm.rename .there)) (.litBool false)
-                    pure ⟨RefDataTy.plain (.plain .bool), ⟨termLetIn valRt.term foldRes, obs ++ valRt.obls⟩⟩
-            | ⟨other, _, _⟩ =>
-                elabFail env.fp "E_TYPE_MISMATCH"
-                  s!"'.includes' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+        let u ← unwrapListTarget env.fp ".includes" sp xsTy xsRt
+        let primErr := "'.includes' is only supported on lists of immutable primitives (string, bigint, boolean, string-literal enum, or transparent Brand over them) to preserve Lean ≡ V8 equality semantics."
+        match u with
+        | ⟨true, _, _, _, _, _⟩ =>
+            elabFail env.fp "E_TYPE_MISMATCH" primErr sp
+        | ⟨false, elemBase, elemRb, _, xsTerm, obs⟩ =>
+            let elemRTy := elemBase.toRTy
+            let itemVar : Term tsPrimSig (projectPol brands) env.modName
+                (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
+              .var (.there (.there .here))
+            let valVar : Term tsPrimSig (projectPol brands) env.modName
+                (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) elemRTy :=
+              .var (.there (.there (.there .here)))
+            let eqTerm? : Option (Term tsPrimSig (projectPol brands) env.modName
+                (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool) :=
+              match unwrapTransparent (brands := brands) (m := env.modName) elemRb itemVar,
+                    unwrapTransparent (brands := brands) (m := env.modName) elemRb valVar with
+              | ⟨.str, _, iT⟩, ⟨.str, _, vT⟩ => some (.pred2 .strEq iT vT)
+              | ⟨.big, _, iT⟩, ⟨.big, _, vT⟩ => some (.pred2 .bigEq iT vT)
+              | ⟨.bool, _, iT⟩, ⟨.bool, _, vT⟩ =>
+                  some (.ite iT vT (.ite vT (.litBool false) (.litBool true)))
+              | ⟨.strEnum lits, _, iT⟩, ⟨.strEnum lits₂, _, vT⟩ =>
+                  some (.pred2 .strEq (strEnumToStringTerm lits iT) (strEnumToStringTerm lits₂ vT))
+              | _, _ => none
+            match eqTerm? with
+            | none => elabFail env.fp "E_TYPE_MISMATCH" primErr sp
+            | some eqTerm =>
+                let valRt ← checkExpr env octx pf ctx (RefDataTy.plain (.plain elemBase)) arg
+                let stepBody : Term tsPrimSig (projectPol brands) env.modName
+                    (.bool :: .arr .bool .bool :: elemRTy :: elemRTy :: (extra ++ Γ_mod)) .bool :=
+                  .ite (.var .here) (.litBool true) eqTerm
+                let stepCps : Term tsPrimSig (projectPol brands) env.modName
+                    (elemRTy :: (extra ++ Γ_mod))
+                    (.arr elemRTy (.arr (.arr .bool .bool) (.arr .bool .bool))) :=
+                  .lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
+                let foldRes : Term tsPrimSig (projectPol brands) env.modName
+                    (elemRTy :: (extra ++ Γ_mod)) .bool :=
+                  .app (.foldr stepCps (.lam (.var .here)) (xsTerm.rename .there)) (.litBool false)
+                pure ⟨RefDataTy.plain (.plain .bool), ⟨termLetIn valRt.term foldRes, obs ++ valRt.obls⟩⟩
     | .listReduce target accName accTy? itemName itemTy? retTy? body init sp =>
         elabListReduce env octx pf ctx none target accName accTy? itemName itemTy? retTy? body init sp
     | .prop target field sp => do
@@ -1714,37 +1695,28 @@ mutual
       ElabM (Σ τ : RefDataTy (projectPol brands),
         RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys τ) := do
     let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-    match xsTy, xsRt with
-    | ⟨⟨true, b⟩, _⟩, _ =>
-        elabFail env.fp "E_NULLABLE_DEREF"
-          s!"Cannot call '.map' on optional '{b.pretty} | undefined' before narrowing." sp
-    | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-        match unwrapTransparent rb t with
-        | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
-            checkFreshBind env ctx pName sp
-            let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
-            checkOptionalAnn env itemTy pTy? s!"'.map' parameter '{pName}'" sp
-            withCallbackParam octx pf ctx pName itemTy fun sc => do
-              let ⟨outTy, bodyRt⟩ ← match retTy? with
-                | some rawRet => do
-                    let rTy ← resolveRawType env.fp env.typeResCtx sp rawRet
-                    let bRt ← checkStmts env sc.octx' sc.pf' sc.ctx' rTy body sp
-                    pure ⟨rTy, bRt⟩
-                | none =>
-                    match elemExp? with
-                    | some expElem => do
-                        let bRt ← checkStmts env sc.octx' sc.pf' sc.ctx' expElem body sp
-                        pure ⟨expElem, bRt⟩
-                    | none =>
-                        synthStmts env sc.octx' sc.pf' sc.ctx' body sp
-              let bodyInStep := (sc.toHead bodyRt.term).rename memPushUnderLocal
-              let step := Term.lam (.lam (.cons bodyInStep (.var .here)))
-              pure ⟨⟨.plain (.list outTy.erased.opt outTy.erased.base),
-                     ⟨.list outTy.erased.opt outTy.base outTy.optRefs [], []⟩⟩,
-                    ⟨.foldr step .nil xsTerm, obs ++ bodyRt.obls⟩⟩
-        | ⟨other, _, _⟩ =>
-            elabFail env.fp "E_TYPE_MISMATCH"
-              s!"'.map' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+    let u ← unwrapListTarget env.fp ".map" sp xsTy xsRt
+    checkFreshBind env ctx pName sp
+    let itemTy : RefDataTy (projectPol brands) := ⟨⟨u.elemOpt, u.elemBase⟩, ⟨u.elemRb, u.elemOptRefs⟩⟩
+    checkOptionalAnn env itemTy pTy? s!"'.map' parameter '{pName}'" sp
+    let sc := enterCallbackParam octx pf ctx pName itemTy
+    let ⟨outTy, bodyRt⟩ ← match retTy? with
+      | some rawRet => do
+          let rTy ← resolveRawType env.fp env.typeResCtx sp rawRet
+          let bRt ← checkStmts env sc.octx' sc.pf' sc.ctx' rTy body sp
+          pure ⟨rTy, bRt⟩
+      | none =>
+          match elemExp? with
+          | some expElem => do
+              let bRt ← checkStmts env sc.octx' sc.pf' sc.ctx' expElem body sp
+              pure ⟨expElem, bRt⟩
+          | none =>
+              synthStmts env sc.octx' sc.pf' sc.ctx' body sp
+    let bodyInStep := (sc.toHead bodyRt.term).rename memPushUnderLocal
+    let step := Term.lam (.lam (.cons bodyInStep (.var .here)))
+    pure ⟨⟨.plain (.list outTy.erased.opt outTy.erased.base),
+           ⟨.list outTy.erased.opt outTy.base outTy.optRefs [], []⟩⟩,
+          ⟨.foldr step .nil u.xsTerm, u.obs ++ bodyRt.obls⟩⟩
   termination_by (exprWeight target + 1 + stmtsWeight body, sizeOf target + sizeOf body, 0)
   decreasing_by elab_dec
 
@@ -1762,62 +1734,53 @@ mutual
       ElabM (Σ τ : RefDataTy (projectPol brands),
         RefTerm (projectPol brands) env.modName (extra ++ Γ_mod) impTys τ) := do
     let ⟨xsTy, xsRt⟩ ← synthExpr env octx pf ctx target
-    match xsTy, xsRt with
-    | ⟨⟨true, b⟩, _⟩, _ =>
-        elabFail env.fp "E_NULLABLE_DEREF"
-          s!"Cannot call '.reduce' on optional '{b.pretty} | undefined' before narrowing." sp
-    | ⟨⟨false, _⟩, ⟨rb, _⟩⟩, ⟨t, obs⟩ =>
-        match unwrapTransparent rb t with
-        | ⟨.list elemOpt elemBase, .list _ elemRb elemOptRefs _, xsTerm⟩ =>
-            checkFreshBind env ctx itemName sp
-            let itemTy : RefDataTy (projectPol brands) := ⟨⟨elemOpt, elemBase⟩, ⟨elemRb, elemOptRefs⟩⟩
-            checkOptionalAnn env itemTy itemTy? s!"'.reduce' item parameter '{itemName}'" sp
-            let ⟨accTy, initRt⟩ ← match accTy? with
-              | some rawAcc => do
-                  let aTy ← resolveRawType env.fp env.typeResCtx sp rawAcc
-                  checkOptionalAnn env aTy retTy? "'.reduce' return type" sp
-                  let iRt ← checkExpr env octx pf ctx aTy init
-                  pure ⟨aTy, iRt⟩
-              | none =>
-                  match retTy? with
-                  | some rawRet => do
-                      let aTy ← resolveRawType env.fp env.typeResCtx sp rawRet
-                      let iRt ← checkExpr env octx pf ctx aTy init
-                      pure ⟨aTy, iRt⟩
-                  | none =>
-                      match expected? with
-                      | some exp =>
-                          let forceExp : Bool :=
-                            !exp.erased.opt ||
-                            match init with
-                            | .undefLit _ | .arrLit [] _ | .ite .. => true
-                            | _ => false
-                          if forceExp then do
-                            let iRt ← checkExpr env octx pf ctx exp init
-                            pure ⟨exp, iRt⟩
-                          else do
-                            let ⟨sTy, sRt⟩ ← synthExpr env octx pf ctx init
-                            if !sTy.erased.opt then
-                              if _hEq : sTy.erased.base = exp.erased.base then
-                                let refinedAcc : RefDataTy (projectPol brands) :=
-                                  ⟨.plain exp.erased.base, ⟨exp.base, []⟩⟩
-                                let iRt ← coerceRefTermM env.fp (rawSpan init) octx pf sRt refinedAcc
-                                pure ⟨refinedAcc, iRt⟩
-                              else pure ⟨sTy, sRt⟩
-                            else pure ⟨sTy, sRt⟩
-                      | none => synthExpr env octx pf ctx init
-            withCallbackParam octx pf ctx itemName itemTy fun scItem => do
-              checkFreshBind env scItem.ctx' accName sp
-              withCallbackParam scItem.octx' scItem.pf' scItem.ctx' accName accTy fun scAcc => do
-                let bodyRt ← checkStmts env scAcc.octx' scAcc.pf' scAcc.ctx' accTy body sp
-                let stepBody := bodyRt.term.rename fun m =>
-                  memInsertCpsK (memComposeTwo scAcc.toHeadMem scItem.toHeadMem m)
-                let stepCps := Term.lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
-                let reduceTerm := Term.app (.foldr stepCps (.lam (.var .here)) xsTerm) initRt.term
-                pure ⟨accTy, ⟨reduceTerm, obs ++ initRt.obls ++ bodyRt.obls⟩⟩
-        | ⟨other, _, _⟩ =>
-            elabFail env.fp "E_TYPE_MISMATCH"
-              s!"'.reduce' requires 'List<T>' / 'readonly T[]', got '{other.pretty}'." sp
+    let u ← unwrapListTarget env.fp ".reduce" sp xsTy xsRt
+    checkFreshBind env ctx itemName sp
+    let itemTy : RefDataTy (projectPol brands) := ⟨⟨u.elemOpt, u.elemBase⟩, ⟨u.elemRb, u.elemOptRefs⟩⟩
+    checkOptionalAnn env itemTy itemTy? s!"'.reduce' item parameter '{itemName}'" sp
+    let ⟨accTy, initRt⟩ ← match accTy? with
+      | some rawAcc => do
+          let aTy ← resolveRawType env.fp env.typeResCtx sp rawAcc
+          checkOptionalAnn env aTy retTy? "'.reduce' return type" sp
+          let iRt ← checkExpr env octx pf ctx aTy init
+          pure ⟨aTy, iRt⟩
+      | none =>
+          match retTy? with
+          | some rawRet => do
+              let aTy ← resolveRawType env.fp env.typeResCtx sp rawRet
+              let iRt ← checkExpr env octx pf ctx aTy init
+              pure ⟨aTy, iRt⟩
+          | none =>
+              match expected? with
+              | some exp =>
+                  let forceExp : Bool :=
+                    !exp.erased.opt ||
+                    match init with
+                    | .undefLit _ | .arrLit [] _ | .ite .. => true
+                    | _ => false
+                  if forceExp then do
+                    let iRt ← checkExpr env octx pf ctx exp init
+                    pure ⟨exp, iRt⟩
+                  else do
+                    let ⟨sTy, sRt⟩ ← synthExpr env octx pf ctx init
+                    if !sTy.erased.opt then
+                      if _hEq : sTy.erased.base = exp.erased.base then
+                        let refinedAcc : RefDataTy (projectPol brands) :=
+                          ⟨.plain exp.erased.base, ⟨exp.base, []⟩⟩
+                        let iRt ← coerceRefTermM env.fp (rawSpan init) octx pf sRt refinedAcc
+                        pure ⟨refinedAcc, iRt⟩
+                      else pure ⟨sTy, sRt⟩
+                    else pure ⟨sTy, sRt⟩
+              | none => synthExpr env octx pf ctx init
+    let scItem := enterCallbackParam octx pf ctx itemName itemTy
+    checkFreshBind env scItem.ctx' accName sp
+    let scAcc := enterCallbackParam scItem.octx' scItem.pf' scItem.ctx' accName accTy
+    let bodyRt ← checkStmts env scAcc.octx' scAcc.pf' scAcc.ctx' accTy body sp
+    let stepBody := bodyRt.term.rename fun m =>
+      memInsertCpsK (memComposeTwo scAcc.toHeadMem scItem.toHeadMem m)
+    let stepCps := Term.lam (.lam (.lam (.app (.var (.there .here)) stepBody)))
+    let reduceTerm := Term.app (.foldr stepCps (.lam (.var .here)) u.xsTerm) initRt.term
+    pure ⟨accTy, ⟨reduceTerm, u.obs ++ initRt.obls ++ bodyRt.obls⟩⟩
   termination_by (exprWeight target + exprWeight init + 1 + stmtsWeight body,
                   sizeOf target + sizeOf init + sizeOf body, 0)
   decreasing_by elab_dec

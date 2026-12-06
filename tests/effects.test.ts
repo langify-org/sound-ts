@@ -1296,4 +1296,56 @@ export function f(flag: boolean, log: Capability<"log", string, string>): Eff<"l
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.modules[0]?.effects[0]?.stratum, "[P]");
   });
+
+  it("enforces local `const job: Eff<Row, T>` capability rows (direct & indirect) and supports InferShape<typeof EnumShape> in CapRow", () => {
+    // 1. Direct local Eff<never, T> violation inside an Eff<"log", T> function MUST fail
+    const directLeak = checkSources({
+      "local_row_direct.sound.ts": `
+import { Eff, type Capability } from "sound-ts";
+export function f(log: Capability<"log", string, string>): Eff<"log", string> {
+  const job: Eff<never, string> = log("leaked");
+  return job;
+}
+`,
+    });
+    assert.equal(directLeak.ok, false, "expected local Eff<never, string> with log() to be rejected");
+    assert.equal(directLeak.diagnostics?.[0]?.code, "E_UNDECLARED_CAP");
+
+    // 2. Indirect violation through an unannotated effect variable MUST also fail
+    const indirectLeak = checkSources({
+      "local_row_indirect.sound.ts": `
+import { Eff, type Capability } from "sound-ts";
+export function f(log: Capability<"log", string, string>): Eff<"log", string> {
+  const step = log("sneaky");
+  const pureJob: Eff<never, string> = step;
+  return pureJob;
+}
+`,
+    });
+    assert.equal(indirectLeak.ok, false, "expected indirect local Eff<never, string> laundering to be rejected");
+    assert.equal(indirectLeak.diagnostics?.[0]?.code, "E_UNDECLARED_CAP");
+
+    // 3. Valid narrowing + InferShape<typeof EnumShape> as CapRow MUST pass at [P]
+    const validRow = checkSources({
+      "local_row_ok.sound.ts": `
+import { Eff, Shape, type Capability, type InferShape } from "sound-ts";
+export const CapRowShape = Shape.enum(["log", "db"]);
+export function f(
+  log: Capability<"log", string, string>,
+  db: Capability<"db", bigint, bigint>,
+): Eff<InferShape<typeof CapRowShape>, bigint> {
+  return Eff.do(function* () {
+    const pureJob: Eff<never, bigint> = Eff.pure(1n);
+    const logJob: Eff<"log", string> = log("hi");
+    yield* logJob;
+    const base = yield* pureJob;
+    const res = yield* db(base);
+    return res;
+  });
+}
+`,
+    });
+    assert.equal(validRow.ok, true, JSON.stringify(validRow));
+    assert.equal(validRow.modules[0]?.effects[0]?.stratum, "[P]");
+  });
 });

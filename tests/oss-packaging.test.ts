@@ -2,40 +2,24 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
-import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { Secret, Shape, boundary } from "sound-ts";
 import {
   checkSources,
+  collectSoundFiles,
   findKernelBin,
   runKernelVersion,
 } from "@sound-ts/cli";
-
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, "..");
-const RUNTIME_PKG_DIR = path.resolve(REPO_ROOT, "packages/sound-ts");
-const CLI_PKG_DIR = path.resolve(REPO_ROOT, "packages/cli");
-const CLI_SRC_ENTRY = path.join(CLI_PKG_DIR, "src/cli.ts");
-const CLI_DIST_ENTRY = path.join(CLI_PKG_DIR, "dist/cli.js");
-
-function copyDirRecursive(src: string, dst: string): void {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, entry.name);
-    const d = path.join(dst, entry.name);
-    if (entry.isDirectory()) {
-      copyDirRecursive(s, d);
-    } else {
-      fs.copyFileSync(s, d);
-    }
-  }
-}
-
-function makeTempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+import {
+  CLI_DIST_ENTRY,
+  CLI_PKG_DIR,
+  CLI_SRC_ENTRY,
+  REPO_ROOT,
+  RUNTIME_PKG_DIR,
+  copyDirRecursive,
+  makeTempDir,
+} from "./helpers.ts";
 
 describe("Wave 1: OSS Packaging, .sound.js Alias, CLI Hardening, Redacted Diagnostics, safeParse & Obligation Spans", () => {
   it("1. Real non-symlinked node_modules/ install: single ESM dist supports ESM import + native CJS require sharing the exact WeakMap vaults + .bin symlink + platform kernel resolution", () => {
@@ -384,16 +368,46 @@ export const y: string = x;
   });
 
   it("4. Piped --json > 64KB drains completely (process.exitCode), reports schemaVersion: 1, and compact default shrinks dramatically vs --dump-ir", () => {
+    // Verify dynamic 3-way version lockstep: sound-ts === @sound-ts/cli === sound-ts-kernel
+    const runtimePkg = JSON.parse(
+      fs.readFileSync(path.join(RUNTIME_PKG_DIR, "package.json"), "utf8"),
+    ) as { readonly version: string };
+    const cliPkg = JSON.parse(
+      fs.readFileSync(path.join(CLI_PKG_DIR, "package.json"), "utf8"),
+    ) as { readonly version: string };
+    assert.equal(runtimePkg.version, cliPkg.version, "sound-ts and @sound-ts/cli versions must match");
+    const expectedVersion = cliPkg.version;
+
     // Verify kernel version RPC and CLI --version
     const kv = runKernelVersion();
-    assert.deepEqual(kv, { version: "0.1.0", schemaVersion: 1 });
+    assert.deepEqual(kv, { version: expectedVersion, schemaVersion: 1 });
 
     const verCli = spawnSync(process.execPath, [CLI_DIST_ENTRY, "--version"], {
       cwd: REPO_ROOT,
       encoding: "utf8",
     });
     assert.equal(verCli.status, 0, verCli.stderr);
-    assert.deepEqual(JSON.parse(verCli.stdout.trim()), { version: "0.1.0", schemaVersion: 1 });
+    assert.deepEqual(JSON.parse(verCli.stdout.trim()), {
+      version: expectedVersion,
+      schemaVersion: 1,
+    });
+
+    // Verify collectSoundFiles skips dist/, node_modules/, .git/, and dot-dirs consistently with outer-imports
+    const walkTmp = makeTempDir("soundts-walk-skip-");
+    try {
+      fs.mkdirSync(path.join(walkTmp, "src"), { recursive: true });
+      fs.mkdirSync(path.join(walkTmp, "dist"), { recursive: true });
+      fs.mkdirSync(path.join(walkTmp, "node_modules/pkg"), { recursive: true });
+      fs.mkdirSync(path.join(walkTmp, ".hidden"), { recursive: true });
+      const liveFile = path.join(walkTmp, "src/ok.sound.ts");
+      fs.writeFileSync(liveFile, "export const x: bigint = 1n;\n", "utf8");
+      fs.writeFileSync(path.join(walkTmp, "dist/stale.sound.ts"), "export const y: bigint = 2n;\n", "utf8");
+      fs.writeFileSync(path.join(walkTmp, "node_modules/pkg/dep.sound.ts"), "export const z: bigint = 3n;\n", "utf8");
+      fs.writeFileSync(path.join(walkTmp, ".hidden/h.sound.ts"), "export const h: bigint = 4n;\n", "utf8");
+      assert.deepEqual(collectSoundFiles([walkTmp]), [liveFile]);
+    } finally {
+      fs.rmSync(walkTmp, { recursive: true, force: true });
+    }
 
     // Generate a multi-module project whose --json --dump-ir output is > 64KB
     const tmp = makeTempDir("soundts-pipe-64k-");
@@ -446,7 +460,7 @@ export const y: string = x;
         };
         assert.equal(fullParsed.ok, true);
         assert.equal(fullParsed.schemaVersion, 1);
-        assert.equal(fullParsed.kernelVersion, "0.1.0");
+        assert.equal(fullParsed.kernelVersion, expectedVersion);
         assert.equal(fullParsed.modules.length, 14);
         assert.ok(
           fullParsed.modules.every((mod) =>
@@ -467,7 +481,7 @@ export const y: string = x;
         const compactParsed = JSON.parse(compactJsonRun.stdout) as typeof fullParsed;
         assert.equal(compactParsed.ok, true);
         assert.equal(compactParsed.schemaVersion, 1);
-        assert.equal(compactParsed.kernelVersion, "0.1.0");
+        assert.equal(compactParsed.kernelVersion, expectedVersion);
         assert.ok(
           compactParsed.modules.every((mod) =>
             mod.contracts.every(

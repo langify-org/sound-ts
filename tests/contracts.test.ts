@@ -3,12 +3,10 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { checkSources } from "@sound-ts/cli";
+import { CLI_SRC_ENTRY as CLI_ENTRY, assertRejectedCode, makeTempDir } from "./helpers.ts";
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CLI_ENTRY = path.resolve(TESTS_DIR, "../packages/cli/src/cli.ts");
-const CLI_TMP_DIR = path.join(TESTS_DIR, `.tmp-contracts-cli-${process.pid}`);
+const CLI_TMP_DIR = makeTempDir("soundts-contracts-cli-");
 
 const MATH_CLAMP_OK = `
 import type { Refined } from "sound-ts";
@@ -31,16 +29,6 @@ export const clamp: Refined<
   return x;
 };
 `;
-
-function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCode: string): void {
-  const res = checkSources(files);
-  assert.equal(res.ok, false, `Expected rejection (${expectedCode}), got ok=true`);
-  const codes = (res.diagnostics ?? []).map((d) => d.code);
-  assert.ok(
-    codes.includes(expectedCode),
-    `Expected diagnostic '${expectedCode}', got: ${JSON.stringify(res.diagnostics ?? res.error)}`,
-  );
-}
 
 describe("SoundTS Unified Refinements & Behavioral Contracts (Refined<T, _Ens, _Req?>, Concrete + Abstract PBT)", () => {
   after(() => {

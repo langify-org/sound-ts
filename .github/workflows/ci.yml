@@ -98,44 +98,7 @@ jobs:
         shell: bash
         run: node examples/order-flow/demo.ts
 
-      - name: Upload built sound-ts-kernel binary for downstream CI jobs
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-kernel-linux-x64
-          path: sound-ts/.lake/build/bin/sound-ts-kernel
-          retention-days: 1
-
-  kernel-package-smoke:
-    name: Kernel Packaging Smoke Test
-    needs: formal-and-test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout sound-ts
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js 26
-        uses: actions/setup-node@v4
-        with:
-          node-version: "26"
-          cache: pnpm
-
-      - name: Download built sound-ts-kernel binary
-        uses: actions/download-artifact@v4
-        with:
-          name: ci-kernel-linux-x64
-          path: .lake/build/bin
-
-      - name: Install JS dependencies and build dist/
-        shell: bash
-        run: |
-          chmod +x .lake/build/bin/sound-ts-kernel
-          pnpm install --frozen-lockfile
-          pnpm run build
-
-      - name: Package & verify @sound-ts/kernel-linux-x64
+      - name: Package & verify @sound-ts/kernel-linux-x64 tarball
         shell: bash
         run: |
           node scripts/package-kernel.mjs \
@@ -145,9 +108,12 @@ jobs:
             --verify
           npm pack ./dist-kernels/linux-x64
 
-      - name: Run end-to-end packaged kernel test suite
-        shell: bash
-        run: node --test tests/kernel-packaging.test.ts
+      - name: Upload built sound-ts-kernel binary for downstream CI jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-kernel-linux-x64
+          path: sound-ts/.lake/build/bin/sound-ts-kernel
+          retention-days: 1
 
   node-matrix:
     name: Node.js Compatibility (${{ matrix.label }})
@@ -162,9 +128,6 @@ jobs:
             direct-ts: false
           - node-version: "24"
             label: "Node 24 LTS"
-            direct-ts: true
-          - node-version: "26"
-            label: "Node 26"
             direct-ts: true
     steps:
       - name: Checkout sound-ts

@@ -24,7 +24,7 @@ export type NonEmptyTargets = InferShape<typeof NonEmptyTargetsShape>;
 
 export const CliCommandShape = Shape.union("cmd", {
   help: Shape.record({}),
-  version: Shape.record({}),
+  version: Shape.record({ version: Shape.str }),
   usageError: Shape.record({ message: Shape.str }),
   check: Shape.record({
     format: FormatShape,
@@ -68,7 +68,9 @@ export const IoAckShape = Shape.str;
 export const CLI_USAGE_TEXT: string =
   "Usage: sound-ts check <dir-or-file...> [--format text|json | --json] [--dump-ir] [--check-outer-imports] [--baseline <path>] [--write-baseline <path>] | --version";
 
-export const CLI_VERSION_JSON: string = '{"version":"0.1.0","schemaVersion":1}';
+export const formatVersionJson = boundary([Shape.str], (version: string): string => {
+  return '{"version":"' + version + '","schemaVersion":1}';
+});
 
 export const isExitCode = (code: bigint): boolean => code >= 0n && code <= 2n;
 export type ExitCode = Refined<bigint, typeof isExitCode>;
@@ -159,7 +161,7 @@ export const runCli = boundary(
           yield* caps.io({ channel: "stdout", text: CLI_USAGE_TEXT });
           return exitCodeFor("help");
         case "version":
-          yield* caps.io({ channel: "stdout", text: CLI_VERSION_JSON });
+          yield* caps.io({ channel: "stdout", text: formatVersionJson(command.version) });
           return exitCodeFor("ok");
         case "usageError":
           yield* caps.io({ channel: "stderr", text: formatErrorLine(command.message) });

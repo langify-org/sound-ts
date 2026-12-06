@@ -8,15 +8,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import ts from "typescript";
 import type { Diagnostic, ModuleManifest } from "./cli.ts";
+import { spanAt, toPosixPath, walkFiles } from "./snapshot.ts";
 
 const OUTER_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".js", ".mjs"]);
-const SKIP_DIRS = new Set(["node_modules", "dist", ".lake", ".git"]);
 const TEST_FILE_RE = /(?:^|\.)(?:test|spec)\.[^.]+$/;
-
-function toPosixPath(filePath: string): string {
-  const posix = filePath.replaceAll("\\", "/");
-  return posix === "" ? "" : path.posix.normalize(posix);
-}
 
 function isExemptOuterFile(absPath: string): boolean {
   const base = path.basename(absPath);
@@ -38,25 +33,11 @@ function isOuterSourceFile(absPath: string): boolean {
 }
 
 function collectOuterFiles(rootDir: string): string[] {
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
-        walk(path.join(dir, entry.name));
-      } else if (entry.isFile()) {
-        const full = path.join(dir, entry.name);
-        if (isOuterSourceFile(full)) {
-          out.push(full);
-        }
-      }
-    }
-  };
   const resolved = path.resolve(rootDir);
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-    walk(resolved);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+    return [];
   }
-  return out.sort();
+  return walkFiles([resolved], isOuterSourceFile);
 }
 
 function scriptKindFor(filePath: string): ts.ScriptKind {
@@ -64,11 +45,6 @@ function scriptKindFor(filePath: string): ts.ScriptKind {
   if (ext === ".tsx") return ts.ScriptKind.TSX;
   if (ext === ".js" || ext === ".mjs") return ts.ScriptKind.JS;
   return ts.ScriptKind.TS;
-}
-
-function spanAt(sf: ts.SourceFile, pos: number): { readonly line: number; readonly col: number } {
-  const { line, character } = sf.getLineAndCharacterOfPosition(pos);
-  return { line: line + 1, col: character + 1 };
 }
 
 function looksLikeSoundSpecifier(specifier: string): boolean {
@@ -117,25 +93,13 @@ function resolveSoundModule(
 
 function isAllowedOuterValueExport(mod: ModuleManifest, name: string): boolean {
   const kind = mod.exportKinds?.[name];
-  if (kind === "boundary" || kind === "value") {
-    return true;
-  }
-  if (mod.effects.some((e) => e.fnName === name && e.isBoundary)) {
-    return true;
-  }
-  if ((mod.shapes ?? []).includes(name)) {
-    return true;
-  }
-  if (mod.exportedSecrets !== undefined) {
-    if (mod.exportedSecrets.includes(name)) {
-      return true;
-    }
-  } else if (mod.secrets.includes(name)) {
-    if (!mod.brands.some((b) => b.name === name) && kind !== "internal") {
-      return true;
-    }
-  }
-  return false;
+  return (
+    kind === "boundary" ||
+    kind === "value" ||
+    mod.effects.some((e) => e.fnName === name && e.isBoundary) ||
+    (mod.shapes ?? []).includes(name) ||
+    (mod.exportedSecrets ?? []).includes(name)
+  );
 }
 
 function formatForbiddenReason(mod: ModuleManifest, name: string): string {
@@ -182,6 +146,24 @@ export function checkOuterImports(
       scriptKindFor(absFile),
     );
 
+    const checkNamedSpecifiers = (
+      targetMod: ModuleManifest,
+      elements: readonly (ts.ImportSpecifier | ts.ExportSpecifier)[],
+    ): void => {
+      for (const el of elements) {
+        if (el.isTypeOnly) continue;
+        const importedName = (el.propertyName ?? el.name).text;
+        if (!isAllowedOuterValueExport(targetMod, importedName)) {
+          diagnostics.push({
+            filePath: relPath,
+            code: "E_OUTER_NON_BOUNDARY_IMPORT",
+            message: formatForbiddenReason(targetMod, importedName),
+            span: spanAt(sf, el.getStart(sf)),
+          });
+        }
+      }
+    };
+
     for (const stmt of sf.statements) {
       if (ts.isImportDeclaration(stmt)) {
         if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
@@ -220,18 +202,7 @@ export function checkOuterImports(
             span: spanAt(sf, bindings.getStart(sf)),
           });
         } else if (bindings && ts.isNamedImports(bindings)) {
-          for (const el of bindings.elements) {
-            if (el.isTypeOnly) continue;
-            const importedName = (el.propertyName ?? el.name).text;
-            if (!isAllowedOuterValueExport(targetMod, importedName)) {
-              diagnostics.push({
-                filePath: relPath,
-                code: "E_OUTER_NON_BOUNDARY_IMPORT",
-                message: formatForbiddenReason(targetMod, importedName),
-                span: spanAt(sf, el.getStart(sf)),
-              });
-            }
-          }
+          checkNamedSpecifiers(targetMod, bindings.elements);
         }
       } else if (ts.isExportDeclaration(stmt)) {
         if (stmt.isTypeOnly) continue;
@@ -258,18 +229,7 @@ export function checkOuterImports(
             span: spanAt(sf, stmt.getStart(sf)),
           });
         } else if (ts.isNamedExports(stmt.exportClause)) {
-          for (const el of stmt.exportClause.elements) {
-            if (el.isTypeOnly) continue;
-            const importedName = (el.propertyName ?? el.name).text;
-            if (!isAllowedOuterValueExport(targetMod, importedName)) {
-              diagnostics.push({
-                filePath: relPath,
-                code: "E_OUTER_NON_BOUNDARY_IMPORT",
-                message: formatForbiddenReason(targetMod, importedName),
-                span: spanAt(sf, el.getStart(sf)),
-              });
-            }
-          }
+          checkNamedSpecifiers(targetMod, stmt.exportClause.elements);
         }
       }
     }

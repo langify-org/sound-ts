@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   runKernelCheck,
@@ -13,9 +12,9 @@ import {
   snapshotSources,
   type KernelEffTraceEvent,
   type ScriptedEffHandler,
-  type ScriptedEffResponse,
 } from "@sound-ts/cli";
 import { Eff, Shape, type EffRunResult, type EffTraceEvent } from "sound-ts";
+import { dispatchScripted, makeV8SoundTempDir } from "./helpers.ts";
 
 // ============================================================================
 // 1. Deterministic SplitMix64 PRNG & Environment Config
@@ -113,13 +112,12 @@ const DEFAULT_SEED = 20261205n;
 const FUZZ_SEED = parseSeedEnv(process.env["SOUND_TS_FUZZ_SEED"], DEFAULT_SEED);
 const FUZZ_PURE_COUNT = parsePositiveIntEnv(process.env["SOUND_TS_FUZZ_PURE"], 40);
 const FUZZ_EFF_COUNT = parsePositiveIntEnv(process.env["SOUND_TS_FUZZ_EFF"], 20);
+const FUZZ_VERDICT_COUNT = parsePositiveIntEnv(process.env["SOUND_TS_FUZZ_VERDICT"], 24);
+const FUZZ_REJECT_COUNT = parsePositiveIntEnv(process.env["SOUND_TS_FUZZ_REJECT"], 36);
 const FUZZ_EVALS_ENV =
   process.env["SOUND_TS_FUZZ_EVALS"] !== undefined
     ? parsePositiveIntEnv(process.env["SOUND_TS_FUZZ_EVALS"], 2)
     : undefined;
-
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const SOUND_TS_REALPATH = fs.realpathSync(path.resolve(TESTS_DIR, "../packages/sound-ts"));
 
 // ============================================================================
 // 2. Formatting & Diagnostic Reporting Helpers
@@ -151,7 +149,7 @@ function formatNumberedSource(src: string): string {
 }
 
 function formatReproBanner(opts: {
-  readonly kind: "pure" | "eff";
+  readonly kind: "pure" | "eff" | "verdict" | "reject";
   readonly index: number;
   readonly seed: bigint;
   readonly phase: string;
@@ -267,243 +265,177 @@ type PureType =
 
 type EntryParamType = Exclude<PureType, "tagBrand" | "boxOpaque">;
 
-interface PureFeatureCoverage {
-  bigArith: number;
-  strConcat: number;
-  strStartsWithUnicode: number;
-  boolLogic: number;
-  compoundAndNarrow: number;
-  strEnum: number;
-  taggedUnion: number;
-  switchUnion: number;
-  switchEnumStacked: number;
-  switchStringDefault: number;
-  switchTrailingBreak: number;
-  nestedIfElseIf: number;
-  synthTernary: number;
-  optNarrow: number;
-  recordSpread: number;
-  singletonLiteralUnionCoerce: number;
-  enumUnionAndFlags: number;
-  brandWrap: number;
-  opaqueWrapUnwrap: number;
-  listLiteral: number;
-  listMap: number;
-  listFilter: number;
-  listReduceNonCommutative: number;
-  listReduceStatefulRec: number;
-  listSome: number;
-  listEvery: number;
-  listIncludesPrim: number;
-  listBigIntLength: number;
-  listLengthSugar: number;
-  helperFnCall: number;
+const PURE_COVERAGE_KEYS = [
+  "bigArith",
+  "strConcat",
+  "strStartsWithUnicode",
+  "boolLogic",
+  "compoundAndNarrow",
+  "strEnum",
+  "taggedUnion",
+  "switchUnion",
+  "switchEnumStacked",
+  "switchStringDefault",
+  "switchTrailingBreak",
+  "nestedIfElseIf",
+  "synthTernary",
+  "optNarrow",
+  "recordSpread",
+  "singletonLiteralUnionCoerce",
+  "enumUnionAndFlags",
+  "brandWrap",
+  "opaqueWrapUnwrap",
+  "listLiteral",
+  "listMap",
+  "listFilter",
+  "listReduceNonCommutative",
+  "listReduceStatefulRec",
+  "listSome",
+  "listEvery",
+  "listIncludesPrim",
+  "listBigIntLength",
+  "listLengthSugar",
+  "helperFnCall",
+] as const;
+
+type PureFeatureCoverage = Record<(typeof PURE_COVERAGE_KEYS)[number], number>;
+
+function createEmptyCoverage<K extends string>(keys: readonly K[]): Record<K, number> {
+  return Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
 }
 
 function createEmptyPureCoverage(): PureFeatureCoverage {
-  return {
-    bigArith: 0,
-    strConcat: 0,
-    strStartsWithUnicode: 0,
-    boolLogic: 0,
-    compoundAndNarrow: 0,
-    strEnum: 0,
-    taggedUnion: 0,
-    switchUnion: 0,
-    switchEnumStacked: 0,
-    switchStringDefault: 0,
-    switchTrailingBreak: 0,
-    nestedIfElseIf: 0,
-    synthTernary: 0,
-    optNarrow: 0,
-    recordSpread: 0,
-    singletonLiteralUnionCoerce: 0,
-    enumUnionAndFlags: 0,
-    brandWrap: 0,
-    opaqueWrapUnwrap: 0,
-    listLiteral: 0,
-    listMap: 0,
-    listFilter: 0,
-    listReduceNonCommutative: 0,
-    listReduceStatefulRec: 0,
-    listSome: 0,
-    listEvery: 0,
-    listIncludesPrim: 0,
-    listBigIntLength: 0,
-    listLengthSugar: 0,
-    helperFnCall: 0,
-  };
+  return createEmptyCoverage(PURE_COVERAGE_KEYS);
 }
 
-function pureTsType(t: PureType): string {
-  switch (t) {
-    case "big":
-      return "bigint";
-    case "str":
-      return "string";
-    case "bool":
-      return "boolean";
-    case "color":
-      return "Color";
-    case "scope":
-      return "AllScope";
-    case "scopeFlags":
-      return "ScopeFlags";
-    case "fuzzUnion":
-      return "FuzzUnion";
-    case "tagARec":
-      return "TagARec";
-    case "plainRec":
-      return "PlainRec";
-    case "optBig":
-      return "bigint | undefined";
-    case "optStr":
-      return "string | undefined";
-    case "tagBrand":
-      return "TagBrand";
-    case "boxOpaque":
-      return "BoxOpaque";
-    case "listBig":
-      return "List<bigint>";
-    case "listStr":
-      return "List<string>";
-    case "listBool":
-      return "List<boolean>";
-    case "listColor":
-      return "List<Color>";
-    case "listUnion":
-      return "List<FuzzUnion>";
-    case "listOptBig":
-      return "List<bigint | undefined>";
-    case "listTagA":
-      return "List<TagARec>";
-  }
+function rngArray<T>(rng: SplitMix64, minLen: number, maxLen: number, elem: () => T): T[] {
+  const len = rng.int(minLen, maxLen);
+  const arr: T[] = [];
+  for (let i = 0; i < len; i += 1) arr.push(elem());
+  return arr;
 }
 
-function entryParamShapeExpr(t: EntryParamType): string {
-  switch (t) {
-    case "big":
-      return "Shape.big";
-    case "str":
-      return "Shape.str";
-    case "bool":
-      return "Shape.bool";
-    case "color":
-      return "ColorShape";
-    case "scope":
-      return "AllScopesShape";
-    case "scopeFlags":
-      return "ScopeFlagsShape";
-    case "fuzzUnion":
-      return "FuzzUnionShape";
-    case "tagARec":
-      return "TagARecShape";
-    case "plainRec":
-      return "PlainRecShape";
-    case "optBig":
-      return "Shape.opt(Shape.big)";
-    case "optStr":
-      return "Shape.opt(Shape.str)";
-    case "listBig":
-      return "Shape.list(Shape.big)";
-    case "listStr":
-      return "Shape.list(Shape.str)";
-    case "listBool":
-      return "Shape.list(Shape.bool)";
-    case "listColor":
-      return "Shape.list(ColorShape)";
-    case "listUnion":
-      return "Shape.list(FuzzUnionShape)";
-    case "listOptBig":
-      return "Shape.list(Shape.opt(Shape.big))";
-    case "listTagA":
-      return "Shape.list(TagARecShape)";
-  }
-}
-
-function genRandomValue(rng: SplitMix64, t: EntryParamType): unknown {
-  switch (t) {
-    case "big":
-      return rng.pick(BIG_POOL);
-    case "str":
-      return rng.pick(STRING_POOL);
-    case "bool":
-      return rng.bool();
-    case "color":
-      return rng.pick(COLORS);
-    case "scope":
-      return rng.pick(SCOPES);
-    case "scopeFlags":
-      return {
-        admin: rng.bool(),
-        "docs:read": rng.bool(),
-        "events:read": rng.bool(),
-        "events:write": rng.bool(),
-      };
-    case "fuzzUnion": {
+const ENTRY_PARAM_SPECS: Readonly<
+  Record<
+    EntryParamType,
+    {
+      readonly tsType: string;
+      readonly shapeExpr: string;
+      readonly isList?: boolean;
+      readonly genValue: (rng: SplitMix64) => unknown;
+    }
+  >
+> = {
+  big: { tsType: "bigint", shapeExpr: "Shape.big", genValue: (rng) => rng.pick(BIG_POOL) },
+  str: { tsType: "string", shapeExpr: "Shape.str", genValue: (rng) => rng.pick(STRING_POOL) },
+  bool: { tsType: "boolean", shapeExpr: "Shape.bool", genValue: (rng) => rng.bool() },
+  color: { tsType: "Color", shapeExpr: "ColorShape", genValue: (rng) => rng.pick(COLORS) },
+  scope: { tsType: "AllScope", shapeExpr: "AllScopesShape", genValue: (rng) => rng.pick(SCOPES) },
+  scopeFlags: {
+    tsType: "ScopeFlags",
+    shapeExpr: "ScopeFlagsShape",
+    genValue: (rng) => ({
+      admin: rng.bool(),
+      "docs:read": rng.bool(),
+      "events:read": rng.bool(),
+      "events:write": rng.bool(),
+    }),
+  },
+  fuzzUnion: {
+    tsType: "FuzzUnion",
+    shapeExpr: "FuzzUnionShape",
+    genValue: (rng) => {
       const k = rng.int(0, 2);
       if (k === 0) return { kind: "a", n: rng.pick(BIG_POOL), s: rng.pick(STRING_POOL) };
       if (k === 1) return { kind: "b", flag: rng.bool() };
       return { kind: "c" };
-    }
-    case "tagARec":
-      return { kind: "a", n: rng.pick(BIG_POOL), s: rng.pick(STRING_POOL) };
-    case "plainRec":
-      return {
-        count: rng.pick(BIG_POOL),
-        label: rng.pick(STRING_POOL),
-        active: rng.bool(),
-        note: rng.bool(0.55) ? rng.pick(STRING_POOL) : undefined,
-      };
-    case "optBig":
-      return rng.bool(0.6) ? rng.pick(BIG_POOL) : undefined;
-    case "optStr":
-      return rng.bool(0.6) ? rng.pick(STRING_POOL) : undefined;
-    case "listBig": {
-      const len = rng.int(0, 4);
-      const arr: bigint[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(rng.pick(SMALL_BIG_POOL));
-      return arr;
-    }
-    case "listStr": {
-      const len = rng.int(0, 4);
-      const arr: string[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(rng.pick(STRING_POOL));
-      return arr;
-    }
-    case "listBool": {
-      const len = rng.int(0, 4);
-      const arr: boolean[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(rng.bool());
-      return arr;
-    }
-    case "listColor": {
-      const len = rng.int(0, 4);
-      const arr: ColorLit[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(rng.pick(COLORS));
-      return arr;
-    }
-    case "listUnion": {
-      const len = rng.int(0, 3);
-      const arr: unknown[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(genRandomValue(rng, "fuzzUnion"));
-      return arr;
-    }
-    case "listOptBig": {
-      const len = rng.int(0, 4);
-      const arr: (bigint | undefined)[] = [];
-      for (let i = 0; i < len; i += 1) {
-        arr.push(rng.bool(0.6) ? rng.pick(SMALL_BIG_POOL) : undefined);
-      }
-      return arr;
-    }
-    case "listTagA": {
-      const len = rng.int(0, 3);
-      const arr: unknown[] = [];
-      for (let i = 0; i < len; i += 1) arr.push(genRandomValue(rng, "tagARec"));
-      return arr;
-    }
-  }
+    },
+  },
+  tagARec: {
+    tsType: "TagARec",
+    shapeExpr: "TagARecShape",
+    genValue: (rng) => ({ kind: "a", n: rng.pick(BIG_POOL), s: rng.pick(STRING_POOL) }),
+  },
+  plainRec: {
+    tsType: "PlainRec",
+    shapeExpr: "PlainRecShape",
+    genValue: (rng) => ({
+      count: rng.pick(BIG_POOL),
+      label: rng.pick(STRING_POOL),
+      active: rng.bool(),
+      note: rng.bool(0.55) ? rng.pick(STRING_POOL) : undefined,
+    }),
+  },
+  optBig: {
+    tsType: "bigint | undefined",
+    shapeExpr: "Shape.opt(Shape.big)",
+    genValue: (rng) => (rng.bool(0.6) ? rng.pick(BIG_POOL) : undefined),
+  },
+  optStr: {
+    tsType: "string | undefined",
+    shapeExpr: "Shape.opt(Shape.str)",
+    genValue: (rng) => (rng.bool(0.6) ? rng.pick(STRING_POOL) : undefined),
+  },
+  listBig: {
+    tsType: "List<bigint>",
+    shapeExpr: "Shape.list(Shape.big)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 4, () => rng.pick(SMALL_BIG_POOL)),
+  },
+  listStr: {
+    tsType: "List<string>",
+    shapeExpr: "Shape.list(Shape.str)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 4, () => rng.pick(STRING_POOL)),
+  },
+  listBool: {
+    tsType: "List<boolean>",
+    shapeExpr: "Shape.list(Shape.bool)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 4, () => rng.bool()),
+  },
+  listColor: {
+    tsType: "List<Color>",
+    shapeExpr: "Shape.list(ColorShape)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 4, () => rng.pick(COLORS)),
+  },
+  listUnion: {
+    tsType: "List<FuzzUnion>",
+    shapeExpr: "Shape.list(FuzzUnionShape)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 3, () => genRandomValue(rng, "fuzzUnion")),
+  },
+  listOptBig: {
+    tsType: "List<bigint | undefined>",
+    shapeExpr: "Shape.list(Shape.opt(Shape.big))",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 4, () => (rng.bool(0.6) ? rng.pick(SMALL_BIG_POOL) : undefined)),
+  },
+  listTagA: {
+    tsType: "List<TagARec>",
+    shapeExpr: "Shape.list(TagARecShape)",
+    isList: true,
+    genValue: (rng) => rngArray(rng, 0, 3, () => genRandomValue(rng, "tagARec")),
+  },
+};
+
+const PURE_TYPE_SPECS: Readonly<Record<PureType, { readonly tsType: string; readonly isList?: boolean }>> = {
+  ...ENTRY_PARAM_SPECS,
+  tagBrand: { tsType: "TagBrand" },
+  boxOpaque: { tsType: "BoxOpaque" },
+};
+
+function pureTsType(t: PureType): string {
+  return PURE_TYPE_SPECS[t].tsType;
+}
+
+function entryParamShapeExpr(t: EntryParamType): string {
+  return ENTRY_PARAM_SPECS[t].shapeExpr;
+}
+
+function genRandomValue(rng: SplitMix64, t: EntryParamType): unknown {
+  return ENTRY_PARAM_SPECS[t].genValue(rng);
 }
 
 interface PureEnv {
@@ -579,15 +511,7 @@ function varsOfType(env: PureEnv, ty: PureType): string[] {
 function anyListVars(env: PureEnv): readonly (readonly [string, PureType])[] {
   const out: (readonly [string, PureType])[] = [];
   for (const [k, v] of env.vars.entries()) {
-    if (
-      v === "listBig" ||
-      v === "listStr" ||
-      v === "listBool" ||
-      v === "listColor" ||
-      v === "listUnion" ||
-      v === "listOptBig" ||
-      v === "listTagA"
-    ) {
+    if (PURE_TYPE_SPECS[v].isList === true) {
       out.push([k, v]);
     }
   }
@@ -2162,50 +2086,32 @@ function generatePureProgram(
 // 5. Type-Directed Effectful + Secret Non-Interference Program Generator
 // ============================================================================
 
-interface EffFeatureCoverage {
-  unitIfNoElse: number;
-  unitIfElseJoin: number;
-  unitIfNested: number;
-  unitIfNarrow: number;
-  switchUnion: number;
-  switchEnumStacked: number;
-  switchStringDefault: number;
-  switchTrailingBreak: number;
-  effParColdReuse: number;
-  effParHet: number;
-  effBracketOk: number;
-  effBracketFail: number;
-  effBracketAcqFail: number;
-  effBracketNested: number;
-  effForEachHappy: number;
-  effForEachEmpty: number;
-  effForEachMidFail: number;
-  effSecretVault: number;
-  effSecretNI: number;
-}
+const EFF_COVERAGE_KEYS = [
+  "unitIfNoElse",
+  "unitIfElseJoin",
+  "unitIfNested",
+  "unitIfNarrow",
+  "switchUnion",
+  "switchEnumStacked",
+  "switchStringDefault",
+  "switchTrailingBreak",
+  "effParColdReuse",
+  "effParHet",
+  "effBracketOk",
+  "effBracketFail",
+  "effBracketAcqFail",
+  "effBracketNested",
+  "effForEachHappy",
+  "effForEachEmpty",
+  "effForEachMidFail",
+  "effSecretVault",
+  "effSecretNI",
+] as const;
+
+type EffFeatureCoverage = Record<(typeof EFF_COVERAGE_KEYS)[number], number>;
 
 function createEmptyEffCoverage(): EffFeatureCoverage {
-  return {
-    unitIfNoElse: 0,
-    unitIfElseJoin: 0,
-    unitIfNested: 0,
-    unitIfNarrow: 0,
-    switchUnion: 0,
-    switchEnumStacked: 0,
-    switchStringDefault: 0,
-    switchTrailingBreak: 0,
-    effParColdReuse: 0,
-    effParHet: 0,
-    effBracketOk: 0,
-    effBracketFail: 0,
-    effBracketAcqFail: 0,
-    effBracketNested: 0,
-    effForEachHappy: 0,
-    effForEachEmpty: 0,
-    effForEachMidFail: 0,
-    effSecretVault: 0,
-    effSecretNI: 0,
-  };
+  return createEmptyCoverage(EFF_COVERAGE_KEYS);
 }
 
 const EFF_PRELUDE = `import {
@@ -2894,26 +2800,6 @@ function generateEffProgram(
 const V8_FETCH_RES_SHAPE = Shape.record({ code: Shape.big, body: Shape.str });
 const V8_RES_HANDLE_SHAPE = Shape.record({ id: Shape.str, seq: Shape.big });
 
-function dispatchScripted(handler: ScriptedEffHandler, arg: unknown): unknown {
-  let chosen: ScriptedEffResponse;
-  if ("cases" in handler) {
-    const hit = handler.cases.find((c) => isDeepStrictEqual(c.arg, arg));
-    if (hit !== undefined) {
-      chosen = hit.response;
-    } else if (handler.default !== undefined) {
-      chosen = handler.default;
-    } else {
-      throw new Error("No scripted handler matched argument");
-    }
-  } else {
-    chosen = handler;
-  }
-  if (chosen.kind === "err") {
-    throw new Error(chosen.reason);
-  }
-  return chosen.value;
-}
-
 function buildV8Caps(
   ext: Readonly<Record<string, ScriptedEffHandler>>,
   res: Readonly<Record<string, ScriptedEffHandler>>,
@@ -2998,11 +2884,7 @@ describe(`Program-Level Differential Fuzzer (Lean ≡ Node V8, seed=${FUZZ_SEED}
   let tmpDir = "";
 
   before(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sound-ts-fuzz-"));
-    fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
-    const nmDir = path.join(tmpDir, "node_modules");
-    fs.mkdirSync(nmDir, { recursive: true });
-    fs.symlinkSync(SOUND_TS_REALPATH, path.join(nmDir, "sound-ts"), "dir");
+    tmpDir = makeV8SoundTempDir("sound-ts-fuzz-");
   });
 
   after(() => {
@@ -3382,6 +3264,550 @@ describe(`Program-Level Differential Fuzzer (Lean ≡ Node V8, seed=${FUZZ_SEED}
     }
     t.diagnostic(
       `eff: ${FUZZ_EFF_COUNT} programs, ${totalRuns} Lean≡V8 runs (${cov.effSecretNI} Secret NI pairs), ${Object.keys(cov).length} features covered (seed=${FUZZ_SEED})`,
+    );
+  });
+
+  // ==========================================================================
+  // 8. Verdict Fuzzing: Every PROVED [P] Obligation Holds 100% in V8, and
+  //    Intentionally Broken Contracts Are NEVER Laundered to PROVED [P]
+  // ==========================================================================
+  it(`verdict-fuzzes ${FUZZ_VERDICT_COUNT} randomly generated contracted programs (every PROVED [P] holds 100% in V8; broken mutants never PROVED [P])`, async (t) => {
+    const masterRng = new SplitMix64(FUZZ_SEED);
+    const verdictCov: Record<string, number> = {
+      linArithBranch: 0,
+      callRequiresChain: 0,
+      finiteEnumSwitch: 0,
+      unionOptNarrow: 0,
+      strEqBrand: 0,
+      effLocalRow: 0,
+    };
+    const families = Object.keys(verdictCov);
+    let totalProvedObls = 0;
+    let totalV8PostChecks = 0;
+    let totalBuggyCaught = 0;
+
+    const loadV8 = async (fileName: string, source: string): Promise<Record<string, unknown>> => {
+      const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+      const jsPath = path.join(tmpDir, fileName.replace(/\.ts$/, ".mjs"));
+      fs.writeFileSync(jsPath, stripped, "utf8");
+      return (await import(pathToFileURL(jsPath).href)) as Record<string, unknown>;
+    };
+
+    for (let i = 0; i < FUZZ_VERDICT_COUNT; i += 1) {
+      const rng = masterRng.fork(0x5645_5244n, i);
+      const family = families[i % families.length]!;
+      verdictCov[family] = (verdictCov[family] ?? 0) + 1;
+      const modName = `fuzz_verdict_${i}`;
+      const fileName = `${modName}.sound.ts`;
+
+      if (family === "linArithBranch") {
+        const lo = BigInt(rng.int(-20, 10));
+        const hi = lo + BigInt(rng.int(5, 40));
+        const delta = BigInt(rng.int(1, 8));
+        const src = `import type { Refined } from "sound-ts";
+export const req = (x: bigint, y: bigint): boolean => x >= ${lo}n && x <= ${hi}n && y >= 0n && y <= ${delta}n;
+export const ens = (x: bigint, y: bigint, res: bigint): boolean => res >= ${lo}n && res <= ${hi + delta}n && res >= x;
+export const entry: Refined<(x: bigint, y: bigint) => bigint, typeof ens, typeof req> = (x, y) => {
+  if (x + y <= ${hi}n) {
+    return x + y;
+  }
+  return ${hi}n;
+};
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check linArithBranch", detail: JSON.stringify(check), source: src }),
+        );
+        const proved = check.modules[0]!.obligations.filter((o) => o.verdict === "PROVED" && o.stratum === "[P]");
+        assert.ok(proved.length >= 1, `expected PROVED [P] for ${modName}`);
+        totalProvedObls += proved.length;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (x: bigint, y: bigint) => bigint;
+        const ens = mod["ens"] as (x: bigint, y: bigint, r: bigint) => boolean;
+        const req = mod["req"] as (x: bigint, y: bigint) => boolean;
+        for (let k = 0; k < 25; k += 1) {
+          const x = k === 0 ? lo : k === 1 ? hi : BigInt(rng.int(Number(lo), Number(hi)));
+          const y = k === 0 ? 0n : k === 1 ? delta : BigInt(rng.int(0, Number(delta)));
+          assert.equal(req(x, y), true);
+          const res = fn(x, y);
+          assert.equal(
+            ens(x, y, res),
+            true,
+            formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "V8 ens check", args: [x, y, res], detail: "PROVED [P] postcondition failed in V8!", source: src }),
+          );
+          totalV8PostChecks += 1;
+        }
+
+        // Buggy mutant: return x - 1n violates res >= x -> MUST NEVER be PROVED [P]
+        const buggySrc = src.replace("return x + y;", "return x - 1n;");
+        const buggyCheck = runKernelCheck(snapshotSources({ [`${modName}_bug.sound.ts`]: buggySrc }));
+        assert.equal(buggyCheck.ok, false, `buggy linArithBranch #${i} must be rejected`);
+        assert.ok((buggyCheck.refuted?.length ?? 0) > 0, `buggy linArithBranch #${i} must have REFUTED witness`);
+        totalBuggyCaught += 1;
+      } else if (family === "callRequiresChain") {
+        const minV = BigInt(rng.int(1, 15));
+        const addK = BigInt(rng.int(1, 10));
+        const src = `import type { Refined } from "sound-ts";
+export const helperReq = (n: bigint): boolean => n >= ${minV}n;
+export const helperEns = (n: bigint, res: bigint): boolean => res >= n + ${addK}n;
+export const helper: Refined<(n: bigint) => bigint, typeof helperEns, typeof helperReq> = (n) => n + ${addK}n;
+
+export const callerReq = (a: bigint, b: bigint): boolean => a >= 0n && b >= 0n;
+export const callerEns = (a: bigint, b: bigint, res: bigint): boolean => res >= ${minV + addK}n && res >= a + ${addK}n;
+export const entry: Refined<(a: bigint, b: bigint) => bigint, typeof callerEns, typeof callerReq> = (a, b) => {
+  if (a >= ${minV}n && b >= 0n) {
+    return helper(a);
+  }
+  return helper(${minV}n + a);
+};
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check callRequiresChain", detail: JSON.stringify(check), source: src }),
+        );
+        const obls = check.modules[0]!.obligations;
+        assert.ok(
+          obls.length >= 3 && obls.every((o) => o.verdict === "PROVED" && o.stratum === "[P]"),
+          `expected all callRequires + ensures PROVED [P], got ${JSON.stringify(obls)}`,
+        );
+        totalProvedObls += obls.length;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (a: bigint, b: bigint) => bigint;
+        const ens = mod["callerEns"] as (a: bigint, b: bigint, r: bigint) => boolean;
+        for (let k = 0; k < 25; k += 1) {
+          const a = k === 0 ? 0n : k === 1 ? minV : BigInt(rng.int(0, 60));
+          const b = BigInt(rng.int(0, 20));
+          const res = fn(a, b);
+          assert.equal(ens(a, b, res), true);
+          totalV8PostChecks += 1;
+        }
+
+        // Buggy mutant: caller passes a directly without minV guard -> callRequires REFUTED
+        const buggySrc = src.replace(`return helper(${minV}n + a);`, "return helper(a);");
+        const buggyCheck = runKernelCheck(snapshotSources({ [`${modName}_bug.sound.ts`]: buggySrc }));
+        assert.equal(buggyCheck.ok, false, `buggy callRequiresChain #${i} must be rejected`);
+        assert.ok((buggyCheck.refuted?.length ?? 0) > 0);
+        totalBuggyCaught += 1;
+      } else if (family === "finiteEnumSwitch") {
+        const bonus = BigInt(rng.int(1, 5));
+        const src = `import type { Refined } from "sound-ts";
+export type Mode = "idle" | "active" | "done";
+export const ens = (m: Mode, urgent: boolean, res: bigint): boolean =>
+  m === "done" ? res === 0n : res >= 1n && res <= ${10n + bonus}n;
+export const entry: Refined<(m: Mode, urgent: boolean) => bigint, typeof ens> = (m, urgent) => {
+  switch (m) {
+    case "done":
+      return 0n;
+    case "idle":
+    case "active":
+      return urgent ? ${5n + bonus}n : 1n;
+  }
+};
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check finiteEnumSwitch", detail: JSON.stringify(check), source: src }),
+        );
+        const proved = check.modules[0]!.obligations.filter((o) => o.verdict === "PROVED" && o.stratum === "[P]");
+        assert.ok(proved.length >= 1);
+        totalProvedObls += proved.length;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (m: string, u: boolean) => bigint;
+        const ens = mod["ens"] as (m: string, u: boolean, r: bigint) => boolean;
+        for (const m of ["idle", "active", "done"]) {
+          for (const u of [false, true]) {
+            assert.equal(ens(m, u, fn(m, u)), true);
+            totalV8PostChecks += 1;
+          }
+        }
+
+        const buggySrc = src.replace("return 0n;", "return 1n;");
+        const buggyCheck = runKernelCheck(snapshotSources({ [`${modName}_bug.sound.ts`]: buggySrc }));
+        assert.equal(buggyCheck.ok, false);
+        assert.ok((buggyCheck.refuted?.length ?? 0) > 0);
+        totalBuggyCaught += 1;
+      } else if (family === "unionOptNarrow") {
+        const cap = BigInt(rng.int(10, 50));
+        const src = `import type { Data, Refined } from "sound-ts";
+export type Item = Data<{ readonly tag: "ok"; readonly v: bigint } | { readonly tag: "none" }>;
+export type State = Data<{ readonly count: bigint; readonly label: string }>;
+export const req = (st: State, item: Item, opt: bigint | undefined): boolean =>
+  st.count >= 0n && st.count <= ${cap}n;
+export const ens = (st: State, item: Item, opt: bigint | undefined, res: State): boolean =>
+  res.count >= 0n && res.count >= st.count;
+export const entry: Refined<(st: State, item: Item, opt: bigint | undefined) => State, typeof ens, typeof req> = (st, item, opt) => {
+  if (item.tag === "ok" && opt !== undefined && item.v >= 0n && opt >= 0n) {
+    return { ...st, count: st.count + item.v + opt };
+  }
+  return { ...st, count: st.count };
+};
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check unionOptNarrow", detail: JSON.stringify(check), source: src }),
+        );
+        const proved = check.modules[0]!.obligations.filter((o) => o.verdict === "PROVED" && o.stratum === "[P]");
+        assert.ok(proved.length >= 1);
+        totalProvedObls += proved.length;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (st: { count: bigint; label: string }, it: unknown, opt: bigint | undefined) => { count: bigint; label: string };
+        const ens = mod["ens"] as (st: { count: bigint; label: string }, it: unknown, opt: bigint | undefined, res: { count: bigint; label: string }) => boolean;
+        for (let k = 0; k < 20; k += 1) {
+          const st = { count: BigInt(rng.int(0, Number(cap))), label: "ok" };
+          const item = rng.bool() ? { tag: "ok", v: BigInt(rng.int(-5, 20)) } : { tag: "none" };
+          const opt = rng.bool() ? BigInt(rng.int(-5, 20)) : undefined;
+          const res = fn(st, item, opt);
+          assert.equal(ens(st, item, opt, res), true);
+          totalV8PostChecks += 1;
+        }
+      } else if (family === "strEqBrand") {
+        const expectedRole = rng.pick(["admin", "editor", "auditor"] as const);
+        const src = `import { Brand, Shape, type Infer, type Refined } from "sound-ts";
+export const RoleBrand = Brand("FuzzRole_${i}", Shape.str);
+export type Role = Infer<typeof RoleBrand>;
+export const ens = (name: string, res: Role): boolean => res === "${expectedRole}";
+export const entry: Refined<(name: string) => Role, typeof ens> = (name) => {
+  if (name === "${expectedRole}") {
+    return RoleBrand.wrap(name);
+  }
+  return RoleBrand.wrap("${expectedRole}");
+};
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check strEqBrand", detail: JSON.stringify(check), source: src }),
+        );
+        const proved = check.modules[0]!.obligations.filter((o) => o.verdict === "PROVED" && o.stratum === "[P]");
+        assert.ok(proved.length >= 1);
+        totalProvedObls += proved.length;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (s: string) => unknown;
+        const ens = mod["ens"] as (s: string, r: unknown) => boolean;
+        for (const s of ["", "guest", expectedRole, "other"]) {
+          assert.equal(ens(s, fn(s)), true);
+          totalV8PostChecks += 1;
+        }
+      } else {
+        // effLocalRow
+        const kVal = BigInt(rng.int(1, 30));
+        const src = `import { Eff, Shape, boundary, type Capability, type Data, type InferShape } from "sound-ts";
+export const RowShape = Shape.enum(["log", "db"]);
+export type Caps = Data<{
+  log: Capability<"log", string, string>;
+  db: Capability<"db", bigint, bigint>;
+}>;
+export const CapsShape = Shape.capRecord({
+  log: Shape.cap("log", Shape.str),
+  db: Shape.cap("db", Shape.big),
+});
+export const entry = boundary(
+  [Shape.bool, CapsShape],
+  (flag: boolean, caps: Caps): Eff<InferShape<typeof RowShape>, bigint> =>
+    Eff.do(function* () {
+      const pureJob: Eff<never, bigint> = Eff.pure(${kVal}n);
+      const logJob: Eff<"log", string> = caps.log("start");
+      yield* logJob;
+      const base = yield* pureJob;
+      if (flag) {
+        const res = yield* caps.db(base);
+        return res;
+      }
+      return base;
+    }),
+);
+`;
+        const check = runKernelCheck(snapshotSources({ [fileName]: src }));
+        assert.equal(
+          check.ok,
+          true,
+          formatReproBanner({ kind: "verdict", index: i, seed: FUZZ_SEED, phase: "check effLocalRow", detail: JSON.stringify(check), source: src }),
+        );
+        assert.equal(check.modules[0]!.effects[0]!.stratum, "[P]");
+        totalProvedObls += 1;
+
+        const mod = await loadV8(fileName, src);
+        const fn = mod["entry"] as (flag: boolean, caps: unknown) => unknown;
+        const caps = {
+          log: Eff.capability("log", Shape.str, () => "ok"),
+          db: Eff.capability("db", Shape.big, (n: bigint) => n + 1n),
+        };
+        const rTrue = await Eff.runTraced(fn(true, caps) as never);
+        const rFalse = await Eff.runTraced(fn(false, caps) as never);
+        assert.deepStrictEqual(rTrue.outcome, { kind: "ok", value: kVal + 1n });
+        assert.deepStrictEqual(rFalse.outcome, { kind: "ok", value: kVal });
+        totalV8PostChecks += 2;
+      }
+    }
+
+    for (const [fam, cnt] of Object.entries(verdictCov)) {
+      assert.ok(cnt > 0, `Verdict fuzzer missed family '${fam}'`);
+    }
+    assert.ok(totalProvedObls >= FUZZ_VERDICT_COUNT);
+    assert.ok(totalBuggyCaught >= Math.floor(FUZZ_VERDICT_COUNT / 2));
+    t.diagnostic(
+      `verdict: ${FUZZ_VERDICT_COUNT} programs, ${totalProvedObls} PROVED [P] obls verified across ${totalV8PostChecks} V8 checks, ${totalBuggyCaught} buggy mutants refuted (seed=${FUZZ_SEED})`,
+    );
+  });
+
+  // ==========================================================================
+  // 9. Rejection Fuzzing: Systematically Mutated Invalid Programs MUST Fail
+  //    (ok === false with structured diagnostic) Across All Frontend Gates
+  // ==========================================================================
+  it(`rejection-fuzzes ${FUZZ_REJECT_COUNT} mutated invalid programs across all 12 soundness rejection classes`, (t) => {
+    const masterRng = new SplitMix64(FUZZ_SEED);
+    const categories = [
+      "wrongPrimType",
+      "unnarrowedOpt",
+      "unnarrowedUnion",
+      "nonExhaustiveSwitch",
+      "andElseUnsound",
+      "effUndeclaredCap",
+      "effLocalRowViolation",
+      "effEscapePure",
+      "nonOwnerBrandOp",
+      "capReturnBrand",
+      "nominalSpread",
+      "boundaryAndRefCycle",
+    ] as const;
+    const rejCov: Record<string, number> = Object.fromEntries(categories.map((c) => [c, 0]));
+
+    for (let i = 0; i < FUZZ_REJECT_COUNT; i += 1) {
+      const rng = masterRng.fork(0x5245_4a45n, i);
+      const cat = categories[i % categories.length]!;
+      rejCov[cat] = (rejCov[cat] ?? 0) + 1;
+      const k = BigInt(rng.int(1, 50));
+      let files: Record<string, string>;
+      let expectedCodes: readonly string[];
+
+      switch (cat) {
+        case "wrongPrimType":
+          expectedCodes = ["E_TYPE_MISMATCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `export const f = (x: bigint): string => x + ${k}n;\n`
+              : `export const f = (s: string): boolean => s + "x";\n`,
+          };
+          break;
+        case "unnarrowedOpt":
+          expectedCodes = ["E_NULLABLE_DEREF", "E_TYPE_MISMATCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `export const f = (x: bigint | undefined): bigint => x + ${k}n;\n`
+              : `export type Box = { readonly v: bigint };\nexport const f = (b: Box | undefined): bigint => b.v;\n`,
+          };
+          break;
+        case "unnarrowedUnion":
+          expectedCodes = ["E_UNKNOWN_FIELD", "E_UNNARROWED_UNION", "E_TYPE_MISMATCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: `export type U = { readonly tag: "a"; readonly v: bigint } | { readonly tag: "b"; readonly s: string };
+export const f = (u: U): bigint => ${rng.bool() ? "u.v" : 'u.tag === "b" ? u.v : 0n'};
+`,
+          };
+          break;
+        case "nonExhaustiveSwitch":
+          expectedCodes = ["E_NON_EXHAUSTIVE_SWITCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `export type S = "a" | "b" | "c";
+export const f = (s: S): bigint => {
+  switch (s) {
+    case "a": return 1n;
+    case "b": return 2n;
+  }
+};
+`
+              : `export type U = { readonly kind: "x"; readonly n: bigint } | { readonly kind: "y" } | { readonly kind: "z" };
+export const f = (u: U): bigint => {
+  switch (u.kind) {
+    case "x": return u.n;
+    case "y": return 0n;
+  }
+};
+`,
+          };
+          break;
+        case "andElseUnsound":
+          expectedCodes = ["E_NULLABLE_DEREF", "E_TYPE_MISMATCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: `export const f = (a: bigint | undefined, b: bigint | undefined): bigint => {
+  if (a !== undefined && b !== undefined) {
+    return a + b;
+  }
+  return ${rng.bool() ? `a + ${k}n` : `b + ${k}n`};
+};
+`,
+          };
+          break;
+        case "effUndeclaredCap":
+          expectedCodes = ["E_UNDECLARED_CAP"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `import { Eff, type Capability } from "sound-ts";
+export const f = (log: Capability<"log", string, string>, db: Capability<"db", bigint, bigint>): Eff<"log", bigint> =>
+  Eff.do(function* () {
+    yield* log("ok");
+    const r = yield* db(${k}n);
+    return r;
+  });
+`
+              : `import { Eff, type Resource } from "sound-ts";
+export const f = (res: Resource<"db", string, string>): Eff<never, string> =>
+  Eff.bracket(res, "k", (h) => Eff.pure(h));
+`,
+          };
+          break;
+        case "effLocalRowViolation":
+          expectedCodes = ["E_UNDECLARED_CAP"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `import { Eff, type Capability } from "sound-ts";
+export const f = (log: Capability<"log", string, string>): Eff<"log", string> => {
+  const job: Eff<never, string> = log("bad");
+  return job;
+};
+`
+              : `import { Eff, type Capability } from "sound-ts";
+export const f = (log: Capability<"log", string, string>): Eff<"log", string> => {
+  const step = log("sneaky");
+  const pureJob: Eff<never, string> = step;
+  return pureJob;
+};
+`,
+          };
+          break;
+        case "effEscapePure":
+          expectedCodes = ["E_EFF_IN_PURE"];
+          files = {
+            [`rej_${i}.sound.ts`]: `import { Eff, type Capability } from "sound-ts";
+export const f = (log: Capability<"log", string, string>): string => {
+  const e = log("hi");
+  return "nope";
+};
+`,
+          };
+          break;
+        case "nonOwnerBrandOp":
+          expectedCodes = ["E_UNAUTHORIZED_WRAP", "E_UNAUTHORIZED_UNWRAP"];
+          files = {
+            [`owner_${i}.sound.ts`]: `import { Opaque, Shape, type Infer } from "sound-ts";
+export const Tok = Opaque("RejTok_${i}", Shape.str);
+export type TokVal = Infer<typeof Tok>;
+export const make = (s: string): TokVal => Tok.wrap(s);
+`,
+            [`thief_${i}.sound.ts`]: `import { Tok, type TokVal } from "./owner_${i}.sound.ts";
+export const forge = (${rng.bool() ? "s: string): TokVal => Tok.wrap(s)" : "t: TokVal): string => Tok.unwrap(t)"};
+`,
+          };
+          break;
+        case "capReturnBrand":
+          expectedCodes = ["E_CAP_BRAND_RETURN"];
+          files = {
+            [`rej_${i}.sound.ts`]: `import { Brand, Eff, Shape, type Capability, type Infer } from "sound-ts";
+export const Id = Brand("RejCapId_${i}", Shape.str);
+export type IdVal = Infer<typeof Id>;
+export const f = (c: Capability<"fetch", string, IdVal>): Eff<"fetch", IdVal> => c("k");
+`,
+          };
+          break;
+        case "nominalSpread":
+          expectedCodes = ["E_SPREAD_UNSUPPORTED", "E_TYPE_MISMATCH"];
+          files = {
+            [`rej_${i}.sound.ts`]: rng.bool()
+              ? `import { Brand, Shape, type Infer } from "sound-ts";
+export const RShape = Shape.record({ a: Shape.big, b: Shape.str });
+export type R = { readonly a: bigint; readonly b: string };
+export const BR = Brand("RejBR_${i}", RShape);
+export type BRVal = Infer<typeof BR>;
+export const f = (r: BRVal): R => ({ ...r, a: ${k}n });
+`
+              : `export type U = { readonly tag: "a"; readonly v: bigint } | { readonly tag: "b"; readonly v: bigint };
+export const f = (u: U): U => ({ ...u, v: ${k}n });
+`,
+          };
+          break;
+        case "boundaryAndRefCycle": {
+          const variant = i % 3;
+          if (variant === 0) {
+            expectedCodes = ["E_BOUNDARY_UNREFINED_SHAPE"];
+            files = {
+              [`rej_${i}.sound.ts`]: `import { Shape, boundary, type Refined } from "sound-ts";
+const isPos = (n: bigint): boolean => n > 0n;
+type Pos = Refined<bigint, typeof isPos>;
+export const f = boundary([Shape.big], (n: Pos): bigint => n);
+`,
+            };
+          } else if (variant === 1) {
+            expectedCodes = ["E_REFINEMENT_CYCLE", "E_REFINED_PRED_PARAM"];
+            files = {
+              [`rej_${i}.sound.ts`]: `import type { Refined } from "sound-ts";
+const pred = (x: A): boolean => x > 0n;
+export type A = Refined<bigint, typeof pred>;
+`,
+            };
+          } else {
+            expectedCodes = ["E_INCLUDES_NON_PRIMITIVE", "E_TYPE_MISMATCH"];
+            files = {
+              [`rej_${i}.sound.ts`]: `import type { List } from "sound-ts";
+export type Rec = { readonly x: bigint };
+export const f = (xs: List<Rec>, target: Rec): boolean => xs.includes(target);
+`,
+            };
+          }
+          break;
+        }
+      }
+
+      const res = runKernelCheck(snapshotSources(files));
+      if (res.ok) {
+        assert.fail(
+          formatReproBanner({
+            kind: "reject",
+            index: i,
+            seed: FUZZ_SEED,
+            phase: `rejection mutant (${cat}) UNEXPECTEDLY ACCEPTED`,
+            detail: `Expected ok === false, got ok === true:\n${res.manifest}`,
+            source: Object.entries(files)
+              .map(([fn, code]) => `// --- ${fn} ---\n${code}`)
+              .join("\n"),
+          }),
+        );
+      }
+      const actualCodes = (res.diagnostics ?? []).map((d) => d.code);
+      assert.ok(
+        actualCodes.some((c) => expectedCodes.includes(c)),
+        formatReproBanner({
+          kind: "reject",
+          index: i,
+          seed: FUZZ_SEED,
+          phase: `rejection mutant (${cat}) failed with unexpected diagnostic code`,
+          detail: `Expected one of ${JSON.stringify(expectedCodes)}, got ${JSON.stringify(res.diagnostics)}`,
+          source: Object.entries(files)
+            .map(([fn, code]) => `// --- ${fn} ---\n${code}`)
+            .join("\n"),
+        }),
+      );
+    }
+
+    for (const cat of categories) {
+      assert.ok((rejCov[cat] ?? 0) > 0, `Rejection fuzzer missed category '${cat}'`);
+    }
+    t.diagnostic(
+      `reject: ${FUZZ_REJECT_COUNT} invalid mutants 100% rejected across all ${categories.length} soundness gates (seed=${FUZZ_SEED})`,
     );
   });
 });

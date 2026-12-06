@@ -80,12 +80,11 @@ node --test tests/kernel-packaging.test.ts
 
 ### Step 1: Bump Versions Atomically
 
-Update all four version declarations to the exact same semver (e.g. `0.2.0`):
+Update all three version declarations to the exact same semver (e.g. `0.2.0`):
 
 1. `SoundTs/Cli/Manifest.lean` (`soundTsKernelVersion`)
-2. `packages/cli/src/cli.sound.ts` (`CLI_VERSION_JSON`)
-3. `packages/sound-ts/package.json` (`version`)
-4. `packages/cli/package.json` (`version` — note that exact-version `optionalDependencies` for the 4 native-runner release targets `@sound-ts/kernel-{linux-x64,linux-arm64,darwin-arm64,win32-x64}` are injected automatically at release time by `scripts/package-kernel.mjs --inject-cli-optional-deps` so local `pnpm install --frozen-lockfile` never attempts to fetch unpublished kernel versions; `darwin-x64` remains supported for manual packaging via `scripts/package-kernel.mjs`)
+2. `packages/sound-ts/package.json` (`version`)
+3. `packages/cli/package.json` (`version` — `@sound-ts/cli` derives `CLI_VERSION` / `--version` dynamically from this file; exact-version `optionalDependencies` for the 4 native-runner release targets `@sound-ts/kernel-{linux-x64,linux-arm64,darwin-arm64,win32-x64}` are injected automatically at release time by `scripts/package-kernel.mjs --inject-cli-optional-deps` so local `pnpm install --frozen-lockfile` never attempts to fetch unpublished kernel versions; `darwin-x64` remains supported for manual packaging via `scripts/package-kernel.mjs`)
 
 ### Step 2: Local Verification & Packaging Dry-Run
 

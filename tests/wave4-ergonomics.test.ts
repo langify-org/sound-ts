@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import * as path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
   checkSources,
   runKernelCheck,
@@ -20,18 +20,9 @@ import {
 } from "@sound-ts/cli/eslint";
 import { Eff, Shape } from "sound-ts";
 import type { TsProjectSnapshot } from "@sound-ts/cli/snapshot";
+import { assertRejectedCode, makeV8SoundTempDir } from "./helpers.ts";
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const TMP_DIR = path.join(TESTS_DIR, `.tmp-wave4-${process.pid}`);
-
-function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCode: string): void {
-  const res = checkSources(files);
-  assert.equal(res.ok, false, `expected rejection ${expectedCode}, got ok: ${JSON.stringify(res)}`);
-  assert.ok(
-    (res.diagnostics ?? []).some((d) => d.code === expectedCode),
-    `expected diagnostic code ${expectedCode}, got: ${JSON.stringify(res.diagnostics)}`,
-  );
-}
+let TMP_DIR = "";
 
 const WAVE4_ORACLE_FILES: Readonly<Record<string, string>> = {
   "wave4.sound.ts": `
@@ -304,7 +295,7 @@ describe("Wave 4: Minimal Frontend Desugars, Shape Builders, Differential Oracle
   let v8Mod: Record<string, unknown>;
 
   before(async () => {
-    fs.mkdirSync(TMP_DIR, { recursive: true });
+    TMP_DIR = makeV8SoundTempDir("soundts-wave4-");
     const absFiles: string[] = [];
     for (const [rel, code] of Object.entries(WAVE4_ORACLE_FILES)) {
       const abs = path.join(TMP_DIR, rel);

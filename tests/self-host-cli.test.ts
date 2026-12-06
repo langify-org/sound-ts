@@ -4,17 +4,18 @@ import * as fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import { Eff } from "sound-ts";
 import {
   CLI_COMMANDS,
   CLI_FORMATS,
   CLI_OPTIONS,
   CLI_USAGE_TEXT,
+  CLI_VERSION,
   CLI_VERSION_JSON,
   CliCheckOutcomeShape,
   IoAckShape,
   TargetFilesShape,
+  formatVersionJson,
   parseCliArgv,
   runCli,
   runKernelCheck,
@@ -27,7 +28,6 @@ import {
   type CliDiagnostic,
   type KernelReq,
   type ScriptedEffHandler,
-  type ScriptedEffResponse,
 } from "@sound-ts/cli";
 import {
   exitCodeFor,
@@ -36,11 +36,14 @@ import {
   formatDiagnostics,
   formatErrorLine,
 } from "../packages/cli/src/cli.sound.ts";
+import {
+  CLI_SRC_DIR,
+  CLI_SRC_ENTRY as CLI_ENTRY,
+  REPO_ROOT,
+  dispatchScripted as evalScriptedHandler,
+  makeTempDir,
+} from "./helpers.ts";
 
-const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(TESTS_DIR, "..");
-const CLI_SRC_DIR = path.resolve(REPO_ROOT, "packages/cli/src");
-const CLI_ENTRY = path.join(CLI_SRC_DIR, "cli.ts");
 const CLI_SOUND_FILE = path.join(CLI_SRC_DIR, "cli.sound.ts");
 
 function runCliSubprocess(args: readonly string[]) {
@@ -48,39 +51,6 @@ function runCliSubprocess(args: readonly string[]) {
     cwd: REPO_ROOT,
     encoding: "utf8",
   });
-}
-
-function deepEqualJsonValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b || a === null || b === null) return false;
-  if (typeof a !== "object") return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((v, i) => deepEqualJsonValue(v, b[i]));
-  }
-  const ra = a as Record<string, unknown>;
-  const rb = b as Record<string, unknown>;
-  const ka = Object.keys(ra);
-  const kb = Object.keys(rb);
-  if (ka.length !== kb.length) return false;
-  return ka.every((k) => Object.hasOwn(rb, k) && deepEqualJsonValue(ra[k], rb[k]));
-}
-
-function evalScriptedHandler(handler: ScriptedEffHandler, arg: unknown): unknown {
-  let resp: ScriptedEffResponse | undefined;
-  if ("cases" in handler) {
-    const hit = handler.cases.find((c) => deepEqualJsonValue(c.arg, arg));
-    resp = hit ? hit.response : handler.default;
-  } else {
-    resp = handler;
-  }
-  if (!resp) {
-    throw new Error("no matching scripted handler case");
-  }
-  if (resp.kind === "err") {
-    throw new Error(resp.reason);
-  }
-  return resp.value;
 }
 
 describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative parseArgs", () => {
@@ -225,6 +195,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       { fn: "firstTarget", args: [[]], v8: firstTarget([]) },
       { fn: "formatErrorLine", args: ["bad flag"], v8: formatErrorLine("bad flag") },
       { fn: "formatErrorLine", args: ["ERROR: already prefixed"], v8: formatErrorLine("ERROR: already prefixed") },
+      { fn: "formatVersionJson", args: [CLI_VERSION], v8: formatVersionJson(CLI_VERSION) },
+      { fn: "formatVersionJson", args: ["1.2.3"], v8: formatVersionJson("1.2.3") },
       { fn: "formatDiagnostic", args: [diagProj], v8: formatDiagnostic(diagProj) },
       { fn: "formatDiagnostic", args: [diagFile], v8: formatDiagnostic(diagFile) },
       {
@@ -336,7 +308,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
       },
       {
         label: "version -> 0n",
-        command: { cmd: "version" },
+        command: { cmd: "version", version: CLI_VERSION },
         ext: { fs: defaultFs, kernel: { kind: "ok", value: okOutcome }, io: okIo },
         expectOutcome: { kind: "ok", value: 0n },
         checkTrace: (tr) => {
@@ -619,8 +591,8 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     assert.deepEqual(parseCliArgv(["help"]), { cmd: "help" });
     assert.deepEqual(parseCliArgv(["check", "--help"]), { cmd: "help" });
 
-    assert.deepEqual(parseCliArgv(["--version"]), { cmd: "version" });
-    assert.deepEqual(parseCliArgv(["version"]), { cmd: "version" });
+    assert.deepEqual(parseCliArgv(["--version"]), { cmd: "version", version: CLI_VERSION });
+    assert.deepEqual(parseCliArgv(["version"]), { cmd: "version", version: CLI_VERSION });
 
     assert.deepEqual(parseCliArgv(["check", "dir"]), {
       cmd: "check",
@@ -778,8 +750,7 @@ describe("Step 3b: Self-Hosted CLI (packages/cli/src/cli.sound.ts) + Declarative
     }
 
     // 5. Failing temporary *.sound.ts fixture -> exit 1 with formatted diagnostic on stderr (and JSON on stdout)
-    const tmpDir = path.join(TESTS_DIR, `.tmp-self-host-cli-${process.pid}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpDir = makeTempDir("soundts-self-host-cli-");
     try {
       const badFile = path.join(tmpDir, "broken.sound.ts");
       fs.writeFileSync(

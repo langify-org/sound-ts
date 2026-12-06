@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { checkSources } from "@sound-ts/cli";
-
-function assertRejectedCode(files: Readonly<Record<string, string>>, expectedCode: string): void {
-  const res = checkSources(files);
-  assert.equal(res.ok, false, `Expected rejection (${expectedCode}), got ok=true`);
-  const codes = (res.diagnostics ?? []).map((d) => d.code);
-  assert.ok(
-    codes.includes(expectedCode),
-    `Expected diagnostic '${expectedCode}', got: ${JSON.stringify(res.diagnostics ?? res.error)}`,
-  );
-}
+import { assertRejectedCode } from "./helpers.ts";
 
 describe("SoundTS Milestone 2 Discriminated Tagged Unions (Result, Finite State Machines, Bi-Sealed ADTs, Secret-in-Union)", () => {
   it("1. Result<T, E> (ok | err) + Refined: valid parsePositive PROVED [P], buggy is REFUTED [P], weak ensures triggers ABSTRACT_FAIL", () => {

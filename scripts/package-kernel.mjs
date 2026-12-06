@@ -24,43 +24,25 @@ export const RELEASE_TARGETS = Object.freeze([
   "win32-x64",
 ]);
 
-export const SUPPORTED_TARGETS = Object.freeze({
-  "linux-x64": Object.freeze({
-    target: "linux-x64",
-    pkgName: "@sound-ts/kernel-linux-x64",
-    os: "linux",
-    cpu: "x64",
-    binName: "sound-ts-kernel",
-  }),
-  "linux-arm64": Object.freeze({
-    target: "linux-arm64",
-    pkgName: "@sound-ts/kernel-linux-arm64",
-    os: "linux",
-    cpu: "arm64",
-    binName: "sound-ts-kernel",
-  }),
-  "darwin-arm64": Object.freeze({
-    target: "darwin-arm64",
-    pkgName: "@sound-ts/kernel-darwin-arm64",
-    os: "darwin",
-    cpu: "arm64",
-    binName: "sound-ts-kernel",
-  }),
-  "darwin-x64": Object.freeze({
-    target: "darwin-x64",
-    pkgName: "@sound-ts/kernel-darwin-x64",
-    os: "darwin",
-    cpu: "x64",
-    binName: "sound-ts-kernel",
-  }),
-  "win32-x64": Object.freeze({
-    target: "win32-x64",
-    pkgName: "@sound-ts/kernel-win32-x64",
-    os: "win32",
-    cpu: "x64",
-    binName: "sound-ts-kernel.exe",
-  }),
-});
+const ALL_TARGET_NAMES = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "win32-x64"];
+
+export const SUPPORTED_TARGETS = Object.freeze(
+  Object.fromEntries(
+    ALL_TARGET_NAMES.map((target) => {
+      const [os, cpu] = target.split("-");
+      return [
+        target,
+        Object.freeze({
+          target,
+          pkgName: `@sound-ts/kernel-${target}`,
+          os,
+          cpu,
+          binName: os === "win32" ? "sound-ts-kernel.exe" : "sound-ts-kernel",
+        }),
+      ];
+    }),
+  ),
+);
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -271,20 +253,9 @@ export function buildCliOptionalDependencies(version, targets = RELEASE_TARGETS)
   return optionalDeps;
 }
 
-export function injectCliOptionalDeps({
-  cliPkgJsonPath,
-  version,
-  targets = RELEASE_TARGETS,
-}) {
-  const resolvedPath = path.resolve(cliPkgJsonPath);
-  const raw = fs.readFileSync(resolvedPath, "utf8");
-  const pkg = JSON.parse(raw);
-  const resolvedVersion = version ?? pkg.version;
-  if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
-    throw new Error(`Invalid or missing version in '${resolvedPath}'.`);
-  }
+function assertPublishMetadata(pkg, pkgPath) {
   if (typeof pkg.license !== "string" || pkg.license.length === 0) {
-    throw new Error(`Missing 'license' field in '${resolvedPath}' (required for OSS npm release).`);
+    throw new Error(`Missing 'license' field in '${pkgPath}' (required for OSS npm release).`);
   }
   const repoUrl =
     typeof pkg.repository === "string"
@@ -294,8 +265,33 @@ export function injectCliOptionalDeps({
         : "";
   if (!repoUrl) {
     throw new Error(
-      `Missing 'repository.url' field in '${resolvedPath}' (required for npm OIDC --provenance).`,
+      `Missing 'repository.url' field in '${pkgPath}' (required for npm OIDC --provenance).`,
     );
+  }
+}
+
+export function injectCliOptionalDeps({
+  cliPkgJsonPath,
+  version,
+  targets = RELEASE_TARGETS,
+  runtimePkgJsonPath,
+}) {
+  const resolvedPath = path.resolve(cliPkgJsonPath);
+  const pkg = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+  const resolvedVersion = version ?? pkg.version;
+  if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
+    throw new Error(`Invalid or missing version in '${resolvedPath}'.`);
+  }
+  assertPublishMetadata(pkg, resolvedPath);
+  if (runtimePkgJsonPath !== undefined) {
+    const resolvedRtPath = path.resolve(runtimePkgJsonPath);
+    const rtPkg = JSON.parse(fs.readFileSync(resolvedRtPath, "utf8"));
+    assertPublishMetadata(rtPkg, resolvedRtPath);
+    if (rtPkg.version !== resolvedVersion) {
+      throw new Error(
+        `Version mismatch between sound-ts (${String(rtPkg.version)}) and @sound-ts/cli (${resolvedVersion}).`,
+      );
+    }
   }
   const optionalDependencies = buildCliOptionalDependencies(resolvedVersion, targets);
   const updated = {
@@ -322,6 +318,7 @@ function main(argv) {
         version: { type: "string" },
         verify: { type: "boolean", default: false },
         "inject-cli-optional-deps": { type: "string" },
+        "verify-runtime-pkg": { type: "string" },
         targets: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -355,6 +352,7 @@ function main(argv) {
         cliPkgJsonPath: values["inject-cli-optional-deps"],
         version: values.version,
         targets: targetList,
+        runtimePkgJsonPath: values["verify-runtime-pkg"],
       });
       console.log(
         `Injected ${Object.keys(res.optionalDependencies).length} optionalDependencies (@${res.version}) into ${res.cliPkgJsonPath}`,
